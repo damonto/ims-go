@@ -74,15 +74,15 @@ func (e testTunnelBackoffError) BackoffPolicy() swutunnel.BackoffPolicy {
 	}
 }
 
-func (testTunnelBackoffDeactivatedError) Error() string {
+func (*testTunnelBackoffDeactivatedError) Error() string {
 	return "ePDG backoff deactivated"
 }
 
-func (testTunnelBackoffDeactivatedError) BackoffDeactivated() bool {
+func (*testTunnelBackoffDeactivatedError) BackoffDeactivated() bool {
 	return true
 }
 
-func (testTunnelBackoffDeactivatedError) BackoffPolicy() swutunnel.BackoffPolicy {
+func (*testTunnelBackoffDeactivatedError) BackoffPolicy() swutunnel.BackoffPolicy {
 	return swutunnel.BackoffPolicy{
 		Deactivated: true,
 		Scope:       swutunnel.BackoffScopeEPDG,
@@ -3220,7 +3220,7 @@ func TestTerminalReconnectError(t *testing.T) {
 		want bool
 	}{
 		{name: "access rejected", err: fmt.Errorf("connecting swu: %w", swutunnel.ErrAccessRejected), want: true},
-		{name: "backoff deactivated", err: fmt.Errorf("connecting swu: %w", testTunnelBackoffDeactivatedError{}), want: true},
+		{name: "backoff deactivated", err: fmt.Errorf("connecting swu: %w", &testTunnelBackoffDeactivatedError{}), want: true},
 		{name: "swu backoff deactivated", err: fmt.Errorf("preparing connect: %w", errSWUBackoffDeactivated), want: true},
 		{name: "transport closed", err: errors.New("tcp transport closed")},
 	}
