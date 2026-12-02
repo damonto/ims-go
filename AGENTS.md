@@ -17,7 +17,7 @@ Use the Go version required by `go.mod` (currently Go 1.26.3 or newer).
 | `ims/session` | SIP transports, transactions, dispatch, and attachments |
 | `ims/registration`, `ims/security` | REGISTER/subscription flows, AKA authentication, and IMS security negotiation |
 | `ims/sms`, `ims/ussd`, `ims/voice` | Service protocols, dialogs, SDP, and RTP/RTCP |
-| `ims/voice/codec` | Pure-Go AMR/AMR-WB and PCMU codecs; sandboxed EVS reference codec |
+| `ims/voice/codec` | Pure-Go AMR/AMR-WB and PCMU codecs |
 | `swu/ike`, `swu/handshake`, `swu/tunnel` | IKE wire format, handshake state, and the live ePDG tunnel lifecycle |
 | `eapaka` | EAP-AKA/AKA' encoding and key derivation |
 | `ipsec`, `lte/ipsec`, `ipsec/transport` | Shared packet contracts, ESP data planes, security associations, and userspace TCP/IP integration |
@@ -126,10 +126,6 @@ precedence. Format changed Go files with `gofmt`; avoid unrelated style churn.
 - `ipsec/transport/netstack` is a maintained gVisor subset. Preserve upstream
   notices and generated files. Read its README before changes; upstream updates
   require builds for Linux, macOS, and Windows on both amd64 and arm64.
-- EVS uses the checked-in `evs.wasm`. Normal Go builds need no C toolchain.
-  Keep reference C changes isolated to the shim where possible, preserve source
-  notices, and rebuild the WASM asset when its source changes. Check the current
-  Go API in `evs/wasm.go` rather than copying an unverified documentation snippet.
 
 ## Testing and verification
 

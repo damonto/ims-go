@@ -44,6 +44,9 @@ Service availability depends on carrier provisioning and hardware. The QCOM
 and MBIM VoLTE adapters require Linux. Voice applications provide their own
 audio capture and playback.
 
+The `ims/voice` package provides EVS SDP negotiation and RTP payload handling.
+Applications using EVS supply their own encoder and decoder.
+
 ## Contributing
 
 Report bugs or request features through [GitHub Issues](https://github.com/damonto/ims-go/issues).
@@ -60,4 +63,4 @@ go vet ./...
 
 Project code is licensed under the [GNU GPL v3.0](LICENSE). The bundled
 [gVisor netstack](ipsec/transport/netstack/LICENSE) and
-[EVS reference codec](ims/voice/codec/evs/README.md) retain their own terms.
+[AMR codec ports](ims/voice/codec/amr/NOTICE.md) retain their own terms.
