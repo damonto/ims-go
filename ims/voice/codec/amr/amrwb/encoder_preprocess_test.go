@@ -90,32 +90,15 @@ func TestEncoderPrepareFrameStores12k8Speech(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewEncoder() error = %v", err)
 	}
-	pcm := make([]int16, FrameSamples)
+	var pcm [FrameSamples]int16
 	for i := range pcm {
 		pcm[i] = int16((i%71)*59 - 2100)
 	}
 
-	homing, err := enc.prepareFrame(pcm)
+	enc.prepareFrame(&pcm)
 
-	if err != nil {
-		t.Fatalf("prepareFrame() error = %v", err)
-	}
-	if homing {
-		t.Fatal("prepareFrame() homing = true, want false")
-	}
 	if allZeroSamples(enc.speech12k8[:]) {
 		t.Fatal("prepared 12.8 kHz speech buffer is all zero")
-	}
-
-	for i := range pcm {
-		pcm[i] = encoderHomingFrameSample
-	}
-	homing, err = enc.prepareFrame(pcm)
-	if err != nil {
-		t.Fatalf("prepareFrame(homing) error = %v", err)
-	}
-	if !homing {
-		t.Fatal("prepareFrame(homing) = false, want true")
 	}
 }
 

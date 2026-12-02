@@ -59,8 +59,8 @@ func dGainPitch(mode Mode, index int16) int16 {
 	return gain
 }
 
-func dGainCode(state *gainPredState, mode Mode, index int16, code []int16) int16 {
-	prediction := state.predict(mode, code)
+func (s *gainPredState) decodeCodeGain(mode Mode, index int16, code []int16) int16 {
+	prediction := s.predict(mode, code)
 	exp, frac := prediction.exponent, prediction.fraction
 	index &= 31
 	offset := index * 3
@@ -77,22 +77,23 @@ func dGainCode(state *gainPredState, mode Mode, index int16, code []int16) int16
 		gainCode = fxp.ExtractH(product)
 	}
 
-	state.update(quaGainCode[offset+1], quaGainCode[offset+2])
+	s.update(quaGainCode[offset+1], quaGainCode[offset+2])
 	return gainCode
 }
 
-func decGain(state *gainPredState, mode Mode, index int16, code []int16, evenSubfr int16) (gainPit, gainCode int16) {
+func (s *gainPredState) decodeJointGain(mode Mode, index int16, code []int16, evenSubfr int16) decodedSubframeGain {
+	var gain decodedSubframeGain
 	offset := int(fxp.Shl16(index, 2))
 	var gCode, quaEnerMR122, quaEner int16
 
 	switch mode {
 	case Mode1020, Mode740, Mode670:
 		entry := readGainEntry(tableGainHighrates[:], offset)
-		gainPit, gCode, quaEnerMR122, quaEner = entry.pitch, entry.code, entry.energyMR122, entry.energy
+		gain.pitch, gCode, quaEnerMR122, quaEner = entry.pitch, entry.code, entry.energyMR122, entry.energy
 	case Mode475:
 		offset += int((1 ^ evenSubfr) << 1)
 		offset = min(offset, len(tableGainMR475)-2)
-		gainPit = tableGainMR475[offset]
+		gain.pitch = tableGainMR475[offset]
 		gCode = tableGainMR475[offset+1]
 
 		exp, frac := log2Value(int32(gCode))
@@ -101,18 +102,18 @@ func decGain(state *gainPredState, mode Mode, index int16, code []int16, evenSub
 		quaEner = fxp.Round(fxp.Shl32(fxp.Mpy32By16(exp, frac, 24660), 13))
 	default:
 		entry := readGainEntry(tableGainLowrates[:], offset)
-		gainPit, gCode, quaEnerMR122, quaEner = entry.pitch, entry.code, entry.energyMR122, entry.energy
+		gain.pitch, gCode, quaEnerMR122, quaEner = entry.pitch, entry.code, entry.energyMR122, entry.energy
 	}
 
-	prediction := state.predict(mode, code)
+	prediction := s.predict(mode, code)
 	exp, frac := prediction.exponent, prediction.fraction
 	gcode0 := int16(pow2Value(14, frac))
 	product := fxp.LMult(gCode, gcode0)
 	product = fxp.Shr32(product, 10-exp)
-	gainCode = fxp.ExtractH(product)
+	gain.code = fxp.ExtractH(product)
 
-	state.update(quaEnerMR122, quaEner)
-	return gainPit, gainCode
+	s.update(quaEnerMR122, quaEner)
+	return gain
 }
 
 type gainTableEntry struct {

@@ -12,7 +12,7 @@ func TestPrepareDecoderFrameSpeech(t *testing.T) {
 		t.Fatalf("Speech.Pack() error = %v", err)
 	}
 
-	frame, err := prepareDecoderFrame(nil, nil, Mode475, Mode1220, speech, true)
+	frame, err := prepareDecoderFrame(nil, nil, Mode475, Frame{Mode: Mode1220, Data: speech, Quality: true})
 	if err != nil {
 		t.Fatalf("prepareDecoderFrame() error = %v", err)
 	}
@@ -36,7 +36,7 @@ func TestPrepareDecoderFrameSpeech(t *testing.T) {
 		}
 	}
 
-	badFrame, err := prepareDecoderFrame(nil, nil, Mode475, Mode1220, speech, false)
+	badFrame, err := prepareDecoderFrame(nil, nil, Mode475, Frame{Mode: Mode1220, Data: speech, Quality: false})
 	if err != nil {
 		t.Fatalf("prepareDecoderFrame(bad quality) error = %v", err)
 	}
@@ -54,7 +54,7 @@ func TestPrepareDecoderFrameSID(t *testing.T) {
 		t.Fatalf("Speech.Pack(SID) error = %v", err)
 	}
 
-	frame, err := prepareDecoderFrame(nil, nil, Mode475, ModeDTX, speech, true)
+	frame, err := prepareDecoderFrame(nil, nil, Mode475, Frame{Mode: ModeDTX, Data: speech, Quality: true})
 	if err != nil {
 		t.Fatalf("prepareDecoderFrame(SID) error = %v", err)
 	}
@@ -74,7 +74,7 @@ func TestPrepareDecoderFrameSID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Speech.Pack(SID first) error = %v", err)
 	}
-	frame, err = prepareDecoderFrame(nil, nil, Mode475, ModeDTX, speech, true)
+	frame, err = prepareDecoderFrame(nil, nil, Mode475, Frame{Mode: ModeDTX, Data: speech, Quality: true})
 	if err != nil {
 		t.Fatalf("prepareDecoderFrame(SID first) error = %v", err)
 	}
@@ -89,7 +89,7 @@ func TestPrepareDecoderFrameSID(t *testing.T) {
 		t.Fatalf("SID first params = %d, want speech-mode count %d", len(frame.params), wantCount)
 	}
 
-	frame, err = prepareDecoderFrame(nil, nil, Mode475, ModeDTX, speech, false)
+	frame, err = prepareDecoderFrame(nil, nil, Mode475, Frame{Mode: ModeDTX, Data: speech, Quality: false})
 	if err != nil {
 		t.Fatalf("prepareDecoderFrame(SID bad) error = %v", err)
 	}
@@ -102,7 +102,7 @@ func TestPrepareDecoderFrameSID(t *testing.T) {
 }
 
 func TestPrepareDecoderFrameNoDataUsesPreviousMode(t *testing.T) {
-	frame, err := prepareDecoderFrame(nil, nil, Mode1020, ModeNoData, nil, false)
+	frame, err := prepareDecoderFrame(nil, nil, Mode1020, Frame{Mode: ModeNoData, Data: nil, Quality: false})
 	if err != nil {
 		t.Fatalf("prepareDecoderFrame(no data) error = %v", err)
 	}
@@ -135,13 +135,13 @@ func TestDecodeGoodFrameConsumesModeParameters(t *testing.T) {
 			state := newDecoderCoreState()
 			params := goodSpeechFrameParams(tt.mode)
 
-			used, got, err := state.decodeGoodFrame(tt.mode, params, nil)
+			got, err := state.decodeSpeechFrame(tt.mode, params, nil, speechFrameOptions{})
 
 			if err != nil {
 				t.Fatalf("decodeGoodFrame error = %v", err)
 			}
-			if used != tt.wantUsed {
-				t.Fatalf("used = %d, want %d", used, tt.wantUsed)
+			if got.consumed != tt.wantUsed {
+				t.Fatalf("consumed = %d, want %d", got.consumed, tt.wantUsed)
 			}
 			if len(got.samples) != FrameSamples {
 				t.Fatalf("samples length = %d, want %d", len(got.samples), FrameSamples)
@@ -161,8 +161,8 @@ func TestDecodeGoodFrameRejectsShortParams(t *testing.T) {
 	state := newDecoderCoreState()
 	params := goodSpeechFrameParams(Mode1220)
 
-	if _, _, err := state.decodeGoodFrame(Mode1220, params[:4], nil); err == nil {
-		t.Fatal("decodeGoodFrame(short MR122 LPC params) error = nil, want error")
+	if _, err := state.decodeSpeechFrame(Mode1220, params[:4], nil, speechFrameOptions{}); err == nil {
+		t.Fatal("decodeSpeechFrame(short MR122 LPC params) error = nil, want error")
 	}
 }
 
@@ -241,7 +241,7 @@ func TestDecodeSIDUpdateRefreshesDTXState(t *testing.T) {
 func TestDecodeSIDFrameRejectsInvalidBit(t *testing.T) {
 	serial := make([]byte, 39)
 	serial[amrSIDRxModeBitOffset] = 2
-	if _, _, err := decodeSIDFrame(serial, true); err == nil {
+	if _, err := decodeSIDFrame(serial, true); err == nil {
 		t.Fatal("decodeSIDFrame(invalid SID mode bit) error = nil")
 	}
 }

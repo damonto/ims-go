@@ -53,7 +53,6 @@ type decoderCoreFrame struct {
 	exc2          [subframeSamples]int16
 	excp          [subframeSamples]int16
 	hfISF         [lpcOrder]int16
-	indices       [8]int16
 	qNew          int16
 }
 
@@ -99,11 +98,6 @@ func (c decoderSubframeContext) pitFlag() int16 {
 
 func (c decoderSubframeContext) outputOffset() int {
 	return c.offset + (c.offset >> 2)
-}
-
-type decodedSubframePitch struct {
-	t0     int16
-	t0Frac int16
 }
 
 func (s *decoderCoreState) decodeCore(
@@ -231,11 +225,11 @@ func (s *decoderCoreState) decodeSpeechSubframe(ctx decoderSubframeContext, dst 
 	if err := s.decodeSubframeInnovation(ctx, pitch); err != nil {
 		return err
 	}
-	gains, gainCode, err := s.decodeSubframeGain(ctx, pitch)
+	gains, err := s.decodeSubframeGain(ctx, pitch)
 	if err != nil {
 		return err
 	}
-	s.buildSynthesisExcitation(ctx, gains, gainCode)
+	s.buildSynthesisExcitation(ctx, gains)
 
 	corrGain, err := s.prepareSubframeSynthesis(ctx)
 	if err != nil {
@@ -244,22 +238,23 @@ func (s *decoderCoreState) decodeSpeechSubframe(ctx decoderSubframeContext, dst 
 	return s.synthesizeSubframe(ctx, dst, corrGain)
 }
 
-func (s *decoderCoreState) decodeSubframePitch(ctx decoderSubframeContext) (decodedSubframePitch, error) {
-	var pitch decodedSubframePitch
+func (s *decoderCoreState) decodeSubframePitch(ctx decoderSubframeContext) (pitchLag, error) {
+	var pitch pitchLag
 	pitchIndex, err := ctx.frame.cursor.read("pitch index")
 	if err != nil {
 		return pitch, err
 	}
-	t0, t0Frac, nextLagState := decodePitchLag(pitchIndex, ctx.frame.nbits, ctx.pitFlag(), ctx.frame.lagState)
-	ctx.frame.lagState = nextLagState
+	decoded := decodePitchLag(pitchIndex, ctx.frame.nbits, ctx.pitFlag(), ctx.frame.lagState)
+	pitch = decoded.lag
+	ctx.frame.lagState = decoded.state
 	if ctx.frame.badFrame {
 		var gainHistory [lagHistCount]int16
 		copy(gainHistory[:], s.decGain.pitchHistory2[:])
-		t0, s.seed3 = concealLag(gainHistory, s.lagHist, t0, s.oldT0, s.seed3, ctx.frame.unusableFrame)
-		t0Frac = 0
+		pitch.samples, s.seed3 = concealLag(gainHistory, s.lagHist, pitch.samples, s.oldT0, s.seed3, ctx.frame.unusableFrame)
+		pitch.fraction = 0
 	}
 
-	predictAdaptiveCodebook(ctx.frame.work[:], ctx.workOffset(), t0, t0Frac, subframeSamples+1)
+	predictAdaptiveCodebook(ctx.frame.work[:], ctx.workOffset(), pitch.samples, pitch.fraction, subframeSamples+1)
 
 	selectMode := int16(0)
 	if ctx.frame.unusableFrame {
@@ -274,14 +269,11 @@ func (s *decoderCoreState) decodeSubframePitch(ctx decoderSubframeContext) (deco
 		lowPassAdaptiveExcitation(ctx.frame.work[:], ctx.workOffset())
 	}
 
-	pitch.t0 = t0
-	pitch.t0Frac = t0Frac
 	return pitch, nil
 }
 
-func (s *decoderCoreState) decodeSubframeInnovation(ctx decoderSubframeContext, pitch decodedSubframePitch) error {
-	innovation, err := decodeInnovation(
-		&ctx.frame.cursor,
+func (s *decoderCoreState) decodeSubframeInnovation(ctx decoderSubframeContext, pitch pitchLag) error {
+	innovation, err := ctx.frame.cursor.decodeInnovation(
 		ctx.frame.mode,
 		ctx.frame.unusableFrame,
 		s.seed,
@@ -290,25 +282,28 @@ func (s *decoderCoreState) decodeSubframeInnovation(ctx decoderSubframeContext, 
 		return err
 	}
 	s.seed = innovation.seed
-	ctx.frame.indices = innovation.indices
 	ctx.frame.code = innovation.code
 	preemphasis(ctx.frame.code[:], s.tiltCode)
-	pitchLagForSharp := pitch.t0
-	if pitch.t0Frac > 2 {
+	pitchLagForSharp := pitch.samples
+	if pitch.fraction > 2 {
 		pitchLagForSharp++
 	}
 	sharpenPitch(ctx.frame.code[:], pitchLagForSharp, pitSharp)
 	return nil
 }
 
+type decodedSubframeGains struct {
+	raw        decodedGains
+	scaledCode int16
+}
+
 func (s *decoderCoreState) decodeSubframeGain(
 	ctx decoderSubframeContext,
-	pitch decodedSubframePitch,
-) (decodedGains, int16, error) {
-	var gains decodedGains
+	pitch pitchLag,
+) (decodedSubframeGains, error) {
 	gainIndex, err := ctx.frame.cursor.read("gain index")
 	if err != nil {
-		return gains, 0, err
+		return decodedSubframeGains{}, err
 	}
 	gainBits := int16(7)
 	if ctx.frame.mode <= Mode885 {
@@ -326,10 +321,10 @@ func (s *decoderCoreState) decodeSubframeGain(
 		subframeLength: subframeSamples,
 	})
 	if err != nil {
-		return gains, 0, fmt.Errorf("decode subframe gain: %w", err)
+		return decodedSubframeGains{}, fmt.Errorf("decode subframe gain: %w", err)
 	}
 	s.decGain = decoded.memory
-	gains = decoded.gains
+	gains := decoded.gains
 
 	ctx.frame.qNew = s.nextExcitationQ(gains.code)
 	gainCode := fxp.Round(fxp.Shl32(gains.code, ctx.frame.qNew))
@@ -341,17 +336,16 @@ func (s *decoderCoreState) decodeSubframeGain(
 
 	if !ctx.frame.badFrame {
 		copy(s.lagHist[1:], s.lagHist[:4])
-		s.lagHist[0] = pitch.t0
-		s.oldT0 = pitch.t0
+		s.lagHist[0] = pitch.samples
+		s.oldT0 = pitch.samples
 		s.oldT0Frac = 0
 	}
-	return gains, gainCode, nil
+	return decodedSubframeGains{raw: gains, scaledCode: gainCode}, nil
 }
 
 func (s *decoderCoreState) buildSynthesisExcitation(
 	ctx decoderSubframeContext,
-	gains decodedGains,
-	gainCode int16,
+	gains decodedSubframeGains,
 ) {
 	excitation := ctx.excitation()
 	copy(ctx.frame.exc2[:], excitation)
@@ -359,24 +353,24 @@ func (s *decoderCoreState) buildSynthesisExcitation(
 
 	pitchSharpness := int16(0)
 	if ctx.frame.mode <= Mode885 {
-		pitchSharpness = fxp.Shl16(gains.pitch, 1)
+		pitchSharpness = fxp.Shl16(gains.raw.pitch, 1)
 		if pitchSharpness > 16384 {
 			for i := range subframeSamples {
 				tmp := fxp.Mult(ctx.frame.exc2[i], pitchSharpness)
-				ctx.frame.excp[i] = fxp.Round(fxp.LMult(tmp, gains.pitch) >> 1)
+				ctx.frame.excp[i] = fxp.Round(fxp.LMult(tmp, gains.raw.pitch) >> 1)
 			}
 		}
 	}
 
-	voiceFac := voiceFactor(ctx.frame.exc2, -3, gains.pitch, ctx.frame.code, gainCode)
+	voiceFac := voiceFactor(ctx.frame.exc2, -3, gains.raw.pitch, ctx.frame.code, gains.scaledCode)
 	s.tiltCode = fxp.Add16(voiceFac>>2, 8192)
 
 	copy(ctx.frame.exc2[:], excitation)
 	maxExc := int32(1)
 	for i := range subframeSamples {
-		acc := fxp.LMult(ctx.frame.code[i], gainCode)
+		acc := fxp.LMult(ctx.frame.code[i], gains.scaledCode)
 		acc = fxp.Shl32(acc, 5)
-		acc = fxp.Add32(acc, fxp.LMult(excitation[i], gains.pitch))
+		acc = fxp.Add32(acc, fxp.LMult(excitation[i], gains.raw.pitch))
 		acc = fxp.Shl32(acc, 1)
 		sample := fxp.Round(acc)
 		excitation[i] = sample
@@ -389,17 +383,17 @@ func (s *decoderCoreState) buildSynthesisExcitation(
 	s.updateQHistory(fxp.Add16(fxp.NormS(int16(maxExc)), ctx.frame.qNew-1))
 
 	dispersed := phaseDispersion(
-		int16(gains.code>>16),
-		gains.pitch,
+		int16(gains.raw.code>>16),
+		gains.raw.pitch,
 		ctx.frame.code,
 		phaseDispersionMode(ctx.frame.mode),
 		s.dispMem,
 	)
 	ctx.frame.code = dispersed.code
 	s.dispMem = dispersed.memory
-	enhancedGain, gcThresh := enhanceCodeGain(s.gcThresh, gains.code, voiceFac, ctx.frame.lpc.stability)
+	enhancedGain, gcThresh := enhanceCodeGain(s.gcThresh, gains.raw.code, voiceFac, ctx.frame.lpc.stability)
 	s.gcThresh = gcThresh
-	enhanced := buildEnhancedExcitation(ctx.frame.exc2, ctx.frame.code, gains.pitch, enhancedGain, ctx.frame.qNew, voiceFac)
+	enhanced := buildEnhancedExcitation(ctx.frame.exc2, ctx.frame.code, gains.raw.pitch, enhancedGain, ctx.frame.qNew, voiceFac)
 	ctx.frame.exc2 = enhanced.excitation
 
 	if ctx.frame.mode <= Mode885 && pitchSharpness > 16384 {
@@ -433,17 +427,16 @@ func (s *decoderCoreState) prepareSubframeSynthesis(ctx decoderSubframeContext) 
 
 func (s *decoderCoreState) synthesizeSubframe(ctx decoderSubframeContext, dst []int16, corrGain int16) error {
 	outOffset := ctx.outputOffset()
-	_, err := s.synthesize(
-		ctx.lpc(),
-		ctx.frame.exc2[:],
-		ctx.frame.qNew,
-		dst[outOffset:outOffset+subframeSamples16k],
-		corrGain,
-		ctx.frame.hfISF[:],
-		ctx.frame.mode,
-		ctx.frame.dtxState,
-		ctx.frame.badFrame,
-	)
+	err := s.synthesize(dst[outOffset:outOffset+subframeSamples16k], subframeSynthesisInput{
+		lpc:        ctx.lpc(),
+		excitation: ctx.frame.exc2[:],
+		scale:      ctx.frame.qNew,
+		hfGain:     corrGain,
+		hfISF:      ctx.frame.hfISF[:],
+		mode:       ctx.frame.mode,
+		dtxState:   ctx.frame.dtxState,
+		badFrame:   ctx.frame.badFrame,
+	})
 	if err != nil {
 		return fmt.Errorf("synthesize decoded subframe: %w", err)
 	}
@@ -497,107 +490,39 @@ func lowPassAdaptiveExcitation(work []int16, offset int) {
 }
 
 type decodedInnovation struct {
-	seed    int16
-	indices [8]int16
-	code    [subframeSamples]int16
+	seed int16
+	code [subframeSamples]int16
 }
 
-func decodeInnovation(cursor *parameterCursor, mode Mode, unusableFrame bool, seed int16) (decodedInnovation, error) {
+func (c *parameterCursor) decodeInnovation(mode Mode, unusableFrame bool, seed int16) (decodedInnovation, error) {
 	out := decodedInnovation{seed: seed}
 	if unusableFrame {
-		for i := range subframeSamples {
+		for i := range out.code {
 			out.seed = nextNoise(out.seed)
 			out.code[i] = out.seed >> 3
 		}
 		return out, nil
 	}
-
-	read := func(count int) error {
-		for i := range count {
-			value, err := cursor.read("innovation index")
-			if err != nil {
-				return err
-			}
-			out.indices[i] = value
-		}
-		return nil
+	if !ValidMode(mode) {
+		return out, fmt.Errorf("decode innovation: invalid mode %d", mode)
 	}
 
-	switch mode {
-	case Mode660:
-		if err := read(1); err != nil {
-			return out, err
-		}
-		var err error
-		out.code, err = decodeAcelp2PIn64(out.indices[0])
+	format := speechCodebooks[mode]
+	var indices [8]int16
+	for i := range format.indices {
+		value, err := c.read("innovation index")
 		if err != nil {
 			return out, err
 		}
-	case Mode885:
-		if err := read(4); err != nil {
-			return out, err
-		}
-		var err error
-		out.code, err = decodeAcelp4PIn64(out.indices[:], 20)
-		if err != nil {
-			return out, err
-		}
-	case Mode1265:
-		if err := read(4); err != nil {
-			return out, err
-		}
-		var err error
-		out.code, err = decodeAcelp4PIn64(out.indices[:], 36)
-		if err != nil {
-			return out, err
-		}
-	case Mode1425:
-		if err := read(4); err != nil {
-			return out, err
-		}
-		var err error
-		out.code, err = decodeAcelp4PIn64(out.indices[:], 44)
-		if err != nil {
-			return out, err
-		}
-	case Mode1585:
-		if err := read(4); err != nil {
-			return out, err
-		}
-		var err error
-		out.code, err = decodeAcelp4PIn64(out.indices[:], 52)
-		if err != nil {
-			return out, err
-		}
-	case Mode1825:
-		if err := read(8); err != nil {
-			return out, err
-		}
-		var err error
-		out.code, err = decodeAcelp4PIn64(out.indices[:], 64)
-		if err != nil {
-			return out, err
-		}
-	case Mode1985:
-		if err := read(8); err != nil {
-			return out, err
-		}
-		var err error
-		out.code, err = decodeAcelp4PIn64(out.indices[:], 72)
-		if err != nil {
-			return out, err
-		}
-	default:
-		if err := read(8); err != nil {
-			return out, err
-		}
-		var err error
-		out.code, err = decodeAcelp4PIn64(out.indices[:], 88)
-		if err != nil {
-			return out, err
-		}
+		indices[i] = value
 	}
-	return out, nil
+	var err error
+	if mode == Mode660 {
+		out.code, err = decodeAcelp2PIn64(indices[0])
+	} else {
+		out.code, err = decodeAcelp4PIn64(indices[:format.indices], format.bits)
+	}
+	return out, err
 }
 
 func interpolateISFForSubframe(old []int16, current []int16, subframe int) ([lpcOrder]int16, error) {

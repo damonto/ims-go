@@ -77,7 +77,8 @@ func TestEncoderLagWindowPreservesEnergyAndScalesLags(t *testing.T) {
 		rh[i], rl[i] = fxp.LExtract(0x20000000)
 	}
 
-	rh, rl = encoderLagWindow(rh, rl)
+	corr := (encoderAutocorrelationResult{rh: rh, rl: rl}).windowed()
+	rh, rl = corr.rh, corr.rl
 
 	r0 := fxp.LComp(rh[0], rl[0])
 	if r0 != 0x40000000 {

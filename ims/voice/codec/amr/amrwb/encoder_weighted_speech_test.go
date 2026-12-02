@@ -111,12 +111,12 @@ func TestDecimateWeightedSpeechBy2(t *testing.T) {
 func TestBuildWeightedSpeechFromLPCAnalysis(t *testing.T) {
 	enc := newPreparedEncoder(t, Mode885)
 	params := make([]int16, mustParameterCount(t, Mode885))
-	lpc, _, err := enc.encodeLPCParameters(params)
+	lpc, err := enc.encodeLPCParameters(params)
 	if err != nil {
 		t.Fatalf("encodeLPCParameters() error = %v", err)
 	}
 
-	got, err := enc.buildWeightedSpeech(lpc.a[:])
+	got, err := enc.buildWeightedSpeech(lpc.unquantized.a[:])
 
 	if err != nil {
 		t.Fatalf("buildWeightedSpeech() error = %v", err)

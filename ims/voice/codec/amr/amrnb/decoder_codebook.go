@@ -111,17 +111,17 @@ func decode4I40At17Bits(sign, index int16) [subframeSamples]int16 {
 
 func decode8I40At31Bits(index []int16) [subframeSamples]int16 {
 	var code [subframeSamples]int16
-	signs, positions := decompressCode31(index)
+	pulses := decompressCode31(index)
 
 	for track := range int16(4) {
-		pos1 := (positions[track] << 2) + track
+		pos1 := (pulses.positions[track] << 2) + track
 		sign := int16(8191)
-		if signs[track] != 0 {
+		if pulses.signs[track] != 0 {
 			sign = -8191
 		}
 		code[pos1] = sign
 
-		pos2 := (positions[track+4] << 2) + track
+		pos2 := (pulses.positions[track+4] << 2) + track
 		if pos2 < pos1 {
 			sign = fxp.Neg16(sign)
 		}
@@ -150,20 +150,24 @@ func decode10I40At35Bits(index []int16) [subframeSamples]int16 {
 	return code
 }
 
-func decompressCode31(index []int16) ([4]int16, [8]int16) {
-	var signs [4]int16
-	copy(signs[:], index[:4])
-	var positions [8]int16
+type decompressedCode31 struct {
+	signs     [4]int16
+	positions [8]int16
+}
+
+func decompressCode31(index []int16) decompressedCode31 {
+	var out decompressedCode31
+	copy(out.signs[:], index[:4])
 
 	msbs := index[4] >> 3
 	lsbs := index[4] & 7
 	group := decompress10(msbs, lsbs)
-	positions[0], positions[4], positions[1] = group[0], group[1], group[2]
+	out.positions[0], out.positions[4], out.positions[1] = group[0], group[1], group[2]
 
 	msbs = index[5] >> 3
 	lsbs = index[5] & 7
 	group = decompress10(msbs, lsbs)
-	positions[2], positions[6], positions[5] = group[0], group[1], group[2]
+	out.positions[2], out.positions[6], out.positions[5] = group[0], group[1], group[2]
 
 	msbs = index[6] >> 2
 	lsbs = index[6] & 3
@@ -173,9 +177,9 @@ func decompressCode31(index []int16) ([4]int16, [8]int16) {
 	if div5&1 == 1 {
 		rem5 = 4 - rem5
 	}
-	positions[3] = rem5*2 + (lsbs & 1)
-	positions[7] = div5*2 + (lsbs >> 1)
-	return signs, positions
+	out.positions[3] = rem5*2 + (lsbs & 1)
+	out.positions[7] = div5*2 + (lsbs >> 1)
+	return out
 }
 
 func decompress10(msbs, lsbs int16) [3]int16 {
@@ -192,10 +196,6 @@ func decompress10(msbs, lsbs int16) [3]int16 {
 		div5*2 + (lsbsMod4 >> 1),
 		div25*2 + (lsbs >> 2),
 	}
-}
-
-func clearCodeVector(code []int16) {
-	clear(code)
 }
 
 func signedPulse(signBit int16) int16 {

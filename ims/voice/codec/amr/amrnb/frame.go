@@ -6,116 +6,73 @@ import (
 	amrpayload "github.com/damonto/ims-go/ims/voice/codec/amr/payload"
 )
 
-var frameSpec = amrpayload.Spec{
-	Codec: "AMR-NB",
-	ValidMode: func(mode int) bool {
-		return validWireFrameType(Mode(mode))
-	},
-	FrameBytes: func(mode int) (int, error) {
-		return FrameBytes(Mode(mode))
-	},
-}
+var frameSpec = amrpayload.Spec[Mode]{Codec: "AMR-NB", FrameBytes: FrameBytes}
 
 // Frame is one AMR-NB access unit without an RTP CMR byte.
-type Frame struct {
-	Mode    Mode
-	Quality bool
-	Data    []byte
-}
+type Frame amrpayload.Frame[Mode]
 
 // FrameHeader is one AMR-NB ToC byte for a single-frame binary payload.
-type FrameHeader struct {
-	Mode    Mode
-	Quality bool
-}
+type FrameHeader amrpayload.Header[Mode]
 
 // AppendBinary appends the AMR-NB ToC byte for h.
 func (h FrameHeader) AppendBinary(dst []byte) ([]byte, error) {
-	return frameSpec.AppendHeader(dst, h.payloadHeader())
+	return frameSpec.AppendHeader(dst, amrpayload.Header[Mode](h))
 }
 
 // MarshalBinary returns the AMR-NB ToC byte for h.
 func (h FrameHeader) MarshalBinary() ([]byte, error) {
-	return frameSpec.MarshalHeader(h.payloadHeader())
+	return h.AppendBinary(nil)
 }
 
 // WriteTo writes one AMR-NB ToC byte to w.
 func (h FrameHeader) WriteTo(w io.Writer) (int64, error) {
-	return frameSpec.WriteHeader(w, h.payloadHeader())
+	return frameSpec.WriteHeader(w, amrpayload.Header[Mode](h))
 }
 
 // UnmarshalBinary decodes one AMR-NB ToC byte into h.
 func (h *FrameHeader) UnmarshalBinary(data []byte) error {
-	var header amrpayload.Header
-	if err := frameSpec.UnmarshalHeader(&header, data); err != nil {
+	header, err := frameSpec.DecodeHeader(data)
+	if err != nil {
 		return err
 	}
-	h.setPayloadHeader(header)
+	*h = FrameHeader(header)
 	return nil
 }
 
-// ReadHeaderFrom reads one AMR-NB ToC byte from r.
-func (h *FrameHeader) ReadHeaderFrom(r io.Reader) (int64, error) {
-	var header amrpayload.Header
-	n, err := frameSpec.ReadHeader(r, &header)
-	if err != nil {
-		return n, err
-	}
-	h.setPayloadHeader(header)
-	return n, nil
+// ReadFrameHeader reads one AMR-NB ToC byte and reports the bytes consumed.
+func ReadFrameHeader(r io.Reader) (FrameHeader, int64, error) {
+	header, n, err := frameSpec.ReadHeader(r)
+	return FrameHeader(header), n, err
 }
 
 // AppendBinary appends the AMR-NB ToC byte and speech bytes for f.
 func (f Frame) AppendBinary(dst []byte) ([]byte, error) {
-	return frameSpec.AppendFrame(dst, f.payloadFrame())
+	return frameSpec.AppendFrame(dst, amrpayload.Frame[Mode](f))
 }
 
 // MarshalBinary returns the AMR-NB ToC byte and speech bytes for f.
 func (f Frame) MarshalBinary() ([]byte, error) {
-	return frameSpec.MarshalFrame(f.payloadFrame())
+	return f.AppendBinary(nil)
 }
 
 // UnmarshalBinary decodes one AMR-NB frame encoded as ToC byte plus speech bytes.
 func (f *Frame) UnmarshalBinary(data []byte) error {
-	frame := amrpayload.Frame{Data: f.Data}
-	if err := frameSpec.UnmarshalFrame(&frame, data); err != nil {
+	frame, err := frameSpec.DecodeFrame(f.Data, data)
+	if err != nil {
 		return err
 	}
-	f.setPayloadFrame(frame)
+	*f = Frame(frame)
 	return nil
 }
 
 // WriteTo writes one AMR-NB binary frame to w.
 func (f Frame) WriteTo(w io.Writer) (int64, error) {
-	return frameSpec.WriteFrame(w, f.payloadFrame())
+	return frameSpec.WriteFrame(w, amrpayload.Frame[Mode](f))
 }
 
-// ReadFrameFrom reads one AMR-NB binary frame from r.
-func (f *Frame) ReadFrameFrom(r io.Reader) (int64, error) {
-	frame := amrpayload.Frame{Data: f.Data}
-	n, err := frameSpec.ReadFrame(r, &frame)
-	if err != nil {
-		return n, err
-	}
-	f.setPayloadFrame(frame)
-	return n, nil
-}
-
-func (h FrameHeader) payloadHeader() amrpayload.Header {
-	return amrpayload.Header{Mode: int(h.Mode), Quality: h.Quality}
-}
-
-func (h *FrameHeader) setPayloadHeader(header amrpayload.Header) {
-	h.Mode = Mode(header.Mode)
-	h.Quality = header.Quality
-}
-
-func (f Frame) payloadFrame() amrpayload.Frame {
-	return amrpayload.Frame{Mode: int(f.Mode), Quality: f.Quality, Data: f.Data}
-}
-
-func (f *Frame) setPayloadFrame(frame amrpayload.Frame) {
-	f.Mode = Mode(frame.Mode)
-	f.Quality = frame.Quality
-	f.Data = frame.Data
+// ReadFrame reads one AMR-NB binary frame and reports the bytes consumed.
+// It reuses dst when possible. A short speech read can overwrite part of dst.
+func ReadFrame(r io.Reader, dst []byte) (Frame, int64, error) {
+	frame, n, err := frameSpec.ReadFrame(r, dst)
+	return Frame(frame), n, err
 }

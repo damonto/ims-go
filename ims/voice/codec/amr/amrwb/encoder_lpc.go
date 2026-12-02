@@ -43,8 +43,8 @@ func (s *encoderLPCState) analyze(oldSpeech []int16, speech12k8 []int16) (encode
 	if err != nil {
 		return out, fmt.Errorf("analyze LPC: %w", err)
 	}
-	rh, rl := encoderLagWindow(corr.rh, corr.rl)
-	levinson, err := s.levinson.levinson(rh[:], rl[:])
+	corr = corr.windowed()
+	levinson, err := s.levinson.levinson(corr.rh[:], corr.rl[:])
 	if err != nil {
 		return out, fmt.Errorf("analyze LPC: %w", err)
 	}

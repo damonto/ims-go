@@ -30,11 +30,8 @@ type decoderFrame struct {
 }
 
 type decodedSpeechFrame struct {
-	samples []int16
-}
-
-func (s *decoderCoreState) decodeGoodFrame(mode Mode, params []int16, dst []int16) (int, decodedSpeechFrame, error) {
-	return s.decodeSpeechFrame(mode, params, dst, speechFrameOptions{})
+	samples  []int16
+	consumed int
 }
 
 type speechFrameOptions struct {
@@ -47,16 +44,16 @@ func (s *decoderCoreState) decodeSpeechFrame(
 	params []int16,
 	dst []int16,
 	options speechFrameOptions,
-) (int, decodedSpeechFrame, error) {
+) (decodedSpeechFrame, error) {
 	if mode < Mode475 || mode > Mode1220 {
-		return 0, decodedSpeechFrame{}, fmt.Errorf("AMR-NB speech mode %d is not supported", mode)
+		return decodedSpeechFrame{}, fmt.Errorf("AMR-NB speech mode %d is not supported", mode)
 	}
 
 	s.updateBadFrameState(options.badFrame)
 	prevLSF := s.lsfState.pastLSFQ
 	consumed, err := s.decodeFrameLPC(mode, params, options.badFrame)
 	if err != nil {
-		return 0, decodedSpeechFrame{}, err
+		return decodedSpeechFrame{}, err
 	}
 
 	if cap(dst) < FrameSamples {
@@ -69,9 +66,9 @@ func (s *decoderCoreState) decodeSpeechFrame(
 	for subframe := range 4 {
 		subframeLSF, err := interpolateLSF(prevLSF[:], s.lsfState.pastLSFQ[:], subframe)
 		if err != nil {
-			return 0, decodedSpeechFrame{}, err
+			return decodedSpeechFrame{}, err
 		}
-		used, decoded, err := s.decodeGoodSubframe(decodeGoodSubframeInput{
+		decoded, err := s.decodeGoodSubframe(decodeGoodSubframeInput{
 			mode:             mode,
 			subframe:         subframe,
 			params:           params[consumed:],
@@ -81,9 +78,9 @@ func (s *decoderCoreState) decodeSpeechFrame(
 			lsfForCBGain:     subframeLSF[:],
 		})
 		if err != nil {
-			return 0, decodedSpeechFrame{}, fmt.Errorf("AMR-NB speech subframe %d: %w", subframe, err)
+			return decodedSpeechFrame{}, fmt.Errorf("AMR-NB speech subframe %d: %w", subframe, err)
 		}
-		consumed += used
+		consumed += decoded.consumed
 		dst = append(dst, decoded.samples...)
 	}
 	s.inBackgroundNoise, s.voicedHangover = s.background.detect(s.ltpGainHistory[:], dst, s.voicedHangover)
@@ -92,7 +89,7 @@ func (s *decoderCoreState) decodeSpeechFrame(
 	s.prevBF = options.badFrame
 	s.prevPDF = options.potentialDegrade
 
-	return consumed, decodedSpeechFrame{samples: dst}, nil
+	return decodedSpeechFrame{samples: dst, consumed: consumed}, nil
 }
 
 func (s *decoderCoreState) decodeFrameLPC(mode Mode, params []int16, badFrame bool) (int, error) {
@@ -117,34 +114,33 @@ func prepareDecoderFrame(
 	dstSerial []byte,
 	dstParams []int16,
 	prevMode Mode,
-	frameType Mode,
-	speech []byte,
-	quality bool,
+	frame Frame,
 ) (decoderFrame, error) {
-	if frameType == ModeNoData {
+	if frame.Mode == ModeNoData {
 		return decoderFrame{mode: prevMode, rxType: RXNoData}, nil
 	}
-	if !validWireFrameType(frameType) {
-		return decoderFrame{}, fmt.Errorf("AMR-NB frame type %d is not supported", frameType)
+	if !validWireFrameType(frame.Mode) {
+		return decoderFrame{}, fmt.Errorf("AMR-NB frame type %d is not supported", frame.Mode)
 	}
 
-	payload := Speech{Mode: frameType, Serial: dstSerial}
-	err := payload.UnmarshalBinary(speech)
+	payload := Speech{Mode: frame.Mode, Serial: dstSerial}
+	err := payload.UnmarshalBinary(frame.Data)
 	if err != nil {
 		return decoderFrame{}, err
 	}
 	serial := payload.Serial
-	mode := frameType
+	mode := frame.Mode
 	rxType := RXFrameType(RXSpeechGood)
-	if !quality {
+	if !frame.Quality {
 		rxType = RXSpeechBad
 	}
 
-	if frameType == ModeDTX {
-		mode, rxType, err = decodeSIDFrame(serial, quality)
+	if frame.Mode == ModeDTX {
+		sid, err := decodeSIDFrame(serial, frame.Quality)
 		if err != nil {
 			return decoderFrame{}, err
 		}
+		mode, rxType = sid.mode, sid.rxType
 	}
 
 	params, err := decoderFrameParams(dstParams, mode, rxType, serial)
@@ -159,31 +155,36 @@ func prepareDecoderFrame(
 	}, nil
 }
 
-func decodeSIDFrame(serial []byte, quality bool) (Mode, RXFrameType, error) {
+type decodedSIDFrame struct {
+	mode   Mode
+	rxType RXFrameType
+}
+
+func decodeSIDFrame(serial []byte, quality bool) (decodedSIDFrame, error) {
 	if len(serial) != frameBits[ModeDTX] {
-		return 0, 0, fmt.Errorf("AMR-NB SID serial bit count %d, want %d", len(serial), frameBits[ModeDTX])
+		return decodedSIDFrame{}, fmt.Errorf("AMR-NB SID serial bit count %d, want %d", len(serial), frameBits[ModeDTX])
 	}
 	mode := 0
 	for i := range numAMRSIDRxModeBits {
 		bit := serial[amrSIDRxModeBitOffset+i]
 		if bit > 1 {
-			return 0, 0, fmt.Errorf("AMR-NB SID mode bit %d is %d, want 0 or 1", i, bit)
+			return decodedSIDFrame{}, fmt.Errorf("AMR-NB SID mode bit %d is %d, want 0 or 1", i, bit)
 		}
 		mode |= int(bit) << i
 	}
 	if mode < int(Mode475) || mode > int(Mode1220) {
-		return 0, 0, fmt.Errorf("AMR-NB SID mode %d is not a speech mode", mode)
+		return decodedSIDFrame{}, fmt.Errorf("AMR-NB SID mode %d is not a speech mode", mode)
 	}
 	if !quality {
-		return Mode(mode), RXSIDBad, nil
+		return decodedSIDFrame{mode: Mode(mode), rxType: RXSIDBad}, nil
 	}
 	if serial[amrSIDRxTypeBitOffset] == 0 {
-		return Mode(mode), RXSIDFirst, nil
+		return decodedSIDFrame{mode: Mode(mode), rxType: RXSIDFirst}, nil
 	}
 	if serial[amrSIDRxTypeBitOffset] == 1 {
-		return Mode(mode), RXSIDUpdate, nil
+		return decodedSIDFrame{mode: Mode(mode), rxType: RXSIDUpdate}, nil
 	}
-	return 0, 0, fmt.Errorf("AMR-NB SID RX type bit is %d, want 0 or 1", serial[amrSIDRxTypeBitOffset])
+	return decodedSIDFrame{}, fmt.Errorf("AMR-NB SID RX type bit is %d, want 0 or 1", serial[amrSIDRxTypeBitOffset])
 }
 
 func validWireFrameType(mode Mode) bool {

@@ -47,7 +47,7 @@ func TestDGainCodeKnownVectors(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			state := newGainPredState()
 
-			got := dGainCode(&state, tt.mode, tt.index, code)
+			got := state.decodeCodeGain(tt.mode, tt.index, code)
 
 			if got != tt.want {
 				t.Fatalf("dGainCode = %d, want %d", got, tt.want)
@@ -84,11 +84,11 @@ func TestDecGainKnownVectors(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			state := newGainPredState()
 
-			gotPit, gotCode := decGain(&state, tt.mode, tt.index, code, tt.evenSubfr)
+			got := state.decodeJointGain(tt.mode, tt.index, code, tt.evenSubfr)
 
-			if gotPit != tt.wantPit || gotCode != tt.wantCode {
+			if got.pitch != tt.wantPit || got.code != tt.wantCode {
 				t.Fatalf("decGain = (%d, %d), want (%d, %d)",
-					gotPit, gotCode, tt.wantPit, tt.wantCode)
+					got.pitch, got.code, tt.wantPit, tt.wantCode)
 			}
 			if state.pastQuaEn[0] != tt.wantEner {
 				t.Fatalf("pastQuaEn[0] = %d, want %d", state.pastQuaEn[0], tt.wantEner)

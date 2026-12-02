@@ -15,8 +15,8 @@ func TestDTXDecStateReset(t *testing.T) {
 	if state.logEnergy != dtxInitialLogEnergy || state.oldLogEnergy != dtxInitialLogEnergy {
 		t.Fatalf("log energy = %d/%d, want %d", state.logEnergy, state.oldLogEnergy, dtxInitialLogEnergy)
 	}
-	if state.pnSeedRX != pnInitialSeed {
-		t.Fatalf("pnSeedRX = %#x, want %#x", state.pnSeedRX, pnInitialSeed)
+	if state.noise != pnInitialSeed {
+		t.Fatalf("noise = %#x, want %#x", state.noise, pnInitialSeed)
 	}
 	if state.globalState != dtxStateDTX {
 		t.Fatalf("globalState = %d, want %d", state.globalState, dtxStateDTX)

@@ -138,37 +138,50 @@ func (s *encoderVADState) activeWithPower(pcm []int16, powerPCM []int16) (bool, 
 		s.complexLow &= 0x3fff
 	}
 
-	var level [vad1Bands]int16
-	s.filterBank(pcm, level[:])
+	level := s.filterBank(pcm)
 	return s.decision(level[:], power), nil
 }
 
-func (s *encoderVADState) filterBank(input []int16, level []int16) {
-	tmp, firstStageState := vad1FirstFilterStage(input, s.data5[0])
-	s.data5[0] = firstStageState
+func (s *encoderVADState) filterBank(input []int16) [vad1Bands]int16 {
+	tmp := s.firstFilterStage(input)
 	for i := range FrameSamples / 4 {
-		tmp[4*i], tmp[4*i+2] = vad1Filter5(tmp[4*i], tmp[4*i+2], s.data5[1][:])
-		tmp[4*i+1], tmp[4*i+3] = vad1Filter5(tmp[4*i+1], tmp[4*i+3], s.data5[2][:])
+		filtered := vad1Filter5(tmp[4*i], tmp[4*i+2], s.data5[1])
+		tmp[4*i], tmp[4*i+2] = filtered.low, filtered.high
+		s.data5[1] = filtered.memory
+		filtered = vad1Filter5(tmp[4*i+1], tmp[4*i+3], s.data5[2])
+		tmp[4*i+1], tmp[4*i+3] = filtered.low, filtered.high
+		s.data5[2] = filtered.memory
 	}
 	for i := range FrameSamples / 8 {
-		tmp[8*i], tmp[8*i+4], s.data3[0] = vad1Filter3(tmp[8*i], tmp[8*i+4], s.data3[0])
-		tmp[8*i+2], tmp[8*i+6], s.data3[1] = vad1Filter3(tmp[8*i+2], tmp[8*i+6], s.data3[1])
-		tmp[8*i+3], tmp[8*i+7], s.data3[4] = vad1Filter3(tmp[8*i+3], tmp[8*i+7], s.data3[4])
+		split := vad1Filter3(tmp[8*i], tmp[8*i+4], s.data3[0])
+		tmp[8*i], tmp[8*i+4] = split.low, split.high
+		s.data3[0] = split.memory
+		split = vad1Filter3(tmp[8*i+2], tmp[8*i+6], s.data3[1])
+		tmp[8*i+2], tmp[8*i+6] = split.low, split.high
+		s.data3[1] = split.memory
+		split = vad1Filter3(tmp[8*i+3], tmp[8*i+7], s.data3[4])
+		tmp[8*i+3], tmp[8*i+7] = split.low, split.high
+		s.data3[4] = split.memory
 	}
 	for i := range FrameSamples / 16 {
-		tmp[16*i], tmp[16*i+8], s.data3[2] = vad1Filter3(tmp[16*i], tmp[16*i+8], s.data3[2])
-		tmp[16*i+4], tmp[16*i+12], s.data3[3] = vad1Filter3(tmp[16*i+4], tmp[16*i+12], s.data3[3])
+		split := vad1Filter3(tmp[16*i], tmp[16*i+8], s.data3[2])
+		tmp[16*i], tmp[16*i+8] = split.low, split.high
+		s.data3[2] = split.memory
+		split = vad1Filter3(tmp[16*i+4], tmp[16*i+12], s.data3[3])
+		tmp[16*i+4], tmp[16*i+12] = split.low, split.high
+		s.data3[3] = split.memory
 	}
 
+	var level [vad1Bands]int16
 	for i, band := range vad1LevelBands {
 		level[i], s.subLevel[i] = band.Calculate(tmp[:], s.subLevel[i])
 	}
+	return level
 }
 
-func vad1FirstFilterStage(input []int16, data [2]int16) ([FrameSamples]int16, [2]int16) {
+func (s *encoderVADState) firstFilterStage(input []int16) [FrameSamples]int16 {
 	var out [FrameSamples]int16
-	data0 := data[0]
-	data1 := data[1]
+	data0, data1 := s.data5[0][0], s.data5[0][1]
 	for i := range FrameSamples / 4 {
 		temp0 := fxp.Sub16(fxp.Shr16(input[4*i], 2), fxp.Mult(vad1Coeff51, data0))
 		temp1 := fxp.Add16(data0, fxp.Mult(vad1Coeff51, temp0))
@@ -188,7 +201,8 @@ func vad1FirstFilterStage(input []int16, data [2]int16) ([FrameSamples]int16, [2
 		out[4*i+2] = fxp.Add16(temp1, temp2)
 		out[4*i+3] = fxp.Sub16(temp1, temp2)
 	}
-	return out, [2]int16{data0, data1}
+	s.data5[0] = [2]int16{data0, data1}
+	return out
 }
 
 func (s *encoderVADState) decision(level []int16, power int32) bool {
@@ -420,7 +434,12 @@ func (s *encoderVADState) complexVAD(lowPower bool) int16 {
 	return 0
 }
 
-func vad1Filter5(in0 int16, in1 int16, data []int16) (int16, int16) {
+type filter5Result struct {
+	low, high int16
+	memory    [2]int16
+}
+
+func vad1Filter5(in0, in1 int16, data [2]int16) filter5Result {
 	temp0 := fxp.Sub16(in0, fxp.Mult(vad1Coeff51, data[0]))
 	temp1 := fxp.Add16(data[0], fxp.Mult(vad1Coeff51, temp0))
 	data[0] = temp0
@@ -429,13 +448,18 @@ func vad1Filter5(in0 int16, in1 int16, data []int16) (int16, int16) {
 	temp2 := fxp.Add16(data[1], fxp.Mult(vad1Coeff52, temp0))
 	data[1] = temp0
 
-	return vad1HalfAdd(temp1, temp2), vad1HalfSub(temp1, temp2)
+	return filter5Result{low: vad1HalfAdd(temp1, temp2), high: vad1HalfSub(temp1, temp2), memory: data}
 }
 
-func vad1Filter3(in0 int16, in1 int16, data int16) (int16, int16, int16) {
+type filter3Result struct {
+	low, high int16
+	memory    int16
+}
+
+func vad1Filter3(in0, in1, data int16) filter3Result {
 	temp1 := fxp.Sub16(in1, fxp.Mult(vad1Coeff3, data))
 	temp2 := fxp.Add16(data, fxp.Mult(vad1Coeff3, temp1))
-	return vad1HalfAdd(in0, temp2), vad1HalfSub(in0, temp2), temp1
+	return filter3Result{low: vad1HalfAdd(in0, temp2), high: vad1HalfSub(in0, temp2), memory: temp1}
 }
 
 func vad1HalfAdd(a int16, b int16) int16 {

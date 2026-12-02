@@ -94,53 +94,33 @@ func TestDecode10I40At35BitsKnownVector(t *testing.T) {
 	})
 }
 
-func TestDecoderCoreFixedCodebookScratch(t *testing.T) {
-	state := newDecoderCoreState()
-	state.code[0] = 111
-
-	code := state.decodeFixed2I40At9Bits(0, 3, 0)
-	assertOnlyPulses(t, code[:], map[int]int16{
-		0: 8191,
-		2: 8191,
-	})
-
-	code = state.decodeFixed2I40At11Bits(0, 0)
-	assertOnlyPulses(t, code[:], map[int]int16{
-		1: -8192,
-		0: -8192,
-	})
-
-	code = state.decodeFixed3I40At14Bits(0, 0)
-	assertOnlyPulses(t, code[:], map[int]int16{
-		0: -8192,
-		1: -8192,
-		2: -8192,
-	})
-
-	code = state.decodeFixed4I40At17Bits(0, 0)
-	assertOnlyPulses(t, code[:], map[int]int16{
-		0: -8192,
-		1: -8192,
-		2: -8192,
-		3: -8192,
-	})
-
-	code = state.decodeFixed8I40At31Bits([]int16{0, 0, 0, 0, 0, 0, 0})
-	assertOnlyPulses(t, code[:], map[int]int16{
-		0: 16382,
-		1: 16382,
-		2: 16382,
-		3: 16382,
-	})
-
-	code = state.decodeFixed10I40At35Bits([]int16{0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
-	assertOnlyPulses(t, code, map[int]int16{
-		0: 8192,
-		1: 8192,
-		2: 8192,
-		3: 8192,
-		4: 8192,
-	})
+func TestDecodeSubframeFixedSelectsCodebookByMode(t *testing.T) {
+	tests := []struct {
+		name   string
+		mode   Mode
+		params []int16
+		pulses map[int]int16
+	}{
+		{"MR475", Mode475, []int16{0, 3}, map[int]int16{0: 8191, 2: 8191}},
+		{"MR590", Mode590, make([]int16, 2), map[int]int16{0: -8192, 1: -8192}},
+		{"MR670", Mode670, make([]int16, 2), map[int]int16{0: -8192, 1: -8192, 2: -8192}},
+		{"MR740", Mode740, make([]int16, 2), map[int]int16{0: -8192, 1: -8192, 2: -8192, 3: -8192}},
+		{"MR102", Mode1020, make([]int16, 7), map[int]int16{0: 16382, 1: 16382, 2: 16382, 3: 16382}},
+		{"MR122", Mode1220, make([]int16, 11), map[int]int16{0: 8192, 1: 8192, 2: 8192, 3: 8192, 4: 8192}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			state := newDecoderCoreState()
+			got, err := state.decodeSubframeFixed(tt.mode, 0, tt.params, false)
+			if err != nil {
+				t.Fatalf("decodeSubframeFixed() error = %v", err)
+			}
+			if got.consumed != len(tt.params) {
+				t.Fatalf("decodeSubframeFixed() consumed %d params, want %d", got.consumed, len(tt.params))
+			}
+			assertOnlyPulses(t, got.code[:], tt.pulses)
+		})
+	}
 }
 
 func assertOnlyPulses(t *testing.T, code []int16, pulses map[int]int16) {

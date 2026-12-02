@@ -67,17 +67,15 @@ func TestAnalyzeSubframePitchRejectsShortParamsWithoutWrites(t *testing.T) {
 				excitation: excitation[:],
 				subframe:   0,
 			}
-			sf := encoderSubframePitch{}
-			sf.target[0] = 123
+			target := subframeTarget{signal: [subframeSamples]int16{123}}
 			params := make([]int16, tt.size)
 			excitationBefore := excitation
-			sfBefore := sf
 			pitchClipBefore := enc.pitchClip
 
-			if _, err := enc.analyzeSubframePitch(ctx, &sf, initialPitchLagState(40), params); err == nil {
+			if _, err := enc.analyzeSubframePitch(ctx, target, initialPitchLagState(40), params); err == nil {
 				t.Fatal("analyzeSubframePitch() error = nil")
 			}
-			if excitation != excitationBefore || sf != sfBefore || enc.pitchClip != pitchClipBefore {
+			if excitation != excitationBefore || enc.pitchClip != pitchClipBefore {
 				t.Fatal("analyzeSubframePitch() changed state after parameter validation error")
 			}
 			for i, value := range params {
@@ -135,7 +133,7 @@ func TestSearchSubframeCodebookRejectsShortParamsWithoutChangingSubframe(t *test
 			params := make([]int16, codeIndex+tt.count-1)
 			sfBefore := sf
 
-			if err := enc.searchSubframeCodebook(&sf, params); err == nil {
+			if _, err := enc.searchSubframeCodebook(&sf, params); err == nil {
 				t.Fatal("searchSubframeCodebook() error = nil")
 			}
 			if sf != sfBefore {

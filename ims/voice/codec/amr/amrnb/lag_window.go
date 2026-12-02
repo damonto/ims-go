@@ -19,10 +19,10 @@ var lagWindowL = [...]int16{
 	28992, 24384, 7360, 19520, 14784,
 }
 
-func lagWindow(rh, rl [lpcCoeffCount]int16) ([lpcCoeffCount]int16, [lpcCoeffCount]int16) {
+func (c autocorrelationResult) windowed() autocorrelationResult {
 	for i := 1; i <= lpcOrder; i++ {
-		value := fxp.Mpy32(rh[i], rl[i], lagWindowH[i-1], lagWindowL[i-1])
-		rh[i], rl[i] = fxp.LExtract(value)
+		value := fxp.Mpy32(c.rh[i], c.rl[i], lagWindowH[i-1], lagWindowL[i-1])
+		c.rh[i], c.rl[i] = fxp.LExtract(value)
 	}
-	return rh, rl
+	return c
 }

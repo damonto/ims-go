@@ -65,10 +65,10 @@ func TestACELP4T64At20BitsCodewordRoundTrip(t *testing.T) {
 	h[2] = -768
 	h[3] = 384
 
-	got, err := acelp4T64At20Bits(dn, cn, h)
+	got, err := acelp4t64Indexed(dn, cn, h, 20, nBits885)
 
 	if err != nil {
-		t.Fatalf("acelp4T64At20Bits() error = %v", err)
+		t.Fatalf("acelp4t64Indexed(20 bits) error = %v", err)
 	}
 	for i, index := range got.indices[:got.indexCount] {
 		if index < 0 || index >= 1<<5 {
@@ -102,10 +102,10 @@ func TestACELP4T64At36BitsCodewordRoundTrip(t *testing.T) {
 	h[2] = -768
 	h[3] = 384
 
-	got, err := acelp4T64At36Bits(dn, cn, h)
+	got, err := acelp4t64Indexed(dn, cn, h, 36, nBits1265)
 
 	if err != nil {
-		t.Fatalf("acelp4T64At36Bits() error = %v", err)
+		t.Fatalf("acelp4t64Indexed(36 bits) error = %v", err)
 	}
 	for i, index := range got.indices[:got.indexCount] {
 		if index < 0 || index >= 1<<9 {

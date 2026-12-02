@@ -21,7 +21,7 @@ func TestQuantizeMR122CodeGainMatchesDecoderGain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("quantizeMR122() error = %v", err)
 	}
-	decodedGain := dGainCode(&dec, Mode1220, got.index, code)
+	decodedGain := dec.decodeCodeGain(Mode1220, got.index, code)
 
 	if got.index < 0 || got.index > 31 {
 		t.Fatalf("index = %d, want 0..31", got.index)
@@ -111,16 +111,16 @@ func TestQuantizeJointGainMatchesDecoderGain(t *testing.T) {
 		gpLimit: gpClip,
 		code:    code,
 	})
-	decodedPit, decodedCode := decGain(&dec, Mode1020, got.index, code, 1)
+	decoded := dec.decodeJointGain(Mode1020, got.index, code, 1)
 
 	if got.index < 0 || got.index >= int16(len(tableGainHighrates)/4) {
 		t.Fatalf("index = %d, want high-rate table range", got.index)
 	}
-	if decodedPit != got.pitchGain {
-		t.Fatalf("decoded pitch gain = %d, want encoder gain %d", decodedPit, got.pitchGain)
+	if decoded.pitch != got.pitchGain {
+		t.Fatalf("decoded pitch gain = %d, want encoder gain %d", decoded.pitch, got.pitchGain)
 	}
-	if decodedCode != got.gain {
-		t.Fatalf("decoded code gain = %d, want encoder gain %d", decodedCode, got.gain)
+	if decoded.code != got.gain {
+		t.Fatalf("decoded code gain = %d, want encoder gain %d", decoded.code, got.gain)
 	}
 	if enc.pred.pastQuaEn[0] != dec.pastQuaEn[0] {
 		t.Fatalf("predictor energy = %d, want decoder %d", enc.pred.pastQuaEn[0], dec.pastQuaEn[0])
@@ -181,26 +181,26 @@ func TestQuantizeMR475PairGainMatchesDecoderGain(t *testing.T) {
 		code:   code1,
 	}, gpClip)
 
-	decodedPit0, decodedCode0 := decGain(&dec, Mode475, got.index, code0, 1)
-	decodedPit1, decodedCode1 := decGain(&dec, Mode475, got.index, code1, 0)
+	decoded0 := dec.decodeJointGain(Mode475, got.index, code0, 1)
+	decoded1 := dec.decodeJointGain(Mode475, got.index, code1, 0)
 
 	if got.index < 0 || got.index >= int16(len(tableGainMR475)/4) {
 		t.Fatalf("index = %d, want MR475 table range", got.index)
 	}
-	if decodedPit0 != got.sf0GainPit || decodedCode0 != got.sf0GainCode {
+	if decoded0.pitch != got.sf0GainPit || decoded0.code != got.sf0GainCode {
 		t.Fatalf(
 			"decoded sf0 gains = %d/%d, want %d/%d",
-			decodedPit0,
-			decodedCode0,
+			decoded0.pitch,
+			decoded0.code,
 			got.sf0GainPit,
 			got.sf0GainCode,
 		)
 	}
-	if decodedPit1 != got.sf1GainPit || decodedCode1 != got.sf1GainCode {
+	if decoded1.pitch != got.sf1GainPit || decoded1.code != got.sf1GainCode {
 		t.Fatalf(
 			"decoded sf1 gains = %d/%d, want %d/%d",
-			decodedPit1,
-			decodedCode1,
+			decoded1.pitch,
+			decoded1.code,
 			got.sf1GainPit,
 			got.sf1GainCode,
 		)
@@ -251,14 +251,14 @@ func TestQuantizeMR795GainMatchesDecoderGain(t *testing.T) {
 		gainPit: gainPit,
 		code:    code,
 	})
-	decodedPit := dGainPitch(Mode795, got.pitchIndex)
-	decodedCode := dGainCode(&dec, Mode795, got.index, code)
+	decodedPitch := dGainPitch(Mode795, got.pitchIndex)
+	decodedCode := dec.decodeCodeGain(Mode795, got.index, code)
 
 	if !got.hasPitchIndex {
 		t.Fatal("MR795 pitch index was not set")
 	}
-	if decodedPit != got.pitchGain {
-		t.Fatalf("decoded pitch gain = %d, want encoder gain %d", decodedPit, got.pitchGain)
+	if decodedPitch != got.pitchGain {
+		t.Fatalf("decoded pitch gain = %d, want encoder gain %d", decodedPitch, got.pitchGain)
 	}
 	if decodedCode != got.gain {
 		t.Fatalf("decoded code gain = %d, want encoder gain %d", decodedCode, got.gain)
@@ -286,24 +286,18 @@ func TestMR795GainCodeQuantModProducesValidIndex(t *testing.T) {
 	fracEn := [4]int16{12000, 9000, 2000, 15000}
 	expEn := [4]int16{4, 3, -1, -2}
 
-	index, quaEnerMR122, quaEner, gainCode := mr795GainCodeQuantMod(
-		12000,
-		3,
-		16000,
-		fracEn,
-		expEn,
-		8192,
-		400,
-		900,
-	)
+	got := mr795GainCodeQuantMod(mr795GainRefinement{
+		gainPit: 12000, expGCode0: 3, gcode0: 16000, fracEn: fracEn, expEn: expEn,
+		alpha: 8192, gainCodUnq: 400, currentGainCode: 900,
+	})
 
-	if index < 0 || index > 31 {
-		t.Fatalf("index = %d, want 0..31", index)
+	if got.index < 0 || got.index > 31 {
+		t.Fatalf("index = %d, want 0..31", got.index)
 	}
-	if gainCode < 0 {
-		t.Fatalf("gainCode = %d, want non-negative", gainCode)
+	if got.gainCode < 0 {
+		t.Fatalf("gainCode = %d, want non-negative", got.gainCode)
 	}
-	if quaEnerMR122 != quaGainCode[index*3+1] || quaEner != quaGainCode[index*3+2] {
-		t.Fatalf("quantized energies = %d/%d, want table values", quaEnerMR122, quaEner)
+	if got.quaEnerMR122 != quaGainCode[got.index*3+1] || got.quaEner != quaGainCode[got.index*3+2] {
+		t.Fatalf("quantized energies = %d/%d, want table values", got.quaEnerMR122, got.quaEner)
 	}
 }

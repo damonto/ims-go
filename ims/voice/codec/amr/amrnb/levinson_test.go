@@ -36,8 +36,8 @@ func TestLevinsonRampCorrelation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("autocorrelation() error = %v", err)
 	}
-	rh, rl := lagWindow(corr.rh, corr.rl)
-	got, err := state.levinson(rh[:], rl[:])
+	corr = corr.windowed()
+	got, err := state.levinson(corr.rh[:], corr.rl[:])
 	if err != nil {
 		t.Fatalf("levinson() error = %v", err)
 	}

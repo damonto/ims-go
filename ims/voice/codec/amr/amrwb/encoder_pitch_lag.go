@@ -7,7 +7,8 @@
 
 package amrwb
 
-func encodePitchLag(t0 int16, t0Frac int16, nbits int16, pitFlag int16, state pitchLagState) (int16, pitchLagState) {
+func encodePitchLag(lag pitchLag, nbits, pitFlag int16, state pitchLagState) encodedPitchLag {
+	t0, t0Frac := lag.samples, lag.fraction
 	var index int16
 	if pitFlag == 0 {
 		if nbits <= nBits885 {
@@ -33,7 +34,7 @@ func encodePitchLag(t0 int16, t0Frac int16, nbits int16, pitFlag int16, state pi
 			state.t0Max = pitchMax
 			state.t0Min = pitchMax - 15
 		}
-		return index, state
+		return encodedPitchLag{index: index, state: state, pitFlag: pitFlag}
 	}
 
 	delta := t0 - state.t0Min
@@ -42,5 +43,5 @@ func encodePitchLag(t0 int16, t0Frac int16, nbits int16, pitFlag int16, state pi
 	} else {
 		index = (delta << 2) + t0Frac
 	}
-	return index, state
+	return encodedPitchLag{index: index, state: state, pitFlag: pitFlag}
 }

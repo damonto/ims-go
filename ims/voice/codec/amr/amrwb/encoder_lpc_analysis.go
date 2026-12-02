@@ -136,18 +136,15 @@ func encoderAutocorrelation(x []int16, window []int16) (encoderAutocorrelationRe
 	return out, nil
 }
 
-func encoderLagWindow(
-	rh [lpcOrder + 1]int16,
-	rl [lpcOrder + 1]int16,
-) ([lpcOrder + 1]int16, [lpcOrder + 1]int16) {
+func (c encoderAutocorrelationResult) windowed() encoderAutocorrelationResult {
 	for i := 1; i <= lpcOrder; i++ {
 		value := fxp.Mpy32(
-			rh[i],
-			rl[i],
+			c.rh[i],
+			c.rl[i],
 			encoderLagWindowH[i-1],
 			encoderLagWindowL[i-1],
 		)
-		rh[i], rl[i] = fxp.LExtract(value)
+		c.rh[i], c.rl[i] = fxp.LExtract(value)
 	}
-	return rh, rl
+	return c
 }

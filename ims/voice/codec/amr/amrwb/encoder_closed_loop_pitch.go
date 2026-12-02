@@ -24,28 +24,30 @@ var closedLoopInterpolation = [...][2 * closedLoopInterpolationLen]int16{
 	{206, -766, 1376, 14746, 1376, -766, 206, 0},
 }
 
-func pitchFR4(
-	excitation []int16,
-	offset int,
-	xn []int16,
-	h []int16,
-	t0Min int16,
-	t0Max int16,
-	pitFlag int16,
-	t0Frac2 int16,
-	t0Frac1 int16,
-) (int16, int16, error) {
-	if len(xn) < subframeSamples || len(h) < subframeSamples ||
+type pitchSearchInput struct {
+	excitation []int16
+	offset     int
+	target     []int16
+	impulse    []int16
+	bounds     pitchLagState
+	pitFlag    int16
+	halfStepAt int16
+	fullStepAt int16
+}
+
+func pitchFR4(in pitchSearchInput) (pitchLag, error) {
+	t0Min, t0Max := in.bounds.t0Min, in.bounds.t0Max
+	if len(in.target) < subframeSamples || len(in.impulse) < subframeSamples || t0Max < t0Min ||
 		int(t0Min)-closedLoopInterpolationLen < 0 ||
-		int(t0Max)+closedLoopInterpolationLen >= offset {
-		return 0, 0, errors.New("search closed-loop pitch: invalid buffers or lag range")
+		int(t0Max)+closedLoopInterpolationLen >= in.offset {
+		return pitchLag{}, errors.New("search closed-loop pitch: invalid buffers or lag range")
 	}
 
 	tMin := t0Min - closedLoopInterpolationLen
 	tMax := t0Max + closedLoopInterpolationLen
-	corr := make([]int16, int(tMax-tMin)+1)
-	if err := normalizedPitchCorrelation(excitation, offset, xn, h, tMin, tMax, corr); err != nil {
-		return 0, 0, fmt.Errorf("search closed-loop pitch: %w", err)
+	corr, err := normalizedPitchCorrelation(in, tMin, tMax)
+	if err != nil {
+		return pitchLag{}, fmt.Errorf("search closed-loop pitch: %w", err)
 	}
 
 	t0 := t0Min
@@ -57,13 +59,13 @@ func pitchFR4(
 			t0 = lag
 		}
 	}
-	if pitFlag == 0 && t0 >= t0Frac1 {
-		return t0, 0, nil
+	if in.pitFlag == 0 && t0 >= in.fullStepAt {
+		return pitchLag{samples: t0}, nil
 	}
 
 	step := int16(1)
 	fraction := int16(-3)
-	if t0Frac2 == pitchMin || (pitFlag == 0 && t0 >= t0Frac2) {
+	if in.halfStepAt == pitchMin || (in.pitFlag == 0 && t0 >= in.halfStepAt) {
 		step = 2
 		fraction = -2
 	}
@@ -74,12 +76,12 @@ func pitchFR4(
 	center := int(t0 - tMin)
 	best, err := interpolatePitchCorrelation(corr, center, fraction)
 	if err != nil {
-		return 0, 0, fmt.Errorf("search closed-loop pitch: %w", err)
+		return pitchLag{}, fmt.Errorf("search closed-loop pitch: %w", err)
 	}
 	for frac := fraction + step; frac <= 3; frac += step {
 		value, err := interpolatePitchCorrelation(corr, center, frac)
 		if err != nil {
-			return 0, 0, fmt.Errorf("search closed-loop pitch: %w", err)
+			return pitchLag{}, fmt.Errorf("search closed-loop pitch: %w", err)
 		}
 		if value > best {
 			best = value
@@ -90,46 +92,41 @@ func pitchFR4(
 		fraction += upSample
 		t0--
 	}
-	return t0, fraction, nil
+	return pitchLag{samples: t0, fraction: fraction}, nil
 }
 
-func normalizedPitchCorrelation(
-	excitation []int16,
-	offset int,
-	xn []int16,
-	h []int16,
-	tMin int16,
-	tMax int16,
-	corr []int16,
-) error {
-	if len(xn) < subframeSamples || len(h) < subframeSamples ||
-		len(corr) < int(tMax-tMin)+1 {
-		return errors.New("calculate normalized pitch correlation: buffers are too short")
+func normalizedPitchCorrelation(in pitchSearchInput, tMin, tMax int16) ([]int16, error) {
+	if len(in.target) < subframeSamples || len(in.impulse) < subframeSamples {
+		return nil, errors.New("calculate normalized pitch correlation: buffers are too short")
+	}
+	if tMax < tMin {
+		return nil, errors.New("calculate normalized pitch correlation: invalid lag range")
 	}
 
 	energyXN := int32(1)
 	for i := range subframeSamples {
-		energyXN = fxp.LMac(energyXN, xn[i], xn[i])
+		energyXN = fxp.LMac(energyXN, in.target[i], in.target[i])
 	}
 	exp := fxp.NormL(energyXN)
 	exp = fxp.Sub16(30, exp)
 	exp = fxp.Add16(exp, 2)
 	scale := fxp.Neg16(fxp.Shr16(exp, 1))
 
-	start := offset - int(tMin)
-	if start < 0 || start+subframeSamples > len(excitation) {
-		return errors.New("calculate normalized pitch correlation: excitation range is invalid")
+	start := in.offset - int(tMin)
+	if start < 0 || start+subframeSamples > len(in.excitation) {
+		return nil, errors.New("calculate normalized pitch correlation: excitation range is invalid")
 	}
-	excf, err := convolve(excitation[start:start+subframeSamples], h[:subframeSamples])
+	excf, err := convolve(in.excitation[start:start+subframeSamples], in.impulse[:subframeSamples])
 	if err != nil {
-		return fmt.Errorf("calculate normalized pitch correlation: %w", err)
+		return nil, fmt.Errorf("calculate normalized pitch correlation: %w", err)
 	}
 
+	corr := make([]int16, int(tMax)-int(tMin)+1)
 	for lag := tMin; lag <= tMax; lag++ {
 		cross := int32(1)
 		energyY := int32(1)
 		for i := range subframeSamples {
-			cross = fxp.LMac(cross, xn[i], excf[i])
+			cross = fxp.LMac(cross, in.target[i], excf[i])
 			energyY = fxp.LMac(energyY, excf[i], excf[i])
 		}
 
@@ -152,17 +149,17 @@ func normalizedPitchCorrelation(
 		if lag == tMax {
 			continue
 		}
-		tmpIndex := offset - int(lag+1)
-		if tmpIndex < 0 || tmpIndex >= len(excitation) {
-			return errors.New("calculate normalized pitch correlation: excitation history is too short")
+		tmpIndex := in.offset - int(lag+1)
+		if tmpIndex < 0 || tmpIndex >= len(in.excitation) {
+			return nil, errors.New("calculate normalized pitch correlation: excitation history is too short")
 		}
-		tmp := excitation[tmpIndex]
+		tmp := in.excitation[tmpIndex]
 		for i := subframeSamples - 1; i > 0; i-- {
-			excf[i] = fxp.Add16(fxp.Mult(tmp, h[i]), excf[i-1])
+			excf[i] = fxp.Add16(fxp.Mult(tmp, in.impulse[i]), excf[i-1])
 		}
-		excf[0] = fxp.Mult(tmp, h[0])
+		excf[0] = fxp.Mult(tmp, in.impulse[0])
 	}
-	return nil
+	return corr, nil
 }
 
 func interpolatePitchCorrelation(corr []int16, center int, frac int16) (int16, error) {

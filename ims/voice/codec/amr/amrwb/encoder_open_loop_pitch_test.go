@@ -104,13 +104,13 @@ func TestEstimateOpenLoopPitchUpdatesHistory(t *testing.T) {
 		weighted.wsp[i] = int16((i%17 - 8) * 128)
 	}
 
-	t0, t02, err := enc.estimateOpenLoopPitch(weighted)
+	pitch, err := enc.estimateOpenLoopPitch(weighted)
 
 	if err != nil {
 		t.Fatalf("estimateOpenLoopPitch() error = %v", err)
 	}
-	if t0 < pitchMin || t0 > pitchMax || t02 < pitchMin || t02 > pitchMax {
-		t.Fatalf("open-loop lags = %d/%d outside full-rate pitch range", t0, t02)
+	if pitch.first < pitchMin || pitch.first > pitchMax || pitch.second < pitchMin || pitch.second > pitchMax {
+		t.Fatalf("open-loop lags = %d/%d outside full-rate pitch range", pitch.first, pitch.second)
 	}
 	if enc.oldWsp == ([oldWspSamples]int16{}) {
 		t.Fatal("estimateOpenLoopPitch() did not advance oldWsp")

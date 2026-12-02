@@ -236,13 +236,8 @@ type Decoder struct {
 
 // NewDecoder returns a stateful decoder.
 func NewDecoder() *Decoder {
-	decoder := &Decoder{
-		prevMode:     Mode475,
-		resetFlagOld: true,
-		core:         newDecoderCoreState(),
-	}
-	decoder.postFilter.reset()
-	decoder.postProcess.reset()
+	decoder := &Decoder{}
+	decoder.Reset()
 	return decoder
 }
 
@@ -254,7 +249,7 @@ func (d *Decoder) Decode(dst []int16, frame Frame) ([]int16, error) {
 	if !validWireFrameType(mode) {
 		return nil, fmt.Errorf("decoding AMR-NB frame: invalid mode %d", mode)
 	}
-	decoded, err := prepareDecoderFrame(d.serial, d.params, d.prevMode, mode, frame.Data, frame.Quality)
+	decoded, err := prepareDecoderFrame(d.serial, d.params, d.prevMode, frame)
 	if err != nil {
 		return nil, err
 	}
@@ -354,7 +349,7 @@ func (d *Decoder) decodePreparedFrame(dst []int16, frame decoderFrame) ([]int16,
 	if !ok {
 		return nil, fmt.Errorf("decoding AMR-NB frame: RX type %d is not valid for speech synthesis", frame.rxType)
 	}
-	_, decoded, err := d.core.decodeSpeechFrame(frame.mode, d.params, dst, options)
+	decoded, err := d.core.decodeSpeechFrame(frame.mode, d.params, dst, options)
 	if err != nil {
 		return nil, err
 	}
@@ -391,7 +386,7 @@ func (d *Decoder) DecodeLost(dst []int16) ([]int16, error) {
 	return d.Decode(dst, Frame{Mode: ModeNoData})
 }
 
-// Reset clears decoder history once the algorithm port is available.
+// Reset clears decoder history.
 func (d *Decoder) Reset() {
 	d.prevMode = Mode475
 	d.resetFlagOld = true
@@ -437,11 +432,9 @@ func ValidMode(mode Mode) bool {
 
 // FrameBytes returns the number of speech bytes for one encoded frame.
 func FrameBytes(mode Mode) (int, error) {
-	if mode == ModeNoData {
-		return 0, nil
+	bits, err := FrameBitLen(mode)
+	if err != nil {
+		return 0, err
 	}
-	if !ValidMode(mode) {
-		return 0, fmt.Errorf("AMR-NB frame mode %d is not supported", mode)
-	}
-	return amrbitstream.ByteLen(frameBits[mode]), nil
+	return amrbitstream.ByteLen(bits), nil
 }

@@ -14,13 +14,13 @@ import (
 )
 
 const (
-	dtxMaxEmptyThreshold   int16 = 50
-	dtxHistorySize               = 8
-	dtxElapsedFramesThresh int16 = 30
-	dtxHangConst           int16 = 7
-	dtxInitialLogEnergy    int16 = 3500
-	dtxInitialElapsedCount int16 = 32767
-	pnInitialSeed          int32 = 0x70816958
+	dtxMaxEmptyThreshold   int16                 = 50
+	dtxHistorySize                               = 8
+	dtxElapsedFramesThresh int16                 = 30
+	dtxHangConst           int16                 = 7
+	dtxInitialLogEnergy    int16                 = 3500
+	dtxInitialElapsedCount int16                 = 32767
+	pnInitialSeed          comfortNoiseGenerator = 0x70816958
 )
 
 var meanLSF = [...]int16{1384, 2077, 3420, 5108, 6742, 8122, 9863, 11092, 12714, 13701}
@@ -40,7 +40,7 @@ type dtxDecState struct {
 	trueSIDPeriodInv int16
 	logEnergy        int16
 	oldLogEnergy     int16
-	pnSeedRX         int32
+	noise            comfortNoiseGenerator
 
 	lsp    [lpcOrder]int16
 	lspOld [lpcOrder]int16
@@ -70,7 +70,7 @@ func (s *dtxDecState) reset() {
 	s.trueSIDPeriodInv = 1 << 13
 	s.logEnergy = dtxInitialLogEnergy
 	s.oldLogEnergy = dtxInitialLogEnergy
-	s.pnSeedRX = pnInitialSeed
+	s.noise = pnInitialSeed
 
 	copy(s.lsp[:], initialLSP[:])
 	copy(s.lspOld[:], initialLSP[:])

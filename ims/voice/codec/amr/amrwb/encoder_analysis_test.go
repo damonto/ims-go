@@ -14,8 +14,8 @@ func TestAnalyzeSpeechBuildsEncoderFrontEnd(t *testing.T) {
 	if params[0] != 1 {
 		t.Fatalf("params[0] = %d, want VAD flag 1", params[0])
 	}
-	if got.tOp < pitchMin || got.tOp > pitchMax || got.tOp2 < pitchMin || got.tOp2 > pitchMax {
-		t.Fatalf("open-loop lags = %d/%d outside pitch range", got.tOp, got.tOp2)
+	if got.openLoop.first < pitchMin || got.openLoop.first > pitchMax || got.openLoop.second < pitchMin || got.openLoop.second > pitchMax {
+		t.Fatalf("open-loop lags = %d/%d outside pitch range", got.openLoop.first, got.openLoop.second)
 	}
 	if got.quantLPC.indexCount != 7 {
 		t.Fatalf("quantLPC index count = %d, want 7", got.quantLPC.indexCount)
@@ -37,8 +37,8 @@ func TestAnalyzeSpeechMode660UsesSingleOpenLoopLag(t *testing.T) {
 	if err != nil {
 		t.Fatalf("analyzeSpeech() error = %v", err)
 	}
-	if got.tOp != got.tOp2 {
-		t.Fatalf("Mode660 open-loop lags = %d/%d, want single full-frame lag", got.tOp, got.tOp2)
+	if got.openLoop.first != got.openLoop.second {
+		t.Fatalf("Mode660 open-loop lags = %d/%d, want single full-frame lag", got.openLoop.first, got.openLoop.second)
 	}
 	if got.quantLPC.indexCount != 5 {
 		t.Fatalf("quantLPC index count = %d, want 5", got.quantLPC.indexCount)

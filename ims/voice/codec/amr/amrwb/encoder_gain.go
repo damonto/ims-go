@@ -17,8 +17,7 @@ type encodedSubframeGain struct {
 	index     int16
 	pitch     int16
 	code      int32
-	codeTable int16
-	nbits     int16
+	parameter int
 }
 
 func (s *encoderGainQuantState) reset() {
@@ -28,10 +27,8 @@ func (s *encoderGainQuantState) reset() {
 }
 
 func (s *encoderGainQuantState) quantize(mode Mode, sf *encoderSubframePitch, clipGain bool) encodedSubframeGain {
-	nbits := int16(7)
 	table := gainTable7Bit[:]
 	if mode <= Mode885 {
-		nbits = 6
 		table = gainTable6Bit[:]
 	}
 
@@ -43,11 +40,9 @@ func (s *encoderGainQuantState) quantize(mode Mode, sf *encoderSubframePitch, cl
 	code := fxp.Shl32(fxp.LMult(codeTable, gcode0), expGcode0+4)
 	s.update(codeTable)
 	return encodedSubframeGain{
-		index:     index,
-		pitch:     pitch,
-		code:      code,
-		codeTable: codeTable,
-		nbits:     nbits,
+		index: index,
+		pitch: pitch,
+		code:  code,
 	}
 }
 
@@ -90,8 +85,8 @@ func (s *encoderGainQuantState) search(
 	expGcode0 int16,
 	clipGain bool,
 ) int16 {
-	rawCoeff, rawExp := gainSearchRawCoefficients(sf)
-	coeff := alignGainSearchCoefficients(rawCoeff, rawExp, expGcode0)
+	raw := gainSearchRawCoefficients(sf)
+	coeff := alignGainSearchCoefficients(raw, expGcode0)
 	start, size := gainSearchRange(table, sf.gain, clipGain)
 	best := start
 	bestDist := fxp.Max32
@@ -111,39 +106,42 @@ type gainSearchCoeff struct {
 	lo [5]int16
 }
 
-func gainSearchRawCoefficients(sf *encoderSubframePitch) ([5]int16, [5]int16) {
-	var coeff [5]int16
-	var expCoeff [5]int16
-	coeff[0] = sf.gCoeff[0]
-	expCoeff[0] = sf.gCoeff[1]
-	coeff[1] = fxp.Neg16(sf.gCoeff[2])
-	expCoeff[1] = sf.gCoeff[3] + 1
+type unalignedGainCoefficients struct {
+	fraction [5]int16
+	exponent [5]int16
+}
+
+func gainSearchRawCoefficients(sf *encoderSubframePitch) unalignedGainCoefficients {
+	var coeff unalignedGainCoefficients
+	coeff.fraction[0] = sf.gCoeff[0]
+	coeff.exponent[0] = sf.gCoeff[1]
+	coeff.fraction[1] = fxp.Neg16(sf.gCoeff[2])
+	coeff.exponent[1] = sf.gCoeff[3] + 1
 
 	product, exp := dotProduct12(sf.codeFiltered[:], sf.codeFiltered[:], subframeSamples)
-	coeff[2] = fxp.ExtractH(product)
-	expCoeff[2] = exp - 18 + (sf.qxn << 1)
+	coeff.fraction[2] = fxp.ExtractH(product)
+	coeff.exponent[2] = exp - 18 + (sf.qxn << 1)
 	product, exp = dotProduct12(sf.target[:], sf.codeFiltered[:], subframeSamples)
-	coeff[3] = fxp.ExtractH(fxp.Neg32(product))
-	expCoeff[3] = exp - 8 + sf.qxn
+	coeff.fraction[3] = fxp.ExtractH(fxp.Neg32(product))
+	coeff.exponent[3] = exp - 8 + sf.qxn
 	product, exp = dotProduct12(sf.filtered[:], sf.codeFiltered[:], subframeSamples)
-	coeff[4] = fxp.ExtractH(product)
-	expCoeff[4] = exp - 8 + sf.qxn
+	coeff.fraction[4] = fxp.ExtractH(product)
+	coeff.exponent[4] = exp - 8 + sf.qxn
 
-	return coeff, expCoeff
+	return coeff
 }
 
 func alignGainSearchCoefficients(
-	coeff [5]int16,
-	expCoeff [5]int16,
+	coeff unalignedGainCoefficients,
 	expGcode0 int16,
 ) gainSearchCoeff {
 	expCode := expGcode0 + 4
 	expMax := [5]int16{
-		expCoeff[0] - 13,
-		expCoeff[1] - 14,
-		expCoeff[2] + 15 + (expCode << 1),
-		expCoeff[3] + expCode,
-		expCoeff[4] + 1 + expCode,
+		coeff.exponent[0] - 13,
+		coeff.exponent[1] - 14,
+		coeff.exponent[2] + 15 + (expCode << 1),
+		coeff.exponent[3] + expCode,
+		coeff.exponent[4] + 1 + expCode,
 	}
 	eMax := expMax[0]
 	for i := 1; i < len(expMax); i++ {
@@ -151,9 +149,9 @@ func alignGainSearchCoefficients(
 	}
 
 	var out gainSearchCoeff
-	for i := range coeff {
+	for i := range coeff.fraction {
 		shift := eMax - expMax[i] + 2
-		value := fxp.Shr32(int32(coeff[i])<<16, shift)
+		value := fxp.Shr32(int32(coeff.fraction[i])<<16, shift)
 		out.hi[i], out.lo[i] = fxp.LExtract(value)
 		out.lo[i] >>= 3
 	}

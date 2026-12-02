@@ -93,22 +93,22 @@ func subframePreprocessEncode(in subframePreprocessInput) (encoderSubframeAnalys
 	var impulse [subframeSamples]int16
 	copy(impulse[:], ap1[:])
 	var zeroMem [lpcOrder]int16
-	synthesisFilter(in.quantLPC, impulse[:], out.h1[:], zeroMem[:])
-	synthesisFilter(ap2[:], out.h1[:], out.h1[:], zeroMem[:])
+	response := synthesisFilter(in.quantLPC, impulse[:], zeroMem[:])
+	out.h1 = synthesisFilter(ap2[:], response.signal[:], zeroMem[:]).signal
 
 	speechStart := lpcLookaheadSamples + in.frameOffset - lpcOrder
 	if hasHistory {
 		speechStart = in.frameOffset
 	}
-	residual(in.quantLPC, in.speech[speechStart:], out.res[:])
+	out.res = residual(in.quantLPC, in.speech[speechStart:])
 	copy(out.exc[:], out.res[:])
 
-	synthesisFilter(in.quantLPC, out.exc[:], out.error[:], in.memErr)
+	out.error = synthesisFilter(in.quantLPC, out.exc[:], in.memErr).signal
 
 	var errorHistory [lpcOrder + subframeSamples]int16
 	copy(errorHistory[:lpcOrder], in.memErr[:lpcOrder])
 	copy(errorHistory[lpcOrder:], out.error[:])
-	residual(ap1[:], errorHistory[:], out.xn[:])
-	synthesisFilter(ap2[:], out.xn[:], out.xn[:], in.memW0)
+	target := residual(ap1[:], errorHistory[:])
+	out.xn = synthesisFilter(ap2[:], target[:], in.memW0).signal
 	return out, nil
 }

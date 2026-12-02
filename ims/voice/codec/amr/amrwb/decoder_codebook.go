@@ -19,6 +19,23 @@ const (
 	codeTrackPositions = 16
 )
 
+type codebookFormat struct {
+	bits    int16
+	indices int
+}
+
+var speechCodebooks = [...]codebookFormat{
+	Mode660:  {bits: 12, indices: 1},
+	Mode885:  {bits: 20, indices: 4},
+	Mode1265: {bits: 36, indices: 4},
+	Mode1425: {bits: 44, indices: 4},
+	Mode1585: {bits: 52, indices: 4},
+	Mode1825: {bits: 64, indices: 8},
+	Mode1985: {bits: 72, indices: 8},
+	Mode2305: {bits: 88, indices: 8},
+	Mode2385: {bits: 88, indices: 8},
+}
+
 type pulsePositions [6]int16
 
 func decodeAcelp2PIn64(index int16) ([subframeSamples]int16, error) {

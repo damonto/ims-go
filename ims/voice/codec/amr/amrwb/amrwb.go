@@ -89,17 +89,7 @@ func NewEncoder(cfg Config) (*Encoder, error) {
 		return nil, fmt.Errorf("creating AMR-WB encoder: invalid mode %d", cfg.Mode)
 	}
 	encoder := &Encoder{mode: cfg.Mode, dtx: cfg.DTX}
-	encoder.preprocess.reset()
-	encoder.vad.reset()
-	encoder.vadActive = true
-	encoder.lpc.reset()
-	encoder.isfQuant.reset()
-	encoder.pitchClip.reset()
-	encoder.gainQuant.reset()
-	encoder.resetOpenLoopPitch()
-	encoder.lastMode = cfg.Mode
-	encoder.dtxState.reset()
-	encoder.hb.reset()
+	encoder.Reset()
 	return encoder, nil
 }
 
@@ -120,13 +110,19 @@ func (e *Encoder) Encode(dst []byte, pcm []int16) (Frame, error) {
 		return Frame{}, fmt.Errorf("encoding AMR-WB frame: pcm sample count %d, want %d", len(pcm), FrameSamples)
 	}
 	homing := encoderHomingFrame(pcm)
+	e.prepareFrame((*[FrameSamples]int16)(pcm))
+	active, err := e.vad.decide(e.vadSpeech[:])
+	if err != nil {
+		return Frame{}, fmt.Errorf("encoding AMR-WB frame: %w", err)
+	}
+	e.updateEncoderVADHistory(active)
+
 	var speech []byte
-	var err error
 	if e.dtx {
-		speech, err = e.encodeDTX(dst, pcm)
+		speech, err = e.encodeDTX(dst, active)
 	} else {
 		e.lastMode = e.mode
-		speech, err = e.encodeFrameSpeech(dst, pcm)
+		speech, err = e.encodeSpeech(dst, false)
 	}
 	if err != nil {
 		return Frame{}, err
@@ -148,82 +144,47 @@ func (e *Encoder) EncodeSerial(dst []byte, serial []byte) (Frame, error) {
 	return Frame{Mode: e.mode, Quality: true, Data: data}, nil
 }
 
-func (e *Encoder) encodeFrameParams(pcm []int16) ([]int16, error) {
-	if _, err := e.prepareFrame(pcm); err != nil {
-		return nil, err
+func (e *Encoder) analyzeFrame(bufferDTX bool) error {
+	count, err := ParameterCount(e.mode)
+	if err != nil {
+		return err
 	}
-	if !e.dtx {
-		active, err := e.vad.decide(e.vadSpeech[:])
-		if err != nil {
-			return nil, fmt.Errorf("encode AMR-WB frame: %w", err)
-		}
-		e.updateEncoderVADHistory(active)
+	if cap(e.params) < count {
+		e.params = make([]int16, count)
+	} else {
+		e.params = e.params[:count]
+		clear(e.params)
 	}
-	return e.encodePreparedFrameParams(false)
-}
 
-func (e *Encoder) encodePreparedFrameParams(bufferDTX bool) ([]int16, error) {
-	if err := e.encodeParams(); err != nil {
-		return nil, err
-	}
 	analysis, err := e.analyzeSpeech(e.params)
 	if err != nil {
-		return nil, fmt.Errorf("encoding AMR-WB frame: %w", err)
+		return fmt.Errorf("encoding AMR-WB frame: %w", err)
 	}
 	if bufferDTX {
 		logEnergy, err := e.dtxLogEnergyForQuantizedLPC(analysis.quantLPC.aq[:])
 		if err != nil {
-			return nil, fmt.Errorf("encode AMR-WB DTX frame: %w", err)
+			return fmt.Errorf("encode AMR-WB DTX frame: %w", err)
 		}
 		e.dtxState.bufferLogEnergy(analysis.quantLPC.isfQ[:], logEnergy)
 	}
 	if _, err := e.analyzePitchSubframes(analysis, e.params); err != nil {
-		return nil, fmt.Errorf("encoding AMR-WB frame: %w", err)
+		return fmt.Errorf("encoding AMR-WB frame: %w", err)
 	}
 	if err := updateEncoderOldSpeech(e.oldSpeech[:], e.speech12k8[:]); err != nil {
-		return nil, fmt.Errorf("encode AMR-WB frame: %w", err)
+		return fmt.Errorf("encode AMR-WB frame: %w", err)
 	}
-	return e.params, nil
+	return nil
 }
 
-func (e *Encoder) encodeFrameSerial(pcm []int16) ([]byte, error) {
-	params, err := e.encodeFrameParams(pcm)
-	if err != nil {
+func (e *Encoder) encodeSpeech(dst []byte, bufferDTX bool) ([]byte, error) {
+	if err := e.analyzeFrame(bufferDTX); err != nil {
 		return nil, err
 	}
-	return e.encodePreparedSerial(params)
-}
-
-func (e *Encoder) encodePreparedFrameSerial(bufferDTX bool) ([]byte, error) {
-	params, err := e.encodePreparedFrameParams(bufferDTX)
-	if err != nil {
-		return nil, err
-	}
-	return e.encodePreparedSerial(params)
-}
-
-func (e *Encoder) encodePreparedSerial(params []int16) ([]byte, error) {
-	serial, err := (Params{Mode: e.mode, Values: params}).Pack(e.serial)
+	serial, err := (Params{Mode: e.mode, Values: e.params}).Pack(e.serial)
 	if err != nil {
 		return nil, err
 	}
 	e.serial = serial
-	return serial, nil
-}
-
-func (e *Encoder) encodeFrameSpeech(dst []byte, pcm []int16) ([]byte, error) {
-	serial, err := e.encodeFrameSerial(pcm)
-	if err != nil {
-		return nil, err
-	}
-	return (Speech{Mode: e.mode, Serial: serial}).Pack(dst)
-}
-
-func (e *Encoder) encodePreparedFrameSpeech(dst []byte, bufferDTX bool) ([]byte, error) {
-	serial, err := e.encodePreparedFrameSerial(bufferDTX)
-	if err != nil {
-		return nil, err
-	}
 	return (Speech{Mode: e.mode, Serial: serial}).Pack(dst)
 }
 
@@ -260,34 +221,14 @@ func (e *Encoder) Reset() {
 	e.hb.reset()
 }
 
-func (e *Encoder) encodeParams() error {
-	count, err := ParameterCount(e.mode)
-	if err != nil {
-		return err
-	}
-	if cap(e.params) < count {
-		e.params = make([]int16, count)
-	} else {
-		e.params = e.params[:count]
-		clear(e.params)
-	}
-	return nil
-}
-
-func (e *Encoder) prepareFrame(pcm []int16) (bool, error) {
-	if len(pcm) != FrameSamples {
-		return false, fmt.Errorf("preparing AMR-WB frame: pcm sample count %d, want %d", len(pcm), FrameSamples)
-	}
-	homing := encoderHomingFrame(pcm)
-	copy(e.speech16k[:], pcm)
+func (e *Encoder) prepareFrame(pcm *[FrameSamples]int16) {
+	e.speech16k = *pcm
 	maskEncoderInput(e.speech16k[:])
 	qOld := e.preprocess.qOld
 	speech := e.preprocess.processFrame(e.speech12k8[:0], e.speech16k[:])
-	copy(e.speech12k8[:], speech)
 	copy(e.vadSpeech[:], speech[:frameSamples12k8])
 	scaleSignal(e.vadSpeech[:], 1-e.preprocess.qOld)
 	e.scaleHistory(e.preprocess.qOld - qOld)
-	return homing, nil
 }
 
 func (e *Encoder) scaleHistory(exp int16) {
@@ -318,7 +259,9 @@ type Decoder struct {
 
 // NewDecoder returns a stateful decoder.
 func NewDecoder() *Decoder {
-	return &Decoder{resetFlagOld: true, core: newDecoderCoreState()}
+	decoder := &Decoder{}
+	decoder.Reset()
+	return decoder
 }
 
 // Decode validates one speech frame and handles AMR-WB homing frames.
@@ -541,11 +484,9 @@ func validWireFrameType(mode Mode) bool {
 
 // FrameBytes returns the number of speech bytes for one encoded frame.
 func FrameBytes(mode Mode) (int, error) {
-	if mode == ModeSpeechLost || mode == ModeNoData {
-		return 0, nil
+	bits, err := FrameBitLen(mode)
+	if err != nil {
+		return 0, err
 	}
-	if !ValidMode(mode) && mode != ModeSID {
-		return 0, fmt.Errorf("AMR-WB frame mode %d is not supported", mode)
-	}
-	return amrbitstream.ByteLen(frameBits[mode]), nil
+	return amrbitstream.ByteLen(bits), nil
 }

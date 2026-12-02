@@ -77,9 +77,10 @@ func preBig(
 		if hasHistory {
 			speechStart = absoluteOffset
 		}
-		weighted := out.samples[blockOffset : blockOffset+subframeSamples]
-		residual(ap1[:], speech[speechStart:], weighted)
-		out.memW = synthesisFilter(ap2[:], weighted, weighted, out.memW[:])
+		weighted := residual(ap1[:], speech[speechStart:])
+		filtered := synthesisFilter(ap2[:], weighted[:], out.memW[:])
+		out.memW = filtered.memory
+		copy(out.samples[blockOffset:], filtered.signal[:])
 		aOffset += lpcCoeffCount
 	}
 	return out, nil

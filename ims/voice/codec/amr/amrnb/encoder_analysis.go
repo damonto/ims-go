@@ -107,11 +107,11 @@ func (e *Encoder) analyzeFrame(pcm []int16) (encoderAnalysis, error) {
 	copy(out.params[:], lpc.params[:lpc.written])
 	out.written = lpc.written
 
-	speechWithHistory, wsp, err := e.prepareWeightedSpeech(out.az)
+	weighted, err := e.prepareWeightedSpeech(out.az)
 	if err != nil {
 		return out, err
 	}
-	out.wsp = wsp
+	out.wsp = weighted.samples
 	tOp, err := e.estimateAnalysisOpenLoopPitch()
 	if err != nil {
 		return out, err
@@ -124,8 +124,8 @@ func (e *Encoder) analyzeFrame(pcm []int16) (encoderAnalysis, error) {
 	}
 	var synth [FrameSamples]int16
 	frame := encoderFrameContext{
-		speechWithHistory: speechWithHistory,
-		currentSpeech:     speechWithHistory[lpcOrder:],
+		speechWithHistory: weighted.speechWithHistory,
+		currentSpeech:     weighted.speechWithHistory[lpcOrder:],
 		synth:             synth[:],
 		params:            &params,
 		lspFlag:           lpc.lspFlag,
@@ -184,22 +184,27 @@ func (e *Encoder) analyzeFrameLPC() (frameLPCAnalysis, error) {
 	return out, nil
 }
 
-func (e *Encoder) prepareWeightedSpeech(az [azFrameCount]int16) ([]int16, [FrameSamples]int16, error) {
+type weightedSpeechFrame struct {
+	speechWithHistory []int16
+	samples           [FrameSamples]int16
+}
+
+func (e *Encoder) prepareWeightedSpeech(az [azFrameCount]int16) (weightedSpeechFrame, error) {
 	speechWithHistory := e.oldSpeech[speechHistorySamples-FrameSamples-lpcLookaheadSamples-lpcOrder:]
 	first, err := preBig(e.mode, az, 0, speechWithHistory, e.memW)
 	if err != nil {
-		return nil, [FrameSamples]int16{}, err
+		return weightedSpeechFrame{}, err
 	}
 	second, err := preBig(e.mode, az, FrameSamples/2, speechWithHistory, first.memW)
 	if err != nil {
-		return nil, [FrameSamples]int16{}, err
+		return weightedSpeechFrame{}, err
 	}
 	var frame [FrameSamples]int16
 	copy(frame[:FrameSamples/2], first.samples[:])
 	copy(frame[FrameSamples/2:], second.samples[:])
 	copy(e.oldWsp[pitchMax:pitchMax+FrameSamples], frame[:])
 	e.memW = second.memW
-	return speechWithHistory, frame, nil
+	return weightedSpeechFrame{speechWithHistory: speechWithHistory, samples: frame}, nil
 }
 
 func (e *Encoder) estimateAnalysisOpenLoopPitch() ([2]int16, error) {
@@ -522,14 +527,16 @@ func (e *Encoder) processMR475OddSubframe(
 	copy(e.memErr[:], ctx.frame.mr475.memErrSave[:])
 
 	prevOffset := offset - subframeSamples
-	if err := rebuildMR475Pitch(
+	filtered, err := rebuildMR475Pitch(
 		e.oldExc[:],
 		encoderExcOffset+prevOffset,
 		&prev.pitch,
 		ctx.frame.mr475.h1SF0[:],
-	); err != nil {
+	)
+	if err != nil {
 		return err
 	}
+	prev.pitch.yl = filtered
 	if _, err := subframePostprocessEncode(
 		subframePostprocessInput{
 			mode:       e.mode,
@@ -566,12 +573,13 @@ func (e *Encoder) processMR475OddSubframe(
 	copy(e.oldExc[encoderExcOffset+offset:encoderExcOffset+offset+subframeSamples], postSub.exc[:])
 	postSub.pitch = sub.pitch
 	postSub.fixed = *fixed
-	if err := rebuildMR475Pitch(
+	postSub.pitch.yl, err = rebuildMR475Pitch(
 		e.oldExc[:],
 		encoderExcOffset+offset,
 		&postSub.pitch,
 		postSub.h1[:],
-	); err != nil {
+	)
+	if err != nil {
 		return err
 	}
 	sharp, err := subframePostprocessEncode(
@@ -602,107 +610,65 @@ func (e *Encoder) searchFixedCodebook(ctx encoderSubframeContext) error {
 	pitch := sub.pitch
 	switch e.mode {
 	case Mode475, Mode515:
-		fixed := code2I40At9Bits(
+		sub.fixed = code2I40At9Bits(
 			int16(ctx.index),
 			pitch.xn2[:],
 			sub.h1[:],
 			pitch.t0,
 			e.sharp,
-			sub.fixed.code[:],
-			sub.fixed.y2[:],
 		)
-		sub.fixed.index = fixed.index
-		sub.fixed.sign = fixed.sign
-		sub.fixed.params[0] = fixed.index
-		sub.fixed.params[1] = fixed.sign
-		sub.fixed.paramCount = 2
-		copy(sub.fixed.codeNoSharp[:], fixed.codeNoSharp[:])
-		sub.hasFixed = true
 	case Mode590:
-		fixed := code2I40At11Bits(
+		sub.fixed = code2I40At11Bits(
 			pitch.xn2[:],
 			sub.h1[:],
 			pitch.t0,
 			e.sharp,
-			sub.fixed.code[:],
-			sub.fixed.y2[:],
 		)
-		sub.fixed.index = fixed.index
-		sub.fixed.sign = fixed.sign
-		sub.fixed.params[0] = fixed.index
-		sub.fixed.params[1] = fixed.sign
-		sub.fixed.paramCount = 2
-		sub.hasFixed = true
 	case Mode670:
-		fixed := code3I40At14Bits(
+		sub.fixed = code3I40At14Bits(
 			pitch.xn2[:],
 			sub.h1[:],
 			pitch.t0,
 			e.sharp,
-			sub.fixed.code[:],
-			sub.fixed.y2[:],
 		)
-		sub.fixed.index = fixed.index
-		sub.fixed.sign = fixed.sign
-		sub.fixed.params[0] = fixed.index
-		sub.fixed.params[1] = fixed.sign
-		sub.fixed.paramCount = 2
-		sub.hasFixed = true
 	case Mode740, Mode795:
-		fixed := code4I40At17Bits(
+		sub.fixed = code4I40At17Bits(
 			pitch.xn2[:],
 			sub.h1[:],
 			pitch.t0,
 			e.sharp,
-			sub.fixed.code[:],
-			sub.fixed.y2[:],
 		)
-		sub.fixed.index = fixed.index
-		sub.fixed.sign = fixed.sign
-		sub.fixed.params[0] = fixed.index
-		sub.fixed.params[1] = fixed.sign
-		sub.fixed.paramCount = 2
-		sub.hasFixed = true
 	case Mode1020:
 		pitSharp := fxp.Shl16(e.sharp, 1)
 		for i := int(pitch.t0); i < subframeSamples; i++ {
 			contribution := fxp.Mult(sub.h1[i-int(pitch.t0)], pitSharp)
 			sub.h1[i] = fxp.Add16(sub.h1[i], contribution)
 		}
-		fixed := code8I40At31Bits(
+		sub.fixed = code8I40At31Bits(
 			pitch.xn2[:],
 			sub.res[:],
 			sub.h1[:],
-			sub.fixed.code[:],
-			sub.fixed.y2[:],
 		)
 		for i := int(pitch.t0); i < subframeSamples; i++ {
 			contribution := fxp.Mult(sub.fixed.code[i-int(pitch.t0)], pitSharp)
 			sub.fixed.code[i] = fxp.Add16(sub.fixed.code[i], contribution)
 		}
-		copy(sub.fixed.params[:], fixed.params[:])
-		sub.fixed.paramCount = len(fixed.params)
-		sub.hasFixed = true
 	case Mode1220:
 		pitSharp := fxp.Shl16(pitch.gainPit, 1)
 		for i := int(pitch.t0); i < subframeSamples; i++ {
 			contribution := int16((int32(sub.h1[i-int(pitch.t0)]) * int32(pitSharp)) >> 15)
 			sub.h1[i] = fxp.Add16(sub.h1[i], contribution)
 		}
-		fixed := code10I40At35Bits(
+		sub.fixed = code10I40At35Bits(
 			pitch.xn2[:],
 			sub.res[:],
 			sub.h1[:],
-			sub.fixed.code[:],
-			sub.fixed.y2[:],
 		)
 		for i := int(pitch.t0); i < subframeSamples; i++ {
 			contribution := fxp.Mult(sub.fixed.code[i-int(pitch.t0)], pitSharp)
 			sub.fixed.code[i] = fxp.Add16(sub.fixed.code[i], contribution)
 		}
-		copy(sub.fixed.params[:], fixed.params[:])
-		sub.fixed.paramCount = len(fixed.params)
-		if err := ctx.frame.params.writeSlice(fixed.params[:]); err != nil {
+		if err := ctx.frame.params.writeSlice(sub.fixed.params[:sub.fixed.paramCount]); err != nil {
 			return err
 		}
 		gain, err := e.gain.quantizeMR122(
@@ -717,14 +683,16 @@ func (e *Encoder) searchFixedCodebook(ctx encoderSubframeContext) error {
 		if err := ctx.frame.params.write(gain.index); err != nil {
 			return err
 		}
-		sub.hasFixed = true
+	default:
+		return nil
 	}
+	sub.hasFixed = true
 	return nil
 }
 
-func rebuildMR475Pitch(exc []int16, excOffset int, pitch *encoderPitchAnalysis, h1 []int16) error {
+func rebuildMR475Pitch(exc []int16, excOffset int, pitch *encoderPitchAnalysis, h1 []int16) ([subframeSamples]int16, error) {
 	if pitch == nil {
-		return errors.New("AMR-NB MR475 pitch rebuild: missing pitch analysis")
+		return [subframeSamples]int16{}, errors.New("AMR-NB MR475 pitch rebuild: missing pitch analysis")
 	}
 	if err := predictAdaptiveCodebook(
 		exc,
@@ -734,8 +702,7 @@ func rebuildMR475Pitch(exc []int16, excOffset int, pitch *encoderPitchAnalysis, 
 		subframeSamples,
 		pitch.useThirdResolution,
 	); err != nil {
-		return err
+		return [subframeSamples]int16{}, err
 	}
-	pitch.yl = convolve(exc[excOffset:excOffset+subframeSamples], h1)
-	return nil
+	return convolve(exc[excOffset:excOffset+subframeSamples], h1), nil
 }

@@ -47,7 +47,7 @@ func TestFrameHeaderBinaryRoundTrip(t *testing.T) {
 	}
 }
 
-func TestFrameHeaderReadHeaderFromWriteTo(t *testing.T) {
+func TestFrameHeaderReadFrameHeaderWriteTo(t *testing.T) {
 	header := FrameHeader{Mode: ModeSID, Quality: true}
 	var buf bytes.Buffer
 
@@ -58,16 +58,15 @@ func TestFrameHeaderReadHeaderFromWriteTo(t *testing.T) {
 	if written != 1 {
 		t.Fatalf("FrameHeader.WriteTo() bytes = %d, want 1", written)
 	}
-	var got FrameHeader
-	read, err := got.ReadHeaderFrom(&buf)
+	got, read, err := ReadFrameHeader(&buf)
 	if err != nil {
-		t.Fatalf("FrameHeader.ReadHeaderFrom() error = %v", err)
+		t.Fatalf("ReadFrameHeader() error = %v", err)
 	}
 	if read != written {
-		t.Fatalf("FrameHeader.ReadHeaderFrom() bytes = %d, want %d", read, written)
+		t.Fatalf("ReadFrameHeader() bytes = %d, want %d", read, written)
 	}
 	if got != header {
-		t.Fatalf("FrameHeader.ReadHeaderFrom() = %+v, want %+v", got, header)
+		t.Fatalf("ReadFrameHeader() = %+v, want %+v", got, header)
 	}
 }
 
@@ -103,7 +102,7 @@ func TestFrameBinaryRoundTrip(t *testing.T) {
 	}
 }
 
-func TestFrameReadFrameFromWriteTo(t *testing.T) {
+func TestFrameReadFrameWriteTo(t *testing.T) {
 	frame := Frame{Mode: ModeSID, Quality: true, Data: []byte{0x01, 0x23, 0x45, 0x67, 0x80}}
 	var buf bytes.Buffer
 
@@ -114,16 +113,15 @@ func TestFrameReadFrameFromWriteTo(t *testing.T) {
 	if written != 6 {
 		t.Fatalf("WriteTo() bytes = %d, want 6", written)
 	}
-	var got Frame
-	read, err := got.ReadFrameFrom(&buf)
+	got, read, err := ReadFrame(&buf, nil)
 	if err != nil {
-		t.Fatalf("ReadFrameFrom() error = %v", err)
+		t.Fatalf("ReadFrame() error = %v", err)
 	}
 	if read != written {
-		t.Fatalf("ReadFrameFrom() bytes = %d, want %d", read, written)
+		t.Fatalf("ReadFrame() bytes = %d, want %d", read, written)
 	}
 	if got.Mode != frame.Mode || got.Quality != frame.Quality || !bytes.Equal(got.Data, frame.Data) {
-		t.Fatalf("ReadFrameFrom() = %d/%v/% X, want %d/%v/% X",
+		t.Fatalf("ReadFrame() = %d/%v/% X, want %d/%v/% X",
 			got.Mode, got.Quality, got.Data, frame.Mode, frame.Quality, frame.Data)
 	}
 }

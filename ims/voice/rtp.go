@@ -50,9 +50,8 @@ const (
 	amrWBNoDataFrameType = 15
 	amrWBSpeechLostType  = 14
 	amrCMRBits           = 4
-	amrToCFollowBits     = 1
-	amrToCFrameTypeBits  = 4
-	amrToCQualityBits    = 1
+	amrToCPaddingBits    = 2
+	amrToCBits           = bitsPerByte - amrToCPaddingBits
 
 	evsHeaderHFlag     = 0x80
 	evsHeaderFFlag     = 0x40
@@ -296,37 +295,38 @@ func (c AMRPayloadCodec) Marshal(p AMRPayload) ([]byte, error) {
 	return c.Append(nil, p)
 }
 
-// Append appends one AMR RTP payload to dst.
+// Append appends one AMR RTP payload to dst and returns the extended buffer.
+// It reuses dst's backing array when enough capacity is available.
 func (c AMRPayloadCodec) Append(dst []byte, p AMRPayload) ([]byte, error) {
 	mediaCodec := normalizedAMRCodec(c.Media.Codec)
-	if !isAMRCodec(mediaCodec) {
+	if mediaCodec != CodecAMR && mediaCodec != CodecAMRWB {
 		return nil, fmt.Errorf("marshaling AMR payload: media codec is %s", c.Media.Codec)
 	}
 	if c.Media.OctetAlign {
-		return c.appendOctetAligned(dst, mediaCodec, p)
+		return appendAMROctetAligned(dst, mediaCodec, p)
 	}
-	return c.appendBandwidthEfficient(dst, mediaCodec, p)
+	return appendAMRBandwidthEfficient(dst, mediaCodec, p)
 }
 
 // Unmarshal parses one AMR RTP payload.
 func (c AMRPayloadCodec) Unmarshal(data []byte) (AMRPayload, error) {
 	mediaCodec := normalizedAMRCodec(c.Media.Codec)
-	if !isAMRCodec(mediaCodec) {
+	if mediaCodec != CodecAMR && mediaCodec != CodecAMRWB {
 		return AMRPayload{}, fmt.Errorf("unmarshaling AMR payload: media codec is %s", c.Media.Codec)
 	}
 	if c.Media.OctetAlign {
-		return c.unmarshalOctetAligned(mediaCodec, data)
+		return unmarshalAMROctetAligned(mediaCodec, data)
 	}
-	return c.unmarshalBandwidthEfficient(mediaCodec, data)
+	return unmarshalAMRBandwidthEfficient(mediaCodec, data)
 }
 
-func (c AMRPayloadCodec) unmarshalOctetAligned(codec AudioCodec, payload []byte) (AMRPayload, error) {
+func unmarshalAMROctetAligned(codec AudioCodec, payload []byte) (AMRPayload, error) {
 	if len(payload) < 2 {
 		return AMRPayload{}, errors.New("unmarshaling AMR octet-aligned payload: payload is too short")
 	}
 	result := AMRPayload{CMR: int(payload[0] >> amrCMRShift)}
 	offset := 1
-	for more := true; more; {
+	for {
 		if offset >= len(payload) {
 			return AMRPayload{}, errors.New("unmarshaling AMR octet-aligned payload: table of contents is truncated")
 		}
@@ -344,7 +344,9 @@ func (c AMRPayloadCodec) unmarshalOctetAligned(codec AudioCodec, payload []byte)
 			Quality:   toc.Quality,
 			Data:      make([]byte, frameBytes),
 		})
-		more = toc.Follow
+		if !toc.Follow {
+			break
+		}
 	}
 	for i := range result.Frames {
 		end := offset + len(result.Frames[i].Data)
@@ -357,7 +359,7 @@ func (c AMRPayloadCodec) unmarshalOctetAligned(codec AudioCodec, payload []byte)
 	return result, nil
 }
 
-func (c AMRPayloadCodec) appendOctetAligned(dst []byte, codec AudioCodec, payload AMRPayload) ([]byte, error) {
+func appendAMROctetAligned(dst []byte, codec AudioCodec, payload AMRPayload) ([]byte, error) {
 	cmr, err := validateAMRPayloadFrames(codec, payload, "marshaling AMR octet-aligned payload")
 	if err != nil {
 		return nil, err
@@ -369,10 +371,7 @@ func (c AMRPayloadCodec) appendOctetAligned(dst []byte, codec AudioCodec, payloa
 			FrameType: frame.FrameType,
 			Quality:   frame.Quality,
 		}
-		dst, err = toc.AppendBinary(dst)
-		if err != nil {
-			return nil, err
-		}
+		dst = append(dst, toc.octet())
 	}
 	for _, frame := range payload.Frames {
 		dst = append(dst, frame.Data...)
@@ -380,18 +379,19 @@ func (c AMRPayloadCodec) appendOctetAligned(dst []byte, codec AudioCodec, payloa
 	return dst, nil
 }
 
-func (c AMRPayloadCodec) unmarshalBandwidthEfficient(codec AudioCodec, payload []byte) (AMRPayload, error) {
+func unmarshalAMRBandwidthEfficient(codec AudioCodec, payload []byte) (AMRPayload, error) {
 	reader := bitReader{data: payload}
 	cmr, ok := reader.readBits(amrCMRBits)
 	if !ok {
 		return AMRPayload{}, errors.New("unmarshaling AMR bandwidth-efficient payload: cmr is truncated")
 	}
 	result := AMRPayload{CMR: int(cmr)}
-	for more := true; more; {
-		toc, ok := readAMRToCEntryBits(&reader)
+	for {
+		bits, ok := reader.readBits(amrToCBits)
 		if !ok {
 			return AMRPayload{}, errors.New("unmarshaling AMR bandwidth-efficient payload: table of contents is truncated")
 		}
+		toc := amrToCFromOctet(byte(bits) << amrToCPaddingBits)
 		frameBits, err := amrFrameBitLen(codec, toc.FrameType)
 		if err != nil {
 			return AMRPayload{}, fmt.Errorf("unmarshaling AMR bandwidth-efficient payload: %w", err)
@@ -401,7 +401,9 @@ func (c AMRPayloadCodec) unmarshalBandwidthEfficient(codec AudioCodec, payload [
 			Quality:   toc.Quality,
 			Data:      make([]byte, bytesForBits(frameBits)),
 		})
-		more = toc.Follow
+		if !toc.Follow {
+			break
+		}
 	}
 	for i := range result.Frames {
 		frameBits, err := amrFrameBitLen(codec, result.Frames[i].FrameType)
@@ -415,7 +417,7 @@ func (c AMRPayloadCodec) unmarshalBandwidthEfficient(codec AudioCodec, payload [
 	return result, nil
 }
 
-func (c AMRPayloadCodec) appendBandwidthEfficient(dst []byte, codec AudioCodec, payload AMRPayload) ([]byte, error) {
+func appendAMRBandwidthEfficient(dst []byte, codec AudioCodec, payload AMRPayload) ([]byte, error) {
 	cmr, err := validateAMRPayloadFrames(codec, payload, "marshaling AMR bandwidth-efficient payload")
 	if err != nil {
 		return nil, err
@@ -428,7 +430,7 @@ func (c AMRPayloadCodec) appendBandwidthEfficient(dst []byte, codec AudioCodec, 
 			FrameType: frame.FrameType,
 			Quality:   frame.Quality,
 		}
-		toc.writeBits(&writer)
+		writer.writeBits(uint64(toc.octet()>>amrToCPaddingBits), amrToCBits)
 	}
 	for i, frame := range payload.Frames {
 		frameBits, err := amrFrameBitLen(codec, frame.FrameType)
@@ -437,7 +439,7 @@ func (c AMRPayloadCodec) appendBandwidthEfficient(dst []byte, codec AudioCodec, 
 		}
 		writer.writeBytes(frame.Data, frameBits)
 	}
-	return writer.bytes(), nil
+	return writer.data, nil
 }
 
 func validateAMRPayloadFrames(codec AudioCodec, payload AMRPayload, context string) (int, error) {
@@ -468,14 +470,20 @@ func (e AMRToCEntry) AppendBinary(dst []byte) ([]byte, error) {
 	if e.FrameType < 0 || e.FrameType > amrToCFrameTypeMask {
 		return nil, fmt.Errorf("marshaling AMR ToC entry: frame type %d is outside 0..%d", e.FrameType, amrToCFrameTypeMask)
 	}
-	toc := byte((e.FrameType & amrToCFrameTypeMask) << amrToCFrameTypeShift)
+	return append(dst, e.octet()), nil
+}
+
+// Both RTP payload formats use the same six ToC bits. Octet-aligned mode
+// adds two padding bits (RFC 4867 sections 4.3.2 and 4.4.2).
+func (e AMRToCEntry) octet() byte {
+	toc := byte(e.FrameType << amrToCFrameTypeShift)
 	if e.Follow {
 		toc |= amrToCFollowFlag
 	}
 	if e.Quality {
 		toc |= amrToCQualityFlag
 	}
-	return append(dst, toc), nil
+	return toc
 }
 
 // MarshalBinary returns one AMR RTP ToC byte.
@@ -492,44 +500,16 @@ func (e *AMRToCEntry) UnmarshalBinary(data []byte) error {
 	if toc&amrToCReservedBits != 0 {
 		return errors.New("unmarshaling AMR ToC entry: reserved bits are set")
 	}
-	e.Follow = toc&amrToCFollowFlag != 0
-	e.FrameType = int((toc >> amrToCFrameTypeShift) & amrToCFrameTypeMask)
-	e.Quality = toc&amrToCQualityFlag != 0
+	*e = amrToCFromOctet(toc)
 	return nil
 }
 
-func (e AMRToCEntry) writeBits(w *bitWriter) {
-	if e.Follow {
-		w.writeBits(1, amrToCFollowBits)
-	} else {
-		w.writeBits(0, amrToCFollowBits)
-	}
-	w.writeBits(uint64(e.FrameType), amrToCFrameTypeBits)
-	if e.Quality {
-		w.writeBits(1, amrToCQualityBits)
-	} else {
-		w.writeBits(0, amrToCQualityBits)
-	}
-}
-
-func readAMRToCEntryBits(r *bitReader) (AMRToCEntry, bool) {
-	f, ok := r.readBits(amrToCFollowBits)
-	if !ok {
-		return AMRToCEntry{}, false
-	}
-	ft, ok := r.readBits(amrToCFrameTypeBits)
-	if !ok {
-		return AMRToCEntry{}, false
-	}
-	q, ok := r.readBits(amrToCQualityBits)
-	if !ok {
-		return AMRToCEntry{}, false
-	}
+func amrToCFromOctet(toc byte) AMRToCEntry {
 	return AMRToCEntry{
-		Follow:    f != 0,
-		FrameType: int(ft),
-		Quality:   q != 0,
-	}, true
+		Follow:    toc&amrToCFollowFlag != 0,
+		FrameType: int((toc >> amrToCFrameTypeShift) & amrToCFrameTypeMask),
+		Quality:   toc&amrToCQualityFlag != 0,
+	}
 }
 
 // MarshalBinary returns one EVS RTP payload using the default compact/header-full rules.
@@ -561,7 +541,7 @@ func amrFrameBytes(codec AudioCodec, frameType int) (int, error) {
 }
 
 func amrFrameBitLen(codec AudioCodec, frameType int) (int, error) {
-	switch normalizedAMRCodec(codec) {
+	switch codec {
 	case CodecAMR:
 		if frameType == amrNoDataFrameType {
 			return 0, nil
@@ -609,11 +589,6 @@ func normalizedAMRCodec(codec AudioCodec) AudioCodec {
 	default:
 		return codec
 	}
-}
-
-func isAMRCodec(codec AudioCodec) bool {
-	codec = normalizedAMRCodec(codec)
-	return codec == CodecAMR || codec == CodecAMRWB
 }
 
 func bytesForBits(bits int) int {
@@ -681,8 +656,4 @@ func (w *bitWriter) writeBit(value bool) {
 		w.data[w.pos/bitsPerByte] |= 1 << (bitsPerByte - 1 - w.pos%bitsPerByte)
 	}
 	w.pos++
-}
-
-func (w *bitWriter) bytes() []byte {
-	return append([]byte(nil), w.data...)
 }

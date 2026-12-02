@@ -9,64 +9,14 @@ import (
 	"github.com/damonto/ims-go/ims/voice/codec/amr/fxp"
 )
 
-func TestEncodeFrameSpeechRejectsBadPCMCount(t *testing.T) {
+func TestEncodeRejectsBadPCMCount(t *testing.T) {
 	enc, err := NewEncoder(Config{Mode: Mode1265})
 	if err != nil {
 		t.Fatalf("NewEncoder() error = %v", err)
 	}
 
-	if _, err := enc.encodeFrameSpeech(nil, make([]int16, FrameSamples-1)); err == nil {
-		t.Fatal("encodeFrameSpeech(short PCM) error = nil")
-	}
-}
-
-func TestEncodeFrameSpeechProducesDecodablePayloads(t *testing.T) {
-	for mode := Mode660; mode <= Mode2385; mode++ {
-		t.Run(fmt.Sprintf("mode_%d", mode), func(t *testing.T) {
-			enc, err := NewEncoder(Config{Mode: mode})
-			if err != nil {
-				t.Fatalf("NewEncoder() error = %v", err)
-			}
-			dec := NewDecoder()
-			for frameIndex := range 2 {
-				t.Run(fmt.Sprintf("frame_%d", frameIndex), func(t *testing.T) {
-					pcm := encoderPipelinePCM(frameIndex)
-
-					speech, err := enc.encodeFrameSpeech(nil, pcm)
-
-					if err != nil {
-						t.Fatalf("encodeFrameSpeech() error = %v", err)
-					}
-					wantBytes, err := FrameBytes(mode)
-					if err != nil {
-						t.Fatalf("FrameBytes() error = %v", err)
-					}
-					if len(speech) != wantBytes {
-						t.Fatalf("speech bytes = %d, want %d", len(speech), wantBytes)
-					}
-					payload := Speech{Mode: mode}
-					if err := payload.UnmarshalBinary(speech); err != nil {
-						t.Fatalf("Speech.UnmarshalBinary() error = %v", err)
-					}
-					serial := payload.Serial
-					decoded := Params{Mode: mode}
-					if err := decoded.UnmarshalBinary(serial); err != nil {
-						t.Fatalf("Params.UnmarshalBinary() error = %v", err)
-					}
-					params := decoded.Values
-					if !slices.Equal(params, enc.params) {
-						t.Fatal("params did not round trip through speech bytes")
-					}
-					out, err := dec.Decode(nil, Frame{Mode: mode, Quality: true, Data: speech})
-					if err != nil {
-						t.Fatalf("Decode(generated speech) error = %v", err)
-					}
-					if len(out) != FrameSamples {
-						t.Fatalf("decoded samples = %d, want %d", len(out), FrameSamples)
-					}
-				})
-			}
-		})
+	if _, err := enc.Encode(nil, make([]int16, FrameSamples-1)); err == nil {
+		t.Fatal("Encode(short PCM) error = nil")
 	}
 }
 
@@ -78,29 +28,46 @@ func TestEncodeProducesDecodablePayloads(t *testing.T) {
 				t.Fatalf("NewEncoder() error = %v", err)
 			}
 			dec := NewDecoder()
-			pcm := encoderPipelinePCM(int(mode))
+			for frameIndex := range 2 {
+				t.Run(fmt.Sprintf("frame_%d", frameIndex), func(t *testing.T) {
+					pcm := encoderPipelinePCM(int(mode) + frameIndex)
 
-			frame, err := enc.Encode(nil, pcm)
+					frame, err := enc.Encode(nil, pcm)
 
-			if err != nil {
-				t.Fatalf("Encode() error = %v", err)
-			}
-			wantBytes, err := FrameBytes(mode)
-			if err != nil {
-				t.Fatalf("FrameBytes() error = %v", err)
-			}
-			if frame.Mode != mode || !frame.Quality {
-				t.Fatalf("frame metadata = %d/%v, want %d/true", frame.Mode, frame.Quality, mode)
-			}
-			if len(frame.Data) != wantBytes {
-				t.Fatalf("speech bytes = %d, want %d", len(frame.Data), wantBytes)
-			}
-			out, err := dec.Decode(nil, frame)
-			if err != nil {
-				t.Fatalf("Decode(generated speech) error = %v", err)
-			}
-			if len(out) != FrameSamples {
-				t.Fatalf("decoded samples = %d, want %d", len(out), FrameSamples)
+					if err != nil {
+						t.Fatalf("Encode() error = %v", err)
+					}
+					if frame.Mode != mode || !frame.Quality {
+						t.Fatalf("frame metadata = %d/%v, want %d/true", frame.Mode, frame.Quality, mode)
+					}
+					wantBytes, err := FrameBytes(mode)
+					if err != nil {
+						t.Fatalf("FrameBytes() error = %v", err)
+					}
+					if len(frame.Data) != wantBytes {
+						t.Fatalf("speech bytes = %d, want %d", len(frame.Data), wantBytes)
+					}
+					payload := Speech{Mode: mode}
+					if err := payload.UnmarshalBinary(frame.Data); err != nil {
+						t.Fatalf("Speech.UnmarshalBinary() error = %v", err)
+					}
+					serial := payload.Serial
+					decoded := Params{Mode: mode}
+					if err := decoded.UnmarshalBinary(serial); err != nil {
+						t.Fatalf("Params.UnmarshalBinary() error = %v", err)
+					}
+					params := decoded.Values
+					if !slices.Equal(params, enc.params) {
+						t.Fatal("params did not round trip through speech bytes")
+					}
+					out, err := dec.Decode(nil, frame)
+					if err != nil {
+						t.Fatalf("Decode(generated speech) error = %v", err)
+					}
+					if len(out) != FrameSamples {
+						t.Fatalf("decoded samples = %d, want %d", len(out), FrameSamples)
+					}
+				})
 			}
 		})
 	}
@@ -161,9 +128,9 @@ func TestSIDParamsQuantizeNoiseISF(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewEncoder() error = %v", err)
 	}
-	pcm := encoderPipelinePCM(3)
+	enc.prepareFrame((*[FrameSamples]int16)(encoderPipelinePCM(3)))
 
-	params, err := enc.sidParams(pcm)
+	params, err := enc.sidParams()
 
 	if err != nil {
 		t.Fatalf("sidParams() error = %v", err)
@@ -365,8 +332,17 @@ func TestEncodeHomingFrameEncodesThenResets(t *testing.T) {
 	for i := range pcm {
 		pcm[i] = encoderHomingFrameSample
 	}
-	wantEnc := *enc
-	want, err := wantEnc.encodeFrameSpeech(nil, pcm)
+	wantEnc, err := NewEncoder(Config{Mode: Mode2385})
+	if err != nil {
+		t.Fatalf("NewEncoder() error = %v", err)
+	}
+	if _, err := wantEnc.Encode(nil, encoderPipelinePCM(0)); err != nil {
+		t.Fatalf("Encode(reference warmup) error = %v", err)
+	}
+	// The low bit prevents homing but is masked off during preprocessing.
+	referencePCM := slices.Clone(pcm)
+	referencePCM[0] ^= 1
+	want, err := wantEnc.Encode(nil, referencePCM)
 	if err != nil {
 		t.Fatalf("Encode(want homing) error = %v", err)
 	}
@@ -376,7 +352,7 @@ func TestEncodeHomingFrameEncodesThenResets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Encode(homing) error = %v", err)
 	}
-	if !bytes.Equal(frame.Data, want) {
+	if !bytes.Equal(frame.Data, want.Data) {
 		t.Fatal("Encode(homing) did not encode the homing input before reset")
 	}
 	if !allZeroSamples(enc.oldExc[:]) || len(enc.serial) != 0 || len(enc.params) != 0 {
@@ -394,20 +370,18 @@ func isfDistance(a []int16, b []int16) int64 {
 	return distance
 }
 
-func TestEncodeFrameSerialUpdatesEncoderHistory(t *testing.T) {
+func TestEncodeUpdatesEncoderHistory(t *testing.T) {
 	enc, err := NewEncoder(Config{Mode: Mode885})
 	if err != nil {
 		t.Fatalf("NewEncoder() error = %v", err)
 	}
 	pcm := encoderPipelinePCM(0)
 
-	serial, err := enc.encodeFrameSerial(pcm)
-
-	if err != nil {
-		t.Fatalf("encodeFrameSerial() error = %v", err)
+	if _, err := enc.Encode(nil, pcm); err != nil {
+		t.Fatalf("Encode() error = %v", err)
 	}
-	if len(serial) != frameBits[Mode885] {
-		t.Fatalf("serial bits = %d, want %d", len(serial), frameBits[Mode885])
+	if len(enc.serial) != frameBits[Mode885] {
+		t.Fatalf("serial bits = %d, want %d", len(enc.serial), frameBits[Mode885])
 	}
 	if len(enc.params) != mustParameterCount(t, Mode885) {
 		t.Fatalf("parameter count = %d, want %d", len(enc.params), mustParameterCount(t, Mode885))

@@ -3,26 +3,26 @@ package amrnb
 import "testing"
 
 func TestPseudoNoiseKnownSequence(t *testing.T) {
-	seed := int32(pnInitialSeed)
-	got, seed := pseudoNoise(seed, 8)
+	generator := pnInitialSeed
+	got := generator.next(8)
 
 	if got != 26 {
-		t.Fatalf("pseudoNoise() = %d, want 26", got)
+		t.Fatalf("next() = %d, want 26", got)
 	}
-	if seed != 0x33f08169 {
-		t.Fatalf("seed = %#x, want 0x33f08169", seed)
+	if generator != 0x33f08169 {
+		t.Fatalf("seed = %#x, want 0x33f08169", generator)
 	}
 }
 
 func TestBuildCNParamKnownMode475Vector(t *testing.T) {
-	seed := noDataSeed
-	got, seed, err := buildCNParam(seed, Mode475, nil)
+	state := decoderCoreState{nodataSeed: noDataSeed}
+	got, err := state.comfortNoiseParams(nil, Mode475)
 	if err != nil {
-		t.Fatalf("buildCNParam() error = %v", err)
+		t.Fatalf("comfortNoiseParams() error = %v", err)
 	}
 
-	if seed != 3242 {
-		t.Fatalf("seed = %d, want 3242", seed)
+	if state.nodataSeed != 3242 {
+		t.Fatalf("seed = %d, want 3242", state.nodataSeed)
 	}
 	want := []int16{168, 59, 81, 106, 6, 1, 70, 10, 17, 3, 7, 21, 2, 250, 0, 104, 3}
 	if len(got) != len(want) {
@@ -45,22 +45,22 @@ func TestBuildCNParamErrorPreservesSeed(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			seed := int16(noDataSeed)
+			state := decoderCoreState{nodataSeed: noDataSeed}
 
-			_, nextSeed, err := buildCNParam(seed, tt.mode, nil)
+			_, err := state.comfortNoiseParams(nil, tt.mode)
 			if err == nil {
-				t.Fatal("buildCNParam() error = nil")
+				t.Fatal("comfortNoiseParams() error = nil")
 			}
-			if nextSeed != seed {
-				t.Fatalf("seed = %d, want unchanged %d", nextSeed, seed)
+			if state.nodataSeed != noDataSeed {
+				t.Fatalf("seed = %d, want unchanged %d", state.nodataSeed, noDataSeed)
 			}
 		})
 	}
 }
 
 func TestBuildCNCodeKnownVector(t *testing.T) {
-	seed := pnInitialSeed
-	got, seed := buildCNCode(seed, nil)
+	generator := pnInitialSeed
+	got := generator.excitation()
 
 	wantPositions := map[int]int16{
 		0:  -4096,
@@ -77,11 +77,11 @@ func TestBuildCNCodeKnownVector(t *testing.T) {
 	for i, sample := range got {
 		want := wantPositions[i]
 		if sample != want {
-			t.Fatalf("code[%d] = %d, want %d; non-zero=%v", i, sample, want, nonZeroSamples(got))
+			t.Fatalf("code[%d] = %d, want %d; non-zero=%v", i, sample, want, nonZeroSamples(got[:]))
 		}
 	}
-	if seed != 0x3b4974cf {
-		t.Fatalf("seed = %#x, want 0x3b4974cf", seed)
+	if generator != 0x3b4974cf {
+		t.Fatalf("seed = %#x, want 0x3b4974cf", generator)
 	}
 }
 

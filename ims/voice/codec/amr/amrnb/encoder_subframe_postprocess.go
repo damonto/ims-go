@@ -78,13 +78,13 @@ func subframePostprocessEncode(in subframePostprocessInput) (int16, error) {
 		in.excitation[in.offset+i] = fxp.Round(fxp.Shl32(total, tempShift))
 	}
 
-	nextMemSyn := synthesisFilter(
+	filtered := synthesisFilter(
 		in.quantLPC,
 		in.excitation[in.offset:in.offset+subframeSamples],
-		in.synth[in.offset:in.offset+subframeSamples],
 		in.memSyn,
 	)
-	copy(in.memSyn, nextMemSyn[:])
+	copy(in.memSyn, filtered.memory[:])
+	copy(in.synth[in.offset:in.offset+subframeSamples], filtered.signal[:])
 
 	for i, j := subframeSamples-lpcOrder, 0; i < subframeSamples; i, j = i+1, j+1 {
 		in.memErr[j] = fxp.Sub16(in.speech[in.offset+i], in.synth[in.offset+i])

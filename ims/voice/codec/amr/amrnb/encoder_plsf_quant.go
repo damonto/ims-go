@@ -67,7 +67,8 @@ func (s *dPLSFState) quantize3(mode Mode, lsp []int16) (quantizedPLSF3, error) {
 	}
 
 	if mode == ModeDTX {
-		out.predInit, lsfP, lsfR = selectInitVector(lsf)
+		initial := selectInitVector(lsf)
+		out.predInit, lsfP, lsfR = initial.index, initial.prediction, initial.residual
 	} else {
 		for i := range lpcOrder {
 			lsfP[i] = fxp.Add16(meanLSF3[i], fxp.Mult(s.pastRQ[i], predFac3[i]))
@@ -99,10 +100,16 @@ func (s *dPLSFState) quantize3(mode Mode, lsp []int16) (quantizedPLSF3, error) {
 	return out, nil
 }
 
-func selectInitVector(lsf [lpcOrder]int16) (int16, [lpcOrder]int16, [lpcOrder]int16) {
-	var best int16
+type lsfInitVector struct {
+	index      int16
+	prediction [lpcOrder]int16
+	residual   [lpcOrder]int16
+}
+
+func selectInitVector(lsf [lpcOrder]int16) lsfInitVector {
+	var best lsfInitVector
 	bestErr := int64(fxp.Max32)
-	var bestP, bestR, tempP, tempR [lpcOrder]int16
+	var tempP, tempR [lpcOrder]int16
 	for j := range 8 {
 		err := int64(0)
 		for i := range lpcOrder {
@@ -112,13 +119,11 @@ func selectInitVector(lsf [lpcOrder]int16) (int16, [lpcOrder]int16, [lpcOrder]in
 		}
 		if err < bestErr {
 			bestErr = err
-			best = int16(j)
-			bestP = tempP
-			bestR = tempR
+			best = lsfInitVector{index: int16(j), prediction: tempP, residual: tempR}
 		}
 	}
 
-	return best, bestP, bestR
+	return best
 }
 
 func (s *dPLSFState) quantize5(lsp1, lsp2 []int16) (quantizedPLSF5, error) {

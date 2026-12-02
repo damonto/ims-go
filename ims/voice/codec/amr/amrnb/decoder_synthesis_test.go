@@ -8,10 +8,9 @@ func TestSynFiltIdentityUpdatesMemory(t *testing.T) {
 	for i := range x {
 		x[i] = int16(i - 20)
 	}
-	y := make([]int16, subframeSamples)
 	var mem [lpcOrder]int16
-
-	mem = synthesisFilter(a, x, y, mem[:])
+	result := synthesisFilter(a, x, mem[:])
+	y, mem := result.signal, result.memory
 
 	for i := range x {
 		if y[i] != x[i] {
@@ -29,10 +28,10 @@ func TestSynFiltIdentityUpdatesMemory(t *testing.T) {
 func TestSynFiltUsesPastOutputMemory(t *testing.T) {
 	a := []int16{4096, 1024, 0, 0, 0, 0, 0, 0, 0, 0, 0}
 	x := []int16{1000, 0, 0, 0}
-	y := make([]int16, len(x))
 	mem := [lpcOrder]int16{0, 0, 0, 0, 0, 0, 0, 0, 0, 400}
 
-	synthesisFilter(a, x, y, mem[:])
+	result := synthesisFilter(a, x, mem[:])
+	y := result.signal[:len(x)]
 
 	want := []int16{900, -225, 56, -14}
 	for i := range want {
@@ -51,9 +50,7 @@ func TestResidualIdentity(t *testing.T) {
 	for i := lpcOrder; i < len(x); i++ {
 		x[i] = int16(i * 3)
 	}
-	y := make([]int16, subframeSamples)
-
-	residual(a, x, y)
+	y := residual(a, x)
 
 	for i := range y {
 		want := x[i+lpcOrder]
@@ -116,7 +113,7 @@ func TestDecoderCoreSynthesizeCurrentSubframe(t *testing.T) {
 	code[0] = 8191
 	code[1] = -8192
 
-	got := state.synthesizeCurrentSubframe(0, code, 8192, 64, 64, Mode740, nil)
+	got := state.synthesizeCurrentSubframe(nil, subframeSynthesisInput{code: code, gain: decodedSubframeGain{pitch: 8192, code: 64}, mixGain: 64, mode: Mode740})
 
 	if got[0] != 32 || got[1] != -27 || got[2] != 10 || got[39] != 195 {
 		t.Fatalf("synthesized samples = first %v last %d", got[:4], got[39])
@@ -136,7 +133,7 @@ func TestDecoderCoreSynthesizeKeepsPhaseDispersionOutOfLTPFeedback(t *testing.T)
 	code := make([]int16, subframeSamples)
 	code[0] = 8192
 
-	got := state.synthesizeCurrentSubframe(0, code, 0, 128, 64, Mode590, nil)
+	got := state.synthesizeCurrentSubframe(nil, subframeSynthesisInput{code: code, gain: decodedSubframeGain{pitch: 0, code: 128}, mixGain: 64, mode: Mode590})
 
 	historyStart := pitchMax + interpolationLen - subframeSamples
 	if state.oldExc[historyStart] != 64 {
@@ -153,7 +150,7 @@ func TestDecoderCoreSynthesizeUpdatesExcitationEnergyHistory(t *testing.T) {
 	code := make([]int16, subframeSamples)
 	code[0] = 8192
 
-	state.synthesizeCurrentSubframe(0, code, 0, 128, 128, Mode740, nil)
+	state.synthesizeCurrentSubframe(nil, subframeSynthesisInput{code: code, gain: decodedSubframeGain{pitch: 0, code: 128}, mixGain: 128, mode: Mode740})
 
 	if state.excEnergyHist[excitationHistoryLen-1] == 0 {
 		t.Fatalf("excitation energy history tail = 0, want non-zero update")
@@ -172,7 +169,7 @@ func TestDecoderCoreSynthesizeSkipsEnergyHistoryDuringBackgroundBadFrameRecovery
 	code := make([]int16, subframeSamples)
 	code[0] = 8192
 
-	state.synthesizeCurrentSubframe(0, code, 0, 128, 128, Mode740, nil)
+	state.synthesizeCurrentSubframe(nil, subframeSynthesisInput{code: code, gain: decodedSubframeGain{pitch: 0, code: 128}, mixGain: 128, mode: Mode740})
 
 	for i, got := range state.excEnergyHist {
 		if want := int16(i + 1); got != want {
@@ -186,7 +183,7 @@ func TestDecoderCoreSynthesizeCurrentSubframeReusesDestination(t *testing.T) {
 	state.az[0] = 4096
 	dst := make([]int16, 0, subframeSamples)
 
-	got := state.synthesizeCurrentSubframe(0, make([]int16, subframeSamples), 0, 0, 0, Mode740, dst)
+	got := state.synthesizeCurrentSubframe(dst, subframeSynthesisInput{code: make([]int16, subframeSamples), mode: Mode740})
 
 	if len(got) != subframeSamples {
 		t.Fatalf("len(got) = %d, want %d", len(got), subframeSamples)

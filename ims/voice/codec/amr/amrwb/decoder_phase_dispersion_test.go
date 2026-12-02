@@ -24,7 +24,7 @@ func TestPhaseDispersionOffKeepsCode(t *testing.T) {
 	var code [subframeSamples]int16
 	code[0] = 4096
 
-	got := phaseDispersion(1000, 20000, code, 2, [8]int16{})
+	got := phaseDispersion(1000, 20000, code, 2, phaseDispersionState{})
 
 	if got.code[0] != 4096 {
 		t.Fatalf("code[0] = %d, want unchanged 4096", got.code[0])
@@ -34,7 +34,7 @@ func TestPhaseDispersionOffKeepsCode(t *testing.T) {
 func TestPhaseDispersionLowPitchSpreadsPulse(t *testing.T) {
 	var code [subframeSamples]int16
 	code[0] = 4096
-	memory := [8]int16{1: 1000}
+	memory := phaseDispersionState{previousCodeGain: 1000}
 
 	got := phaseDispersion(1000, 1000, code, 0, memory)
 
@@ -44,22 +44,22 @@ func TestPhaseDispersionLowPitchSpreadsPulse(t *testing.T) {
 	if got.code[1] == 0 {
 		t.Fatal("code[1] = 0, want pulse spread")
 	}
-	if got.memory[0] != 0 {
-		t.Fatalf("prev state = %d, want 0", got.memory[0])
+	if got.memory.previousState != 0 {
+		t.Fatalf("prev state = %d, want 0", got.memory.previousState)
 	}
-	if got.memory[2] != 1000 {
-		t.Fatalf("pitch history head = %d, want 1000", got.memory[2])
+	if got.memory.pitchHistory[0] != 1000 {
+		t.Fatalf("pitch history head = %d, want 1000", got.memory.pitchHistory[0])
 	}
 }
 
 func TestPhaseDispersionOnsetRaisesState(t *testing.T) {
 	var code [subframeSamples]int16
 	code[0] = 4096
-	memory := [8]int16{1: 100}
+	memory := phaseDispersionState{previousCodeGain: 100}
 
 	got := phaseDispersion(1000, 1000, code, 0, memory)
 
-	if got.memory[0] != 1 {
-		t.Fatalf("prev state = %d, want onset-raised state 1", got.memory[0])
+	if got.memory.previousState != 1 {
+		t.Fatalf("prev state = %d, want onset-raised state 1", got.memory.previousState)
 	}
 }

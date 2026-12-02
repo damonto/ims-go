@@ -190,47 +190,47 @@ func (s *encoderGainState) refineMR795CodeGain(
 		unfiltered.exponent[3] = prediction.expCodeEn
 		exp := energies.codGainExp - prediction.expGCode0 + 10
 		gainCodUnq := fxp.Shl16(energies.codGainFrac, exp)
-		index, quaEnerMR122, quaEner, gainCode := mr795GainCodeQuantMod(
-			result.pitchGain,
-			prediction.expGCode0,
-			prediction.gcode0,
-			unfiltered.fraction,
-			unfiltered.exponent,
-			alpha,
-			gainCodUnq,
-			result.analysis.gain,
-		)
-		result.analysis.index = index
-		result.analysis.gain = gainCode
-		result.quaEnerMR122 = quaEnerMR122
-		result.quaEner = quaEner
+		refined := mr795GainCodeQuantMod(mr795GainRefinement{
+			gainPit:         result.pitchGain,
+			expGCode0:       prediction.expGCode0,
+			gcode0:          prediction.gcode0,
+			fracEn:          unfiltered.fraction,
+			expEn:           unfiltered.exponent,
+			alpha:           alpha,
+			gainCodUnq:      gainCodUnq,
+			currentGainCode: result.analysis.gain,
+		})
+		result.analysis.index = refined.index
+		result.analysis.gain = refined.gainCode
+		result.quaEnerMR122 = refined.quaEnerMR122
+		result.quaEner = refined.quaEner
 	}
 	return result
 }
 
 func (s *encoderGainState) prepareMR475Even(in mr475SubframeGainInput) encoderCodeGainAnalysis {
 	s.unqPred = s.pred
-	state, codGainFrac, codGainExp := in.analyzeMR475Subframe(&s.unqPred)
+	analyzed := in.analyzeMR475Subframe(&s.unqPred)
 	mr475UpdateUnquantizedPredictor(
 		&s.unqPred,
-		state.expGCode0,
-		state.fracGCode0,
-		codGainExp,
-		codGainFrac,
+		analyzed.pair.expGCode0,
+		analyzed.pair.fracGCode0,
+		analyzed.codeGainExp,
+		analyzed.codeGainFrac,
 	)
-	s.mr475 = state
-	return encoderCodeGainAnalysis{gain: fxp.Shl16(codGainFrac, codGainExp+1)}
+	s.mr475 = analyzed.pair
+	return encoderCodeGainAnalysis{gain: fxp.Shl16(analyzed.codeGainFrac, analyzed.codeGainExp+1)}
 }
 
 func (s *encoderGainState) quantizeMR475Odd(in mr475SubframeGainInput, gpLimit int16) mr475PairGainResult {
 	if !s.mr475.active {
 		s.prepareMR475Even(in)
 	}
-	state, _, _ := in.analyzeMR475Subframe(&s.unqPred)
+	analyzed := in.analyzeMR475Subframe(&s.unqPred)
 	result := mr475GainQuant(
 		&s.pred,
 		s.mr475,
-		state,
+		analyzed.pair,
 		in.code,
 		gpLimit,
 	)
@@ -238,20 +238,30 @@ func (s *encoderGainState) quantizeMR475Odd(in mr475SubframeGainInput, gpLimit i
 	return result
 }
 
-func (in mr475SubframeGainInput) analyzeMR475Subframe(pred *gainPredState) (mr475PairState, int16, int16) {
+type mr475SubframeGainAnalysis struct {
+	pair         mr475PairState
+	codeGainFrac int16
+	codeGainExp  int16
+}
+
+func (in mr475SubframeGainInput) analyzeMR475Subframe(pred *gainPredState) mr475SubframeGainAnalysis {
 	prediction := pred.predict(Mode475, in.code)
 	expGCode0, fracGCode0 := prediction.exponent, prediction.fraction
 	energies := calcFilteredGainEnergies(Mode475, in.xn, in.xn2, in.y1, in.y2, in.gCoeff)
 	expTargetEn, fracTargetEn := calcTargetEnergy(in.xn)
-	return mr475PairState{
-		active:       true,
-		expGCode0:    expGCode0,
-		fracGCode0:   fracGCode0,
-		fracCoeff:    energies.fracCoeff,
-		expCoeff:     energies.expCoeff,
-		expTargetEn:  expTargetEn,
-		fracTargetEn: fracTargetEn,
-	}, energies.codGainFrac, energies.codGainExp
+	return mr475SubframeGainAnalysis{
+		pair: mr475PairState{
+			active:       true,
+			expGCode0:    expGCode0,
+			fracGCode0:   fracGCode0,
+			fracCoeff:    energies.fracCoeff,
+			expCoeff:     energies.expCoeff,
+			expTargetEn:  expTargetEn,
+			fracTargetEn: fracTargetEn,
+		},
+		codeGainFrac: energies.codGainFrac,
+		codeGainExp:  energies.codGainExp,
+	}
 }
 
 func gCode(xn2 []int16, y2 []int16) (int16, error) {
@@ -617,9 +627,7 @@ func mr475GainQuant(
 		}
 	}
 	offset := int(index) * 4
-	sf0Pitch, sf0Code := mr475StoreResults(
-		pred,
-		tableGainMR475[offset],
+	sf0Code := mr475CodeGain(pred,
 		tableGainMR475[offset+1],
 		sf0GCode0,
 		sf0.expGCode0,
@@ -627,9 +635,7 @@ func mr475GainQuant(
 	prediction := pred.predict(Mode475, sf1CodeNoSharp)
 	sf1ExpGCode0, sf1FracGCode0 := prediction.exponent, prediction.fraction
 	sf1GCode0 = int16(pow2Value(14, sf1FracGCode0))
-	sf1Pitch, sf1Code := mr475StoreResults(
-		pred,
-		tableGainMR475[offset+2],
+	sf1Code := mr475CodeGain(pred,
 		tableGainMR475[offset+3],
 		sf1GCode0,
 		sf1ExpGCode0,
@@ -637,9 +643,9 @@ func mr475GainQuant(
 
 	return mr475PairGainResult{
 		index:       index,
-		sf0GainPit:  sf0Pitch,
+		sf0GainPit:  tableGainMR475[offset],
 		sf0GainCode: sf0Code,
-		sf1GainPit:  sf1Pitch,
+		sf1GainPit:  tableGainMR475[offset+2],
 		sf1GainCode: sf1Code,
 	}
 }
@@ -667,13 +673,7 @@ func mr475Dist(coeff []int16, coeffLo []int16, gainPitch int16, gainCode int16) 
 	return dist
 }
 
-func mr475StoreResults(
-	pred *gainPredState,
-	gainPitch int16,
-	tableGainCode int16,
-	gcode0 int16,
-	expGCode0 int16,
-) (int16, int16) {
+func mr475CodeGain(pred *gainPredState, tableGainCode, gcode0, expGCode0 int16) int16 {
 	product := fxp.LMult(tableGainCode, gcode0)
 	product = fxp.Shr32(product, 10-expGCode0)
 	gainCode := fxp.ExtractH(product)
@@ -683,7 +683,7 @@ func mr475StoreResults(
 	quaEnerMR122 := fxp.Add16(fxp.ShrRound16(frac, 5), fxp.Shl16(exp, 10))
 	quaEner := fxp.Round(fxp.Shl32(fxp.Mpy32By16(exp, frac, 24660), 13))
 	pred.update(quaEnerMR122, quaEner)
-	return gainPitch, gainCode
+	return gainCode
 }
 
 type mr795GainQuant3Result struct {
@@ -912,39 +912,49 @@ func calcUnfilteredEnergies(res []int16, exc []int16, code []int16, gainPit int1
 	return out
 }
 
-func mr795GainCodeQuantMod(
-	gainPit int16,
-	expGCode0 int16,
-	gcode0 int16,
-	fracEn [4]int16,
-	expEn [4]int16,
-	alpha int16,
-	gainCodUnq int16,
-	currentGainCode int16,
-) (index int16, quaEnerMR122 int16, quaEner int16, gainCode int16) {
-	gainCodeLimit := fxp.Shl16(currentGainCode, 10-expGCode0)
-	g2Pitch := fxp.Mult(gainPit, gainPit)
-	oneAlpha := fxp.Add16(32767-alpha, 1)
+type mr795GainRefinement struct {
+	gainPit         int16
+	expGCode0       int16
+	gcode0          int16
+	fracEn          [4]int16
+	expEn           [4]int16
+	alpha           int16
+	gainCodUnq      int16
+	currentGainCode int16
+}
 
-	t1 := fxp.Shl32(fxp.LMult(alpha, fracEn[1]), 1)
+type mr795RefinedGain struct {
+	index        int16
+	quaEnerMR122 int16
+	quaEner      int16
+	gainCode     int16
+}
+
+func mr795GainCodeQuantMod(in mr795GainRefinement) mr795RefinedGain {
+	var index int16
+	gainCodeLimit := fxp.Shl16(in.currentGainCode, 10-in.expGCode0)
+	g2Pitch := fxp.Mult(in.gainPit, in.gainPit)
+	oneAlpha := fxp.Add16(32767-in.alpha, 1)
+
+	t1 := fxp.Shl32(fxp.LMult(in.alpha, in.fracEn[1]), 1)
 	tmp := fxp.ExtractH(t1)
 	lT1 := fxp.LMult(tmp, g2Pitch)
-	expCoeff1 := expEn[1] - 15
+	expCoeff1 := in.expEn[1] - 15
 
-	tmp = fxp.ExtractH(fxp.Shl32(fxp.LMult(alpha, fracEn[2]), 1))
-	coeff2 := fxp.Mult(tmp, gainPit)
-	expCoeff2 := expEn[2] + expGCode0 - 10
+	tmp = fxp.ExtractH(fxp.Shl32(fxp.LMult(in.alpha, in.fracEn[2]), 1))
+	coeff2 := fxp.Mult(tmp, in.gainPit)
+	expCoeff2 := in.expEn[2] + in.expGCode0 - 10
 
-	coeff3 := fxp.ExtractH(fxp.Shl32(fxp.LMult(alpha, fracEn[3]), 1))
-	expCoeff3 := expEn[3] + fxp.Shl16(expGCode0, 1) - 7
+	coeff3 := fxp.ExtractH(fxp.Shl32(fxp.LMult(in.alpha, in.fracEn[3]), 1))
+	expCoeff3 := in.expEn[3] + fxp.Shl16(in.expGCode0, 1) - 7
 
-	coeff4 := fxp.Mult(oneAlpha, fracEn[3])
+	coeff4 := fxp.Mult(oneAlpha, in.fracEn[3])
 	expCoeff4 := expCoeff3 + 1
 
-	rootInput := fxp.LMult(alpha, fracEn[0])
+	rootInput := fxp.LMult(in.alpha, in.fracEn[0])
 	lT0, exp0 := sqrtLExp(rootInput)
 	exp0 += 47
-	expCoeff0 := expEn[0] - exp0
+	expCoeff0 := in.expEn[0] - exp0
 
 	eMax := expCoeff0 + 31
 	for _, expValue := range []int16{expCoeff1, expCoeff2, expCoeff3, expCoeff4} {
@@ -979,14 +989,14 @@ func mr795GainCodeQuantMod(
 	distMin := fxp.Max32
 	for i := int16(0); i < 32; i++ {
 		offset := i * 3
-		gCode := fxp.Mult(quaGainCode[offset], gcode0)
+		gCode := fxp.Mult(quaGainCode[offset], in.gcode0)
 		if gCode >= gainCodeLimit {
 			break
 		}
 
 		g2Code := fxp.LMult(gCode, gCode)
 		g2CodeH, g2CodeL := fxp.LExtract(g2Code)
-		diff := fxp.Sub16(gCode, gainCodUnq)
+		diff := fxp.Sub16(gCode, in.gainCodUnq)
 		d2Code := fxp.LMult(diff, diff)
 		d2CodeH, d2CodeL := fxp.LExtract(d2Code)
 
@@ -1005,7 +1015,10 @@ func mr795GainCodeQuantMod(
 	}
 
 	offset := index * 3
-	product := fxp.LMult(quaGainCode[offset], gcode0)
-	product = fxp.Shr32(product, 9-expGCode0)
-	return index, quaGainCode[offset+1], quaGainCode[offset+2], fxp.ExtractH(product)
+	product := fxp.LMult(quaGainCode[offset], in.gcode0)
+	product = fxp.Shr32(product, 9-in.expGCode0)
+	return mr795RefinedGain{
+		index: index, quaEnerMR122: quaGainCode[offset+1], quaEner: quaGainCode[offset+2],
+		gainCode: fxp.ExtractH(product),
+	}
 }

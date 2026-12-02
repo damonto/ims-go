@@ -200,134 +200,7 @@ func acelp2t64(dn []int16, cn []int16, h []int16) (acelp2t64Result, error) {
 	return out, nil
 }
 
-func (e *Encoder) searchMode660Codebook(sf *encoderSubframePitch) error {
-	var h [subframeSamples]int16
-	copy(h[:], sf.codeImpulse[:])
-	preemphasis(h[:], e.tiltCode)
-	pitchLag := sf.t0
-	if sf.t0Frac > 2 {
-		pitchLag++
-	}
-	sharpenPitch(h[:], pitchLag, pitSharp)
-
-	dn, err := correlateImpulseTarget(h[:], sf.target2[:])
-	if err != nil {
-		return fmt.Errorf("search 6.60 codebook: %w", err)
-	}
-	searched, err := acelp2t64(dn[:], sf.codeTarget[:], h[:])
-	if err != nil {
-		return fmt.Errorf("search 6.60 codebook: %w", err)
-	}
-	sf.codeIndex = searched.index
-	sf.code = searched.code
-	sf.codeFiltered = searched.filtered
-	preemphasis(sf.code[:], e.tiltCode)
-	sharpenPitch(sf.code[:], pitchLag, pitSharp)
-	copy(sf.codeImpulse[:], h[:])
-	return nil
-}
-
-func (e *Encoder) searchMode885Codebook(sf *encoderSubframePitch) error {
-	var h [subframeSamples]int16
-	copy(h[:], sf.codeImpulse[:])
-	preemphasis(h[:], e.tiltCode)
-	pitchLag := sf.t0
-	if sf.t0Frac > 2 {
-		pitchLag++
-	}
-	sharpenPitch(h[:], pitchLag, pitSharp)
-
-	dn, err := correlateImpulseTarget(h[:], sf.target2[:])
-	if err != nil {
-		return fmt.Errorf("search 8.85 codebook: %w", err)
-	}
-	searched, err := acelp4T64At20Bits(dn[:], sf.codeTarget[:], h[:])
-	if err != nil {
-		return fmt.Errorf("search 8.85 codebook: %w", err)
-	}
-	copy(sf.codeIndices[:], searched.indices[:searched.indexCount])
-	sf.code = searched.code
-	if searched.hasFiltered {
-		sf.codeFiltered = searched.filtered
-	} else {
-		scaleCodebookFallback(sf.codeFiltered[:])
-	}
-	preemphasis(sf.code[:], e.tiltCode)
-	sharpenPitch(sf.code[:], pitchLag, pitSharp)
-	copy(sf.codeImpulse[:], h[:])
-	return nil
-}
-
-func (e *Encoder) searchMode1265Codebook(sf *encoderSubframePitch) error {
-	return e.searchHigherModeCodebook(sf, 36, int16(frameBits[Mode1265]))
-}
-
-func (e *Encoder) searchMode1425Codebook(sf *encoderSubframePitch) error {
-	return e.searchHigherModeCodebook(sf, 44, int16(frameBits[Mode1425]))
-}
-
-func (e *Encoder) searchMode1585Codebook(sf *encoderSubframePitch) error {
-	return e.searchHigherModeCodebook(sf, 52, int16(frameBits[Mode1585]))
-}
-
-func (e *Encoder) searchMode1825Codebook(sf *encoderSubframePitch) error {
-	return e.searchHigherModeCodebook(sf, 64, int16(frameBits[Mode1825]))
-}
-
-func (e *Encoder) searchMode1985Codebook(sf *encoderSubframePitch) error {
-	return e.searchHigherModeCodebook(sf, 72, int16(frameBits[Mode1985]))
-}
-
-func (e *Encoder) searchMode2305Codebook(sf *encoderSubframePitch) error {
-	return e.searchHigherModeCodebook(sf, 88, int16(frameBits[Mode2305]))
-}
-
-func (e *Encoder) searchMode2385Codebook(sf *encoderSubframePitch) error {
-	return e.searchHigherModeCodebook(sf, 88, int16(frameBits[Mode2385]))
-}
-
-func (e *Encoder) searchHigherModeCodebook(
-	sf *encoderSubframePitch,
-	nbits int16,
-	serialBits int16,
-) error {
-	var h [subframeSamples]int16
-	copy(h[:], sf.codeImpulse[:])
-	preemphasis(h[:], e.tiltCode)
-	pitchLag := sf.t0
-	if sf.t0Frac > 2 {
-		pitchLag++
-	}
-	sharpenPitch(h[:], pitchLag, pitSharp)
-
-	dn, err := correlateImpulseTarget(h[:], sf.target2[:])
-	if err != nil {
-		return fmt.Errorf("search %d-bit algebraic codebook: %w", nbits, err)
-	}
-	searched, err := acelp4t64Indexed(
-		dn[:],
-		sf.codeTarget[:],
-		h[:],
-		nbits,
-		serialBits,
-	)
-	if err != nil {
-		return fmt.Errorf("search %d-bit algebraic codebook: %w", nbits, err)
-	}
-	copy(sf.codeIndices[:], searched.indices[:searched.indexCount])
-	sf.code = searched.code
-	if searched.hasFiltered {
-		sf.codeFiltered = searched.filtered
-	} else {
-		scaleCodebookFallback(sf.codeFiltered[:])
-	}
-	preemphasis(sf.code[:], e.tiltCode)
-	sharpenPitch(sf.code[:], pitchLag, pitSharp)
-	copy(sf.codeImpulse[:], h[:])
-	return nil
-}
-
-type acelp4t64Result struct {
+type fixedCodebookResult struct {
 	indices     [8]int16
 	indexCount  int
 	code        [subframeSamples]int16
@@ -335,18 +208,59 @@ type acelp4t64Result struct {
 	hasFiltered bool
 }
 
-func scaleCodebookFallback(filtered []int16) {
-	for i := range filtered {
-		filtered[i] = fxp.ShrRound16(filtered[i], 3)
+func (e *Encoder) searchSubframeCodebook(sf *encoderSubframePitch, params []int16) (fixedCodebookResult, error) {
+	if !ValidMode(e.mode) {
+		return fixedCodebookResult{}, fmt.Errorf("search subframe codebook: invalid mode %d", e.mode)
 	}
-}
+	format := speechCodebooks[e.mode]
+	start := sf.param + 1
+	if e.mode > Mode885 {
+		start++
+	}
+	end := start + format.indices
+	if start < 0 || end > len(params) {
+		return fixedCodebookResult{}, fmt.Errorf("search subframe codebook: parameter range %d:%d outside buffer length %d", start, end, len(params))
+	}
 
-func acelp4T64At20Bits(dn []int16, cn []int16, h []int16) (acelp4t64Result, error) {
-	return acelp4t64Indexed(dn, cn, h, 20, int16(frameBits[Mode885]))
-}
+	impulse := sf.impulse
+	scaleSignalRound(impulse[:], -2)
+	preemphasis(impulse[:], e.tiltCode)
+	pitchLag := sf.t0
+	if sf.t0Frac > 2 {
+		pitchLag++
+	}
+	sharpenPitch(impulse[:], pitchLag, pitSharp)
+	correlation, err := correlateImpulseTarget(impulse[:], sf.target2[:])
+	if err != nil {
+		return fixedCodebookResult{}, err
+	}
 
-func acelp4T64At36Bits(dn []int16, cn []int16, h []int16) (acelp4t64Result, error) {
-	return acelp4t64Indexed(dn, cn, h, 36, int16(frameBits[Mode1265]))
+	var result fixedCodebookResult
+	if e.mode == Mode660 {
+		searched, err := acelp2t64(correlation[:], sf.codeTarget[:], impulse[:])
+		if err != nil {
+			return fixedCodebookResult{}, fmt.Errorf("search 2-pulse codebook: %w", err)
+		}
+		result.indices[0] = searched.index
+		result.indexCount = 1
+		result.code = searched.code
+		result.filtered = searched.filtered
+		result.hasFiltered = true
+	} else {
+		result, err = acelp4t64Indexed(correlation[:], sf.codeTarget[:], impulse[:], format.bits, int16(frameBits[e.mode]))
+		if err != nil {
+			return fixedCodebookResult{}, fmt.Errorf("search %d-bit algebraic codebook: %w", format.bits, err)
+		}
+	}
+	if !result.hasFiltered {
+		for i, sample := range sf.codeFiltered {
+			result.filtered[i] = fxp.ShrRound16(sample, 3)
+		}
+	}
+	preemphasis(result.code[:], e.tiltCode)
+	sharpenPitch(result.code[:], pitchLag, pitSharp)
+	copy(params[start:end], result.indices[:result.indexCount])
+	return result, nil
 }
 
 func acelp4t64Indexed(
@@ -355,8 +269,8 @@ func acelp4t64Indexed(
 	h []int16,
 	nbits int16,
 	serialBits int16,
-) (acelp4t64Result, error) {
-	var out acelp4t64Result
+) (fixedCodebookResult, error) {
+	var out fixedCodebookResult
 	if len(dn) < subframeSamples || len(cn) < subframeSamples || len(h) < subframeSamples {
 		return out, errors.New("search 4-track algebraic codebook: buffers are too short")
 	}
@@ -370,11 +284,7 @@ func acelp4t64Indexed(
 		out.indexCount = 8
 	}
 
-	sign, dnAbs, dnRank := codebookSearchSigns(dn, cn, cfg.alpha)
-	posMax := codebookCandidateRanks(dnRank[:])
-	hScaled, hShift := scaledImpulseResponse(h, cfg.pulses)
-	rrixix := impulseSelfCorrelations(hScaled[:])
-	rrixiy := impulseCrossCorrelations(hScaled[:], sign[:])
+	search := newCodebookSearch(dn, cn, h, cfg)
 
 	bestScore := int16(-1)
 	bestEnergy := int16(1)
@@ -382,7 +292,6 @@ func acelp4t64Indexed(
 	var bestVec [subframeSamples]int16
 	var bestCode [24]int16
 	var ind [24]int16
-	var vec [subframeSamples]int16
 	for i := range cfg.pulses {
 		bestCode[i] = int16(i)
 	}
@@ -392,17 +301,7 @@ func acelp4t64Indexed(
 			ipos[i] = acelp4t64TrackOrder[iter*codeTrackCount+i]
 		}
 
-		pos, ps, energy := initialCodebookStage(
-			nbits,
-			ipos[:],
-			posMax[:],
-			dnAbs[:],
-			sign[:],
-			hScaled[:],
-			rrixix,
-			rrixiy,
-			&vec,
-		)
+		stage := search.initialStage(nbits, ipos[:])
 		switch nbits {
 		case 44:
 			ipos[8], ipos[9] = 0, 1
@@ -410,42 +309,28 @@ func acelp4t64Indexed(
 			ipos[16], ipos[17] = 0, 1
 		}
 		copy(ind[:], ipos[:])
-		if pos > 0 {
-			for i := range pos {
-				ind[i] = posMax[ipos[i]]
-			}
+		for i := range stage.pulses {
+			ind[i] = search.posMax[ipos[i]]
 		}
 
-		for j, stage := pos, 0; j < cfg.pulses; j, stage = j+2, stage+1 {
+		for j, pairStage := stage.pulses, 0; j < cfg.pulses; j, pairStage = j+2, pairStage+1 {
 			trackX := int(ipos[j])
 			trackY := int(ipos[j+1])
-			corX, corY := correlateFixedVector(hScaled[:], vec[:], trackX, sign[:], rrixix)
-			pair := searchPulsePair(
-				cfg.nbpos[stage],
-				trackX,
-				trackY,
-				ps,
-				energy,
-				dnAbs[:],
-				dnRank[:],
-				corX[:],
-				corY[:],
-				rrixiy[:],
-			)
-			ps, energy = pair.ps, pair.energy
+			pair := search.searchPulsePair(&stage, cfg.nbpos[pairStage], trackX, trackY)
+			stage.ps, stage.energy = pair.ps, pair.energy
 			ind[j], ind[j+1] = pair.x, pair.y
-			addSignedImpulse(vec[:], hScaled[:], int(pair.x), sign[pair.x])
-			addSignedImpulse(vec[:], hScaled[:], int(pair.y), sign[pair.y])
+			search.addPulse(stage.vector[:], pair.x)
+			search.addPulse(stage.vector[:], pair.y)
 		}
 
-		score := fxp.Mult(ps, ps)
-		diff := fxp.Sub32(fxp.LMult(bestEnergy, score), fxp.LMult(bestScore, energy))
+		score := fxp.Mult(stage.ps, stage.ps)
+		diff := fxp.Sub32(fxp.LMult(bestEnergy, score), fxp.LMult(bestScore, stage.energy))
 		if diff > 0 {
 			bestScore = score
-			bestEnergy = energy
+			bestEnergy = stage.energy
 			bestUpdated = true
 			copy(bestCode[:], ind[:cfg.pulses])
-			copy(bestVec[:], vec[:])
+			bestVec = stage.vector
 		}
 	}
 
@@ -459,12 +344,12 @@ func acelp4t64Indexed(
 			out.filtered[i] = fxp.ShrRound16(bestVec[i], 3)
 		}
 	}
-	amplitude := int16(codePulseAmplitude >> hShift)
+	amplitude := int16(codePulseAmplitude >> search.impulseShift)
 	for k := range cfg.pulses {
 		pos := bestCode[k]
 		index := pos >> 2
 		track := pos & 3
-		if sign[pos] > 0 {
+		if search.sign[pos] > 0 {
 			out.code[pos] += amplitude
 		} else {
 			out.code[pos] -= amplitude
@@ -599,14 +484,28 @@ func acelp4t64SearchConfig(nbits int16, serialBits int16) (acelp4t64Config, bool
 	}
 }
 
-func codebookSearchSigns(
-	dn []int16,
-	cn []int16,
-	alpha int16,
-) ([subframeSamples]int16, [subframeSamples]int16, [subframeSamples]int16) {
-	var sign [subframeSamples]int16
-	var dnAbs [subframeSamples]int16
-	var dnRank [subframeSamples]int16
+type codebookSearch struct {
+	sign         [subframeSamples]int16
+	dnAbs        [subframeSamples]int16
+	dnRank       [subframeSamples]int16
+	posMax       [codeTrackCount]int16
+	impulse      [subframeSamples]int16
+	impulseShift int16
+	self         [codeTrackCount][acelp4TrackPositions]int16
+	cross        [codeTrackCount][acelp4TrackPositions * acelp4TrackPositions]int16
+}
+
+func newCodebookSearch(dn, cn, h []int16, cfg acelp4t64Config) codebookSearch {
+	var search codebookSearch
+	search.setTargetSigns(dn, cn, cfg.alpha)
+	search.rankCandidates()
+	search.scaleImpulse(h, cfg.pulses)
+	search.self = impulseSelfCorrelations(search.impulse[:])
+	search.cross = impulseCrossCorrelations(search.impulse[:], search.sign[:])
+	return search
+}
+
+func (s *codebookSearch) setTargetSigns(dn, cn []int16, alpha int16) {
 	cnEnergy, exp := dotProduct12(cn, cn, subframeSamples)
 	cnEnergy, exp = oneOverSqrtNorm(cnEnergy, exp)
 	kCN := fxp.Round(fxp.Shl32(cnEnergy, exp+5))
@@ -619,42 +518,38 @@ func codebookSearchSigns(
 		mixed := fxp.LMult(kCN, cn[i])
 		mixed = fxp.LMac(mixed, kDN, dn[i])
 		rank := fxp.ExtractH(fxp.Shl32(mixed, 8))
-		dnAbs[i] = dn[i]
+		s.dnAbs[i] = dn[i]
 		if rank >= 0 {
-			sign[i] = fxp.Max16
-			dnRank[i] = rank
+			s.sign[i] = fxp.Max16
+			s.dnRank[i] = rank
 			continue
 		}
-		sign[i] = fxp.Min16
-		dnAbs[i] = fxp.Neg16(dn[i])
-		dnRank[i] = fxp.Neg16(rank)
+		s.sign[i] = fxp.Min16
+		s.dnAbs[i] = fxp.Neg16(dn[i])
+		s.dnRank[i] = fxp.Neg16(rank)
 	}
-	return sign, dnAbs, dnRank
 }
 
-func codebookCandidateRanks(dnRank []int16) [codeTrackCount]int16 {
-	var posMax [codeTrackCount]int16
+func (s *codebookSearch) rankCandidates() {
 	for track := range codeTrackCount {
 		for rank := range 8 {
 			bestScore := int16(-1)
 			bestPos := track
 			for pos := track; pos < subframeSamples; pos += codeTrackCount {
-				if dnRank[pos] > bestScore {
-					bestScore = dnRank[pos]
+				if s.dnRank[pos] > bestScore {
+					bestScore = s.dnRank[pos]
 					bestPos = pos
 				}
 			}
-			dnRank[bestPos] = int16(rank - 8)
+			s.dnRank[bestPos] = int16(rank - 8)
 			if rank == 0 {
-				posMax[track] = int16(bestPos)
+				s.posMax[track] = int16(bestPos)
 			}
 		}
 	}
-	return posMax
 }
 
-func scaledImpulseResponse(h []int16, pulseCount int) ([subframeSamples]int16, int16) {
-	var out [subframeSamples]int16
+func (s *codebookSearch) scaleImpulse(h []int16, pulseCount int) {
 	var energy int32
 	for i := range subframeSamples {
 		energy = fxp.LMac(energy, h[i], h[i])
@@ -667,9 +562,9 @@ func scaledImpulseResponse(h []int16, pulseCount int) ([subframeSamples]int16, i
 		shift = 2
 	}
 	for i := range subframeSamples {
-		out[i] = fxp.Shr16(h[i], shift)
+		s.impulse[i] = fxp.Shr16(h[i], shift)
 	}
-	return out, shift
+	s.impulseShift = shift
 }
 
 func impulseSelfCorrelations(h []int16) [codeTrackCount][acelp4TrackPositions]int16 {
@@ -725,42 +620,40 @@ func invertedCodebookSign(sign int16) int16 {
 	return fxp.Min16
 }
 
-func initialCodebookStage(
-	nbits int16,
-	ipos []int16,
-	posMax []int16,
-	dn []int16,
-	sign []int16,
-	h []int16,
-	rrixix [codeTrackCount][acelp4TrackPositions]int16,
-	rrixiy [codeTrackCount][acelp4TrackPositions * acelp4TrackPositions]int16,
-	vec *[subframeSamples]int16,
-) (int, int16, int16) {
-	clear(vec[:])
+type codebookStage struct {
+	pulses int
+	ps     int16
+	energy int16
+	vector [subframeSamples]int16
+}
+
+func (s *codebookSearch) initialStage(nbits int16, ipos []int16) codebookStage {
+	var stage codebookStage
 	if nbits == 20 {
-		return 0, 0, 0
+		return stage
 	}
+	ix, iy := s.posMax[ipos[0]], s.posMax[ipos[1]]
+	stage.ps = fxp.Add16(s.dnAbs[ix], s.dnAbs[iy])
+	s.addPulse(stage.vector[:], ix)
+	s.addPulse(stage.vector[:], iy)
 	if nbits == 36 || nbits == 44 {
-		ix, iy := posMax[ipos[0]], posMax[ipos[1]]
-		ps := fxp.Add16(dn[ix], dn[iy])
 		i := ix >> 2
 		j := iy >> 2
-		acc := fxp.LMult(rrixix[ipos[0]][i], 4096)
-		acc = fxp.LMac(acc, rrixix[ipos[1]][j], 4096)
+		acc := fxp.LMult(s.self[ipos[0]][i], 4096)
+		acc = fxp.LMac(acc, s.self[ipos[1]][j], 4096)
 		crossIndex := (i << 4) + j
-		acc = fxp.LMac(acc, rrixiy[ipos[0]][crossIndex], 8192)
-		addSignedImpulse(vec[:], h, int(ix), sign[ix])
-		addSignedImpulse(vec[:], h, int(iy), sign[iy])
-		return 2, ps, fxp.Round(acc)
+		acc = fxp.LMac(acc, s.cross[ipos[0]][crossIndex], 8192)
+		stage.pulses = 2
+		stage.energy = fxp.Round(acc)
+		return stage
 	}
-	ix, iy := posMax[ipos[0]], posMax[ipos[1]]
-	iz, iw := posMax[ipos[2]], posMax[ipos[3]]
-	ps := fxp.Add16(fxp.Add16(dn[ix], dn[iy]), fxp.Add16(dn[iz], dn[iw]))
-	addSignedImpulse(vec[:], h, int(ix), sign[ix])
-	addSignedImpulse(vec[:], h, int(iy), sign[iy])
-	addSignedImpulse(vec[:], h, int(iz), sign[iz])
-	addSignedImpulse(vec[:], h, int(iw), sign[iw])
-	return 4, ps, vectorEnergy(vec[:])
+	iz, iw := s.posMax[ipos[2]], s.posMax[ipos[3]]
+	stage.ps = fxp.Add16(stage.ps, fxp.Add16(s.dnAbs[iz], s.dnAbs[iw]))
+	s.addPulse(stage.vector[:], iz)
+	s.addPulse(stage.vector[:], iw)
+	stage.pulses = 4
+	stage.energy = vectorEnergy(stage.vector[:])
+	return stage
 }
 
 func vectorEnergy(vec []int16) int16 {
@@ -771,23 +664,13 @@ func vectorEnergy(vec []int16) int16 {
 	return fxp.Round(fxp.Shr32(acc, 3))
 }
 
-func correlateFixedVector(
-	h []int16,
-	vec []int16,
-	track int,
-	sign []int16,
-	self [codeTrackCount][acelp4TrackPositions]int16,
-) ([acelp4TrackPositions]int16, [acelp4TrackPositions]int16) {
-	var corX [acelp4TrackPositions]int16
-	var corY [acelp4TrackPositions]int16
-	trackY := (track + 1) & 3
-	for slot := range acelp4TrackPositions {
-		posX := track + slot*codeTrackCount
-		posY := trackY + slot*codeTrackCount
-		corX[slot] = fixedVectorCorrelation(h, vec, posX, sign[posX], self[track][slot])
-		corY[slot] = fixedVectorCorrelation(h, vec, posY, sign[posY], self[trackY][slot])
+func (s *codebookSearch) correlateFixedVector(vector []int16, track int) [acelp4TrackPositions]int16 {
+	var corr [acelp4TrackPositions]int16
+	for slot := range corr {
+		pos := track + slot*codeTrackCount
+		corr[slot] = fixedVectorCorrelation(s.impulse[:], vector, pos, s.sign[pos], s.self[track][slot])
 	}
-	return corX, corY
+	return corr
 }
 
 func fixedVectorCorrelation(h []int16, vec []int16, pos int, sign int16, self int16) int16 {
@@ -806,34 +689,25 @@ type pulsePairSearch struct {
 	energy int16
 }
 
-func searchPulsePair(
-	nbPosIX int16,
-	trackX int,
-	trackY int,
-	ps int16,
-	energy int16,
-	dn []int16,
-	dnRank []int16,
-	corX []int16,
-	corY []int16,
-	cross [][acelp4TrackPositions * acelp4TrackPositions]int16,
-) pulsePairSearch {
+func (s *codebookSearch) searchPulsePair(stage *codebookStage, nbPosIX int16, trackX, trackY int) pulsePairSearch {
+	corX := s.correlateFixedVector(stage.vector[:], trackX)
+	corY := s.correlateFixedVector(stage.vector[:], (trackX+1)&3)
 	threshold := nbPosIX - 8
-	baseEnergy := (int32(energy) << 16) + 0x8000
+	baseEnergy := (int32(stage.energy) << 16) + 0x8000
 	bestScore := int16(-1)
 	bestEnergy := int16(1)
 	bestX := int16(trackX)
 	bestY := int16(trackY)
 	for xSlot, x := 0, trackX; x < subframeSamples; xSlot, x = xSlot+1, x+codeTrackCount {
-		if dnRank[x] >= threshold {
+		if s.dnRank[x] >= threshold {
 			continue
 		}
-		ps1 := fxp.Add16(ps, dn[x])
+		ps1 := fxp.Add16(stage.ps, s.dnAbs[x])
 		energy1 := fxp.LMac(baseEnergy, corX[xSlot], 4096)
 		for ySlot, y := 0, trackY; y < subframeSamples; ySlot, y = ySlot+1, y+codeTrackCount {
-			ps2 := fxp.Add16(ps1, dn[y])
+			ps2 := fxp.Add16(ps1, s.dnAbs[y])
 			energy2 := fxp.LMac(energy1, corY[ySlot], 4096)
-			energy2 = fxp.LMac(energy2, cross[trackX][xSlot*acelp4TrackPositions+ySlot], 8192)
+			energy2 = fxp.LMac(energy2, s.cross[trackX][xSlot*acelp4TrackPositions+ySlot], 8192)
 			energy16 := fxp.ExtractH(energy2)
 			score := fxp.Mult(ps2, ps2)
 			diff := fxp.Sub32(fxp.LMult(bestEnergy, score), fxp.LMult(bestScore, energy16))
@@ -848,15 +722,16 @@ func searchPulsePair(
 	return pulsePairSearch{
 		x:      bestX,
 		y:      bestY,
-		ps:     fxp.Add16(ps, fxp.Add16(dn[bestX], dn[bestY])),
+		ps:     fxp.Add16(stage.ps, fxp.Add16(s.dnAbs[bestX], s.dnAbs[bestY])),
 		energy: bestEnergy,
 	}
 }
 
-func addSignedImpulse(vec []int16, h []int16, pos int, sign int16) {
+func (s *codebookSearch) addPulse(vec []int16, position int16) {
+	pos := int(position)
 	for i := pos; i < subframeSamples; i++ {
-		value := h[i-pos]
-		if sign < 0 {
+		value := s.impulse[i-pos]
+		if s.sign[position] < 0 {
 			value = fxp.Neg16(value)
 		}
 		vec[i] = fxp.Add16(vec[i], value)

@@ -31,30 +31,6 @@ var startPos2I40At11BitsFirst = [...]int16{1, 3}
 var startPos2I40At11BitsSecond = [...]int16{0, 1, 2, 4}
 var gray = [...]int16{0, 1, 3, 2, 6, 4, 5, 7}
 
-type code2i40Result struct {
-	index       int16
-	sign        int16
-	codeNoSharp [subframeSamples]int16
-}
-
-type code3i40Result struct {
-	index int16
-	sign  int16
-}
-
-type code4i40Result struct {
-	index int16
-	sign  int16
-}
-
-type code8i40Result struct {
-	params [7]int16
-}
-
-type code10i40Result struct {
-	params [10]int16
-}
-
 type lowRateSearch struct {
 	dn   [subframeSamples]int16
 	dn2  [subframeSamples]int16
@@ -76,16 +52,14 @@ func code2I40At9Bits(
 	h []int16,
 	t0 int16,
 	pitchSharp int16,
-	code []int16,
-	y []int16,
-) code2i40Result {
+) encoderFixedCodebookAnalysis {
 	addPitchSharpness(h, t0, pitchSharp)
 	search := lowRateCodebookSearch(h, x, 8)
 
 	codvec := search2i40(subframeNumber, search.dn[:], &search.rr)
-	result := buildCode2i40(subframeNumber, codvec, search.sign[:], code, h, y)
-	copy(result.codeNoSharp[:], code)
-	addPitchSharpness(code, t0, pitchSharp)
+	result := buildCode2i40(subframeNumber, codvec, search.sign[:], h)
+	result.codeNoSharp = result.code
+	addPitchSharpness(result.code[:], t0, pitchSharp)
 	return result
 }
 
@@ -94,16 +68,13 @@ func code2I40At11Bits(
 	h []int16,
 	t0 int16,
 	pitchSharp int16,
-	code []int16,
-	y []int16,
-) code2i40Result {
+) encoderFixedCodebookAnalysis {
 	addPitchSharpness(h, t0, pitchSharp)
 	search := lowRateCodebookSearch(h, x, 8)
 
 	codvec := search2I40At11Bits(search.dn[:], &search.rr)
-	result := buildCode2I40At11Bits(codvec, search.sign[:], code, h, y)
-	copy(result.codeNoSharp[:], code)
-	addPitchSharpness(code, t0, pitchSharp)
+	result := buildCode2I40At11Bits(codvec, search.sign[:], h)
+	addPitchSharpness(result.code[:], t0, pitchSharp)
 	return result
 }
 
@@ -112,15 +83,13 @@ func code3I40At14Bits(
 	h []int16,
 	t0 int16,
 	pitchSharp int16,
-	code []int16,
-	y []int16,
-) code3i40Result {
+) encoderFixedCodebookAnalysis {
 	addPitchSharpness(h, t0, pitchSharp)
 	search := lowRateCodebookSearch(h, x, 6)
 
 	codvec := search3i40(search.dn[:], search.dn2[:], &search.rr)
-	result := buildCode3i40(codvec, search.sign[:], code, h, y)
-	addPitchSharpness(code, t0, pitchSharp)
+	result := buildCode3i40(codvec, search.sign[:], h)
+	addPitchSharpness(result.code[:], t0, pitchSharp)
 	return result
 }
 
@@ -129,15 +98,13 @@ func code4I40At17Bits(
 	h []int16,
 	t0 int16,
 	pitchSharp int16,
-	code []int16,
-	y []int16,
-) code4i40Result {
+) encoderFixedCodebookAnalysis {
 	addPitchSharpness(h, t0, pitchSharp)
 	search := lowRateCodebookSearch(h, x, 4)
 
 	codvec := search4i40(search.dn[:], search.dn2[:], &search.rr)
-	result := buildCode4i40(codvec, search.sign[:], code, h, y)
-	addPitchSharpness(code, t0, pitchSharp)
+	result := buildCode4i40(codvec, search.sign[:], h)
+	addPitchSharpness(result.code[:], t0, pitchSharp)
 	return result
 }
 
@@ -145,24 +112,20 @@ func code8I40At31Bits(
 	x []int16,
 	cn []int16,
 	h []int16,
-	code []int16,
-	y []int16,
-) code8i40Result {
-	search := mr102CodebookSearch(x, cn, h)
-	codvec := search8i40(search.dn[:], &search.rr, search.ipos[:pulseCount8], search.posMax[:mr102Tracks])
-	return buildCode8i40(codvec, search.sign[:], code, h, y)
+) encoderFixedCodebookAnalysis {
+	search := newHighRateSearch(x, cn, h, mr102Tracks)
+	codvec := search.search8i40()
+	return buildCode8i40(codvec, search.sign[:], h)
 }
 
 func code10I40At35Bits(
 	x []int16,
 	cn []int16,
 	h []int16,
-	code []int16,
-	y []int16,
-) code10i40Result {
-	search := mr122CodebookSearch(x, cn, h)
-	codvec := search10i40(search.dn[:], &search.rr, search.ipos[:], search.posMax[:])
-	return buildCode10i40(codvec, search.sign[:], code, h, y)
+) encoderFixedCodebookAnalysis {
+	search := newHighRateSearch(x, cn, h, codebookTracks)
+	codvec := search.search10i40()
+	return buildCode10i40(codvec, search.sign[:], h)
 }
 
 func addPitchSharpness(samples []int16, t0 int16, pitchSharp int16) {
@@ -175,37 +138,18 @@ func addPitchSharpness(samples []int16, t0 int16, pitchSharp int16) {
 	}
 }
 
-func lowRateCodebookSearch(h []int16, x []int16, signKeep int16) lowRateSearch {
-	var out lowRateSearch
-	corHX(h, x, out.dn[:], 1)
-	setSign(out.dn[:], out.sign[:], out.dn2[:], signKeep)
-	out.rr = impulseResponseCorrelations(h, out.sign[:])
-	return out
+func lowRateCodebookSearch(h, x []int16, signKeep int16) lowRateSearch {
+	search := lowRateSearch{dn: impulseTargetCorrelation(h, x, codebookTracks).scaled(1)}
+	search.setSigns(signKeep)
+	search.rr = impulseResponseCorrelations(h, search.sign[:])
+	return search
 }
 
-func mr102CodebookSearch(x []int16, cn []int16, h []int16) highRateSearch {
-	var out highRateSearch
-	corHXTracks(h, x, out.dn[:], 2, mr102Tracks, mr102Step)
-	setSign12k2(out.dn[:], cn, out.sign[:], out.posMax[:mr102Tracks], out.ipos[:pulseCount8], mr102Tracks, mr102Step)
-	out.rr = impulseResponseCorrelations(h, out.sign[:])
-	return out
-}
-
-func mr122CodebookSearch(x []int16, cn []int16, h []int16) highRateSearch {
-	var out highRateSearch
-	corHX(h, x, out.dn[:], 2)
-	setSign12k2(out.dn[:], cn, out.sign[:], out.posMax[:], out.ipos[:], codebookTracks, codebookStep)
-	out.rr = impulseResponseCorrelations(h, out.sign[:])
-	return out
-}
-
-func corHX(h []int16, x []int16, dn []int16, sf int16) {
-	corHXTracks(h, x, dn, sf, codebookTracks, codebookStep)
-}
-
-func corHXTracks(h []int16, x []int16, dn []int16, sf int16, tracks int, step int) {
-	corr := impulseTargetCorrelation(h, x, tracks, step)
-	writeScaledCorrelation(corr, dn, sf)
+func newHighRateSearch(x, cn, h []int16, tracks int) highRateSearch {
+	search := highRateSearch{dn: impulseTargetCorrelation(h, x, tracks).scaled(2)}
+	search.setSigns(cn, tracks)
+	search.rr = impulseResponseCorrelations(h, search.sign[:])
+	return search
 }
 
 type targetCorrelation struct {
@@ -213,12 +157,12 @@ type targetCorrelation struct {
 	energy int32
 }
 
-func impulseTargetCorrelation(h []int16, x []int16, tracks int, step int) targetCorrelation {
+func impulseTargetCorrelation(h, x []int16, tracks int) targetCorrelation {
 	var out targetCorrelation
 	out.energy = 5
 	for track := range tracks {
 		maxCorr := int32(0)
-		for i := track; i < subframeSamples; i += step {
+		for i := track; i < subframeSamples; i += tracks {
 			sum := targetCorrelationAt(h, x, i)
 			out.values[i] = sum
 			maxCorr = max(maxCorr, fxp.Abs32(sum))
@@ -237,26 +181,20 @@ func targetCorrelationAt(h []int16, x []int16, pos int) int32 {
 	return sum
 }
 
-func writeScaledCorrelation(corr targetCorrelation, dn []int16, sf int16) {
-	shift := fxp.Sub16(fxp.NormL(corr.energy), sf)
-	for i := range subframeSamples {
-		dn[i] = fxp.Round(fxp.Shl32(corr.values[i], shift))
+func (c targetCorrelation) scaled(sf int16) [subframeSamples]int16 {
+	var scaled [subframeSamples]int16
+	shift := fxp.Sub16(fxp.NormL(c.energy), sf)
+	for i, value := range c.values {
+		scaled[i] = fxp.Round(fxp.Shl32(value, shift))
 	}
+	return scaled
 }
 
-func setSign12k2(
-	dn []int16,
-	cn []int16,
-	sign []int16,
-	posMax []int16,
-	ipos []int16,
-	tracks int,
-	step int,
-) {
-	weights := normalizedCorrelationWeights(cn, dn)
-	en := signedCorrelation(dn, cn, sign, weights)
-	startTrack := trackMaxPositions(en, posMax, tracks, step)
-	initialPulseTracks(ipos, tracks, startTrack)
+func (s *highRateSearch) setSigns(cn []int16, tracks int) {
+	weights := normalizedCorrelationWeights(cn, s.dn[:])
+	energy := s.signedCorrelation(cn, weights)
+	startTrack := s.findMaxPositions(energy, tracks)
+	s.ipos = initialPulseTracks(tracks, startTrack)
 }
 
 type correlationWeights struct {
@@ -278,39 +216,39 @@ func normalizedCorrelationWeights(cn []int16, dn []int16) correlationWeights {
 	}
 }
 
-func signedCorrelation(dn []int16, cn []int16, sign []int16, weights correlationWeights) [subframeSamples]int16 {
+func (s *highRateSearch) signedCorrelation(cn []int16, weights correlationWeights) [subframeSamples]int16 {
 	var en [subframeSamples]int16
 	for i := subframeSamples - 1; i >= 0; i-- {
-		val := dn[i]
+		val := s.dn[i]
 		cor := fxp.Round(fxp.Shl32(
 			fxp.Add32(fxp.LMult(weights.cn, cn[i]), fxp.LMult(weights.dn, val)),
 			10,
 		))
 		if cor >= 0 {
-			sign[i] = fxp.Max16
+			s.sign[i] = fxp.Max16
 		} else {
-			sign[i] = -fxp.Max16
+			s.sign[i] = -fxp.Max16
 			cor = fxp.Neg16(cor)
-			dn[i] = fxp.Neg16(val)
+			s.dn[i] = fxp.Neg16(val)
 		}
 		en[i] = cor
 	}
 	return en
 }
 
-func trackMaxPositions(en [subframeSamples]int16, posMax []int16, tracks int, step int) int {
+func (s *highRateSearch) findMaxPositions(en [subframeSamples]int16, tracks int) int {
 	maxOfAll := int16(-1)
 	startTrack := 0
 	for track := range tracks {
 		maxCorr := int16(-1)
 		pos := int16(track)
-		for j := track; j < subframeSamples; j += step {
+		for j := track; j < subframeSamples; j += tracks {
 			if en[j] > maxCorr {
 				maxCorr = en[j]
 				pos = int16(j)
 			}
 		}
-		posMax[track] = pos
+		s.posMax[track] = pos
 		if maxCorr > maxOfAll {
 			maxOfAll = maxCorr
 			startTrack = track
@@ -319,7 +257,8 @@ func trackMaxPositions(en [subframeSamples]int16, posMax []int16, tracks int, st
 	return startTrack
 }
 
-func initialPulseTracks(ipos []int16, tracks int, startTrack int) {
+func initialPulseTracks(tracks, startTrack int) [pulseCount10]int16 {
+	var ipos [pulseCount10]int16
 	pos := startTrack
 	ipos[0] = int16(pos)
 	ipos[tracks] = int16(pos)
@@ -331,34 +270,30 @@ func initialPulseTracks(ipos []int16, tracks int, startTrack int) {
 		ipos[i] = int16(pos)
 		ipos[i+tracks] = int16(pos)
 	}
+	return ipos
 }
 
-func setSign(dn []int16, sign []int16, dn2 []int16, n int16) {
-	limit := signedLowRateCorrelation(dn, sign, dn2)
-	pruneWeakTrackPositions(dn2, n, limit)
-}
-
-func signedLowRateCorrelation(dn []int16, sign []int16, dn2 []int16) int {
+func (s *lowRateSearch) setSigns(keep int16) {
 	for i := subframeSamples - 1; i >= 0; i-- {
-		value := dn[i]
+		value := s.dn[i]
 		if value >= 0 {
-			sign[i] = fxp.Max16
+			s.sign[i] = fxp.Max16
 		} else {
-			sign[i] = -fxp.Max16
+			s.sign[i] = -fxp.Max16
 			value = fxp.Neg16(value)
-			dn[i] = value
+			s.dn[i] = value
 		}
-		dn2[i] = value
+		s.dn2[i] = value
 	}
-	return subframeSamples
+	pruneWeakTrackPositions(s.dn2[:], keep)
 }
 
-func pruneWeakTrackPositions(dn2 []int16, n int16, limit int) {
+func pruneWeakTrackPositions(dn2 []int16, n int16) {
 	for track := range codebookTracks {
 		for k := int16(0); k < 8-n; k++ {
 			minValue := fxp.Max16
 			pos := track
-			for j := track; j < limit; j += codebookStep {
+			for j := track; j < subframeSamples; j += codebookStep {
 				if dn2[j] >= 0 && dn2[j] < minValue {
 					minValue = dn2[j]
 					pos = j
@@ -699,10 +634,12 @@ func search4i40(
 }
 
 type pulsePairWeights struct {
-	firstSelf  int16
-	firstFixed int16
-	secondTail int16
-	pair       int16
+	secondSelf  int16
+	secondFixed int16
+	firstSelf   int16
+	firstFixed  int16
+	secondTail  int16
+	pair        int16
 }
 
 type pulsePairSearch struct {
@@ -737,65 +674,60 @@ func (s *pulsePairSearch) keep(ps int16, alp32 int32, first int16, second int16)
 	s.second = second
 }
 
-func codebookSearchSeed(
-	dn []int16,
-	rr *[subframeSamples][subframeSamples]int16,
-	first int16,
-	second int16,
-) (int16, int32) {
-	ps := fxp.Add16(dn[first], dn[second])
-	alp := fxp.LMult(rr[first][first], 2048)
-	alp = fxp.LMac(alp, rr[second][second], 2048)
-	alp = fxp.LMac(alp, rr[first][second], 4096)
-	return ps, alp
+type codebookSearchScore struct {
+	correlation int16
+	energy      int32
 }
 
-func fillPulseTailCorrelation(
-	rr *[subframeSamples][subframeSamples]int16,
-	rrv *[subframeSamples]int16,
-	fixed []int16,
-	start int16,
-	step int16,
-	selfWeight int16,
-	fixedWeight int16,
-) {
+func (s *highRateSearch) seedScore(first, second int16) codebookSearchScore {
+	ps := fxp.Add16(s.dn[first], s.dn[second])
+	alp := fxp.LMult(s.rr[first][first], 2048)
+	alp = fxp.LMac(alp, s.rr[second][second], 2048)
+	alp = fxp.LMac(alp, s.rr[first][second], 4096)
+	return codebookSearchScore{correlation: ps, energy: alp}
+}
+
+func (s *highRateSearch) tailCorrelation(fixed []int16, start, step int16, weights pulsePairWeights) [subframeSamples]int16 {
+	var tail [subframeSamples]int16
 	for target := start; target < subframeSamples; target += step {
-		s := fxp.LMult(rr[target][target], selfWeight)
+		energy := fxp.LMult(s.rr[target][target], weights.secondSelf)
 		for _, pos := range fixed {
-			s = fxp.LMac(s, rr[pos][target], fixedWeight)
+			energy = fxp.LMac(energy, s.rr[pos][target], weights.secondFixed)
 		}
-		rrv[target] = fxp.Round(s)
+		tail[target] = fxp.Round(energy)
 	}
+	return tail
 }
 
-func searchPulsePair(
-	dn []int16,
-	rr *[subframeSamples][subframeSamples]int16,
-	rrv *[subframeSamples]int16,
+func (s *highRateSearch) searchPulsePair(
 	fixed []int16,
-	firstStart int16,
-	secondStart int16,
+	tracks []int16,
 	step int16,
-	ps0 int16,
-	alp0 int32,
+	score codebookSearchScore,
 	weights pulsePairWeights,
 ) pulsePairSearch {
+	firstStart, secondStart := tracks[0], tracks[1]
+	tail := s.tailCorrelation(fixed, secondStart, step, weights)
 	out := newPulsePairSearch(firstStart, secondStart)
 	for first := firstStart; first < subframeSamples; first += step {
-		ps1 := fxp.Add16(ps0, dn[first])
-		alp1 := fxp.LMac(alp0, rr[first][first], weights.firstSelf)
+		ps1 := fxp.Add16(score.correlation, s.dn[first])
+		alp1 := fxp.LMac(score.energy, s.rr[first][first], weights.firstSelf)
 		for _, pos := range fixed {
-			alp1 = fxp.LMac(alp1, rr[pos][first], weights.firstFixed)
+			alp1 = fxp.LMac(alp1, s.rr[pos][first], weights.firstFixed)
 		}
 
 		for second := secondStart; second < subframeSamples; second += step {
-			ps2 := fxp.Add16(ps1, dn[second])
-			alp2 := fxp.LMac(alp1, rrv[second], weights.secondTail)
-			alp2 = fxp.LMac(alp2, rr[first][second], weights.pair)
+			ps2 := fxp.Add16(ps1, s.dn[second])
+			alp2 := fxp.LMac(alp1, tail[second], weights.secondTail)
+			alp2 = fxp.LMac(alp2, s.rr[first][second], weights.pair)
 			out.keep(ps2, alp2, first, second)
 		}
 	}
 	return out
+}
+
+func (s pulsePairSearch) nextScore() codebookSearchScore {
+	return codebookSearchScore{correlation: s.ps, energy: fxp.LMult(s.alp, 16384)}
 }
 
 func betterCodebookScore(bestSq int16, bestAlp int16, sq int16, alp int16) bool {
@@ -809,50 +741,48 @@ func rotatePulseTracks(ipos []int16, count int) {
 	ipos[count-1] = pos
 }
 
-func search8i40(
-	dn []int16,
-	rr *[subframeSamples][subframeSamples]int16,
-	ipos []int16,
-	posMax []int16,
-) [pulseCount8]int16 {
+func (s *highRateSearch) search8i40() [pulseCount8]int16 {
+	ipos := s.ipos[:pulseCount8]
 	var codvec [pulseCount8]int16
 	for i := range codvec {
 		codvec[i] = int16(i)
 	}
-	i0 := posMax[ipos[0]]
+	i0 := s.posMax[ipos[0]]
 	psk := int16(-1)
 	alpk := int16(1)
-	var rrv [subframeSamples]int16
 
 	for range mr102Tracks - 1 {
-		i1 := posMax[ipos[1]]
-		ps0, alp0 := codebookSearchSeed(dn, rr, i0, i1)
+		i1 := s.posMax[ipos[1]]
+		seed := s.seedScore(i0, i1)
 
 		fixed2 := [...]int16{i0, i1}
-		fillPulseTailCorrelation(rr, &rrv, fixed2[:], ipos[3], mr102Step, 4096, 8192)
-		pair23 := searchPulsePair(dn, rr, &rrv, fixed2[:], ipos[2], ipos[3], mr102Step, ps0, alp0, pulsePairWeights{
-			firstSelf:  2048,
-			firstFixed: 4096,
-			secondTail: 16384,
-			pair:       4096,
+		pair23 := s.searchPulsePair(fixed2[:], ipos[2:4], mr102Step, seed, pulsePairWeights{
+			secondSelf:  4096,
+			secondFixed: 8192,
+			firstSelf:   2048,
+			firstFixed:  4096,
+			secondTail:  16384,
+			pair:        4096,
 		})
 
 		fixed4 := [...]int16{i0, i1, pair23.first, pair23.second}
-		fillPulseTailCorrelation(rr, &rrv, fixed4[:], ipos[5], mr102Step, 4096, 8192)
-		pair45 := searchPulsePair(dn, rr, &rrv, fixed4[:], ipos[4], ipos[5], mr102Step, pair23.ps, fxp.LMult(pair23.alp, 16384), pulsePairWeights{
-			firstSelf:  1024,
-			firstFixed: 2048,
-			secondTail: 8192,
-			pair:       2048,
+		pair45 := s.searchPulsePair(fixed4[:], ipos[4:6], mr102Step, pair23.nextScore(), pulsePairWeights{
+			secondSelf:  4096,
+			secondFixed: 8192,
+			firstSelf:   1024,
+			firstFixed:  2048,
+			secondTail:  8192,
+			pair:        2048,
 		})
 
 		fixed6 := [...]int16{i0, i1, pair23.first, pair23.second, pair45.first, pair45.second}
-		fillPulseTailCorrelation(rr, &rrv, fixed6[:], ipos[7], mr102Step, 2048, 4096)
-		pair67 := searchPulsePair(dn, rr, &rrv, fixed6[:], ipos[6], ipos[7], mr102Step, pair45.ps, fxp.LMult(pair45.alp, 16384), pulsePairWeights{
-			firstSelf:  512,
-			firstFixed: 1024,
-			secondTail: 8192,
-			pair:       1024,
+		pair67 := s.searchPulsePair(fixed6[:], ipos[6:8], mr102Step, pair45.nextScore(), pulsePairWeights{
+			secondSelf:  2048,
+			secondFixed: 4096,
+			firstSelf:   512,
+			firstFixed:  1024,
+			secondTail:  8192,
+			pair:        1024,
 		})
 
 		if betterCodebookScore(psk, alpk, pair67.sq, pair67.alp) {
@@ -872,59 +802,58 @@ func search8i40(
 	return codvec
 }
 
-func search10i40(
-	dn []int16,
-	rr *[subframeSamples][subframeSamples]int16,
-	ipos []int16,
-	posMax []int16,
-) [pulseCount10]int16 {
+func (s *highRateSearch) search10i40() [pulseCount10]int16 {
+	ipos := s.ipos[:pulseCount10]
 	var codvec [pulseCount10]int16
 	for i := range codvec {
 		codvec[i] = int16(i)
 	}
-	i0 := posMax[ipos[0]]
+	i0 := s.posMax[ipos[0]]
 	psk := int16(-1)
 	alpk := int16(1)
-	var rrv [subframeSamples]int16
 
 	for range codebookTracks - 1 {
-		i1 := posMax[ipos[1]]
-		ps0, alp0 := codebookSearchSeed(dn, rr, i0, i1)
+		i1 := s.posMax[ipos[1]]
+		seed := s.seedScore(i0, i1)
 
 		fixed2 := [...]int16{i0, i1}
-		fillPulseTailCorrelation(rr, &rrv, fixed2[:], ipos[3], codebookStep, 4096, 8192)
-		pair23 := searchPulsePair(dn, rr, &rrv, fixed2[:], ipos[2], ipos[3], codebookStep, ps0, alp0, pulsePairWeights{
-			firstSelf:  2048,
-			firstFixed: 4096,
-			secondTail: 16384,
-			pair:       4096,
+		pair23 := s.searchPulsePair(fixed2[:], ipos[2:4], codebookStep, seed, pulsePairWeights{
+			secondSelf:  4096,
+			secondFixed: 8192,
+			firstSelf:   2048,
+			firstFixed:  4096,
+			secondTail:  16384,
+			pair:        4096,
 		})
 
 		fixed4 := [...]int16{i0, i1, pair23.first, pair23.second}
-		fillPulseTailCorrelation(rr, &rrv, fixed4[:], ipos[5], codebookStep, 4096, 8192)
-		pair45 := searchPulsePair(dn, rr, &rrv, fixed4[:], ipos[4], ipos[5], codebookStep, pair23.ps, fxp.LMult(pair23.alp, 16384), pulsePairWeights{
-			firstSelf:  1024,
-			firstFixed: 2048,
-			secondTail: 8192,
-			pair:       2048,
+		pair45 := s.searchPulsePair(fixed4[:], ipos[4:6], codebookStep, pair23.nextScore(), pulsePairWeights{
+			secondSelf:  4096,
+			secondFixed: 8192,
+			firstSelf:   1024,
+			firstFixed:  2048,
+			secondTail:  8192,
+			pair:        2048,
 		})
 
 		fixed6 := [...]int16{i0, i1, pair23.first, pair23.second, pair45.first, pair45.second}
-		fillPulseTailCorrelation(rr, &rrv, fixed6[:], ipos[7], codebookStep, 2048, 4096)
-		pair67 := searchPulsePair(dn, rr, &rrv, fixed6[:], ipos[6], ipos[7], codebookStep, pair45.ps, fxp.LMult(pair45.alp, 16384), pulsePairWeights{
-			firstSelf:  512,
-			firstFixed: 1024,
-			secondTail: 8192,
-			pair:       1024,
+		pair67 := s.searchPulsePair(fixed6[:], ipos[6:8], codebookStep, pair45.nextScore(), pulsePairWeights{
+			secondSelf:  2048,
+			secondFixed: 4096,
+			firstSelf:   512,
+			firstFixed:  1024,
+			secondTail:  8192,
+			pair:        1024,
 		})
 
 		fixed8 := [...]int16{i0, i1, pair23.first, pair23.second, pair45.first, pair45.second, pair67.first, pair67.second}
-		fillPulseTailCorrelation(rr, &rrv, fixed8[:], ipos[9], codebookStep, 2048, 4096)
-		pair89 := searchPulsePair(dn, rr, &rrv, fixed8[:], ipos[8], ipos[9], codebookStep, pair67.ps, fxp.LMult(pair67.alp, 16384), pulsePairWeights{
-			firstSelf:  256,
-			firstFixed: 512,
-			secondTail: 4096,
-			pair:       512,
+		pair89 := s.searchPulsePair(fixed8[:], ipos[8:10], codebookStep, pair67.nextScore(), pulsePairWeights{
+			secondSelf:  2048,
+			secondFixed: 4096,
+			firstSelf:   256,
+			firstFixed:  512,
+			secondTail:  4096,
+			pair:        512,
 		})
 
 		if betterCodebookScore(psk, alpk, pair89.sq, pair89.alp) {
@@ -944,12 +873,8 @@ func search10i40(
 	return codvec
 }
 
-func resetCodebookOutput(code []int16, y []int16) {
-	clearCodeVector(code)
-	clear(y[:subframeSamples])
-}
-
-func synthesizeCodebookTarget(codvec []int16, signs []int16, h []int16, y []int16) {
+func synthesizeCodebookTarget(codvec []int16, signs []int16, h []int16) [subframeSamples]int16 {
+	var y [subframeSamples]int16
 	for i := range subframeSamples {
 		sum := int32(0)
 		for k, pos := range codvec {
@@ -960,9 +885,11 @@ func synthesizeCodebookTarget(codvec []int16, signs []int16, h []int16, y []int1
 		}
 		y[i] = fxp.Round(sum)
 	}
+	return y
 }
 
-func synthesizeMR122CodebookTarget(codvec []int16, signs []int16, h []int16, y []int16) {
+func synthesizeMR122CodebookTarget(codvec []int16, signs []int16, h []int16) [subframeSamples]int16 {
+	var y [subframeSamples]int16
 	for i := range subframeSamples {
 		sum := int32(0)
 		for k, pos := range codvec {
@@ -973,6 +900,7 @@ func synthesizeMR122CodebookTarget(codvec []int16, signs []int16, h []int16, y [
 		}
 		y[i] = int16((sum + 0x80) >> 8)
 	}
+	return y
 }
 
 func writeCodebookPulse(code []int16, dnSign []int16, pos int16) (int16, bool) {
@@ -988,11 +916,9 @@ func buildCode2i40(
 	subframeNumber int16,
 	codvec [pulseCount2]int16,
 	dnSign []int16,
-	code []int16,
 	h []int16,
-	y []int16,
-) code2i40Result {
-	resetCodebookOutput(code, y)
+) encoderFixedCodebookAnalysis {
+	var result encoderFixedCodebookAnalysis
 
 	var signs [pulseCount2]int16
 	index := int16(0)
@@ -1014,7 +940,7 @@ func buildCode2i40(
 			posIndex = fxp.Shl16(posIndex, 3)
 		}
 
-		sign, positive := writeCodebookPulse(code, dnSign, pos)
+		sign, positive := writeCodebookPulse(result.code[:], dnSign, pos)
 		signs[k] = sign
 		if positive {
 			rsign = fxp.Add16(rsign, fxp.Shl16(1, track))
@@ -1022,19 +948,22 @@ func buildCode2i40(
 		index = fxp.Add16(index, posIndex)
 	}
 
-	synthesizeCodebookTarget(codvec[:], signs[:], h, y)
+	result.y2 = synthesizeCodebookTarget(codvec[:], signs[:], h)
 
-	return code2i40Result{index: index, sign: rsign}
+	result.index = index
+	result.sign = rsign
+	result.params[0] = index
+	result.params[1] = rsign
+	result.paramCount = 2
+	return result
 }
 
 func buildCode2I40At11Bits(
 	codvec [pulseCount2]int16,
 	dnSign []int16,
-	code []int16,
 	h []int16,
-	y []int16,
-) code2i40Result {
-	resetCodebookOutput(code, y)
+) encoderFixedCodebookAnalysis {
+	var result encoderFixedCodebookAnalysis
 
 	var signs [pulseCount2]int16
 	index := int16(0)
@@ -1067,7 +996,7 @@ func buildCode2I40At11Bits(
 			posIndex = (posIndex << 6) + 48
 		}
 
-		sign, positive := writeCodebookPulse(code, dnSign, pos)
+		sign, positive := writeCodebookPulse(result.code[:], dnSign, pos)
 		signs[k] = sign
 		if positive {
 			rsign += 1 << track
@@ -1075,19 +1004,22 @@ func buildCode2I40At11Bits(
 		index += posIndex
 	}
 
-	synthesizeCodebookTarget(codvec[:], signs[:], h, y)
+	result.y2 = synthesizeCodebookTarget(codvec[:], signs[:], h)
 
-	return code2i40Result{index: index, sign: rsign}
+	result.index = index
+	result.sign = rsign
+	result.params[0] = index
+	result.params[1] = rsign
+	result.paramCount = 2
+	return result
 }
 
 func buildCode3i40(
 	codvec [3]int16,
 	dnSign []int16,
-	code []int16,
 	h []int16,
-	y []int16,
-) code3i40Result {
-	resetCodebookOutput(code, y)
+) encoderFixedCodebookAnalysis {
+	var result encoderFixedCodebookAnalysis
 
 	var signs [3]int16
 	index := int16(0)
@@ -1111,7 +1043,7 @@ func buildCode3i40(
 			posIndex = (posIndex << 8) + 128
 		}
 
-		sign, positive := writeCodebookPulse(code, dnSign, pos)
+		sign, positive := writeCodebookPulse(result.code[:], dnSign, pos)
 		signs[k] = sign
 		if positive {
 			rsign += 1 << track
@@ -1119,19 +1051,22 @@ func buildCode3i40(
 		index += posIndex
 	}
 
-	synthesizeCodebookTarget(codvec[:], signs[:], h, y)
+	result.y2 = synthesizeCodebookTarget(codvec[:], signs[:], h)
 
-	return code3i40Result{index: index, sign: rsign}
+	result.index = index
+	result.sign = rsign
+	result.params[0] = index
+	result.params[1] = rsign
+	result.paramCount = 2
+	return result
 }
 
 func buildCode4i40(
 	codvec [4]int16,
 	dnSign []int16,
-	code []int16,
 	h []int16,
-	y []int16,
-) code4i40Result {
-	resetCodebookOutput(code, y)
+) encoderFixedCodebookAnalysis {
+	var result encoderFixedCodebookAnalysis
 
 	var signs [4]int16
 	index := int16(0)
@@ -1154,7 +1089,7 @@ func buildCode4i40(
 			posIndex = (posIndex << 10) + 512
 		}
 
-		sign, positive := writeCodebookPulse(code, dnSign, pos)
+		sign, positive := writeCodebookPulse(result.code[:], dnSign, pos)
 		signs[k] = sign
 		if positive {
 			rsign += 1 << track
@@ -1162,19 +1097,22 @@ func buildCode4i40(
 		index += posIndex
 	}
 
-	synthesizeCodebookTarget(codvec[:], signs[:], h, y)
+	result.y2 = synthesizeCodebookTarget(codvec[:], signs[:], h)
 
-	return code4i40Result{index: index, sign: rsign}
+	result.index = index
+	result.sign = rsign
+	result.params[0] = index
+	result.params[1] = rsign
+	result.paramCount = 2
+	return result
 }
 
 func buildCode8i40(
 	codvec [pulseCount8]int16,
 	dnSign []int16,
-	code []int16,
 	h []int16,
-	y []int16,
-) code8i40Result {
-	resetCodebookOutput(code, y)
+) encoderFixedCodebookAnalysis {
+	var result encoderFixedCodebookAnalysis
 
 	var signs [pulseCount8]int16
 	var signIndex [mr102Tracks]int16
@@ -1189,10 +1127,10 @@ func buildCode8i40(
 		position := pos >> 2
 		pulseSign := int16(0)
 		if dnSign[pos] > 0 {
-			code[pos] = fxp.Add16(code[pos], 8191)
+			result.code[pos] = fxp.Add16(result.code[pos], 8191)
 			signs[k] = fxp.Max16
 		} else {
-			code[pos] = fxp.Sub16(code[pos], 8191)
+			result.code[pos] = fxp.Sub16(result.code[pos], 8191)
 			signs[k] = fxp.Min16
 			pulseSign = 1
 		}
@@ -1224,19 +1162,19 @@ func buildCode8i40(
 		}
 	}
 
-	synthesizeCodebookTarget(codvec[:], signs[:], h, y)
+	result.y2 = synthesizeCodebookTarget(codvec[:], signs[:], h)
 
-	return code8i40Result{params: compressCode8i40(signIndex, posIndex)}
+	params := compressCode8i40(signIndex, posIndex)
+	result.paramCount = copy(result.params[:], params[:])
+	return result
 }
 
 func buildCode10i40(
 	codvec [pulseCount10]int16,
 	dnSign []int16,
-	code []int16,
 	h []int16,
-	y []int16,
-) code10i40Result {
-	resetCodebookOutput(code, y)
+) encoderFixedCodebookAnalysis {
+	var result encoderFixedCodebookAnalysis
 
 	var signs [pulseCount10]int16
 	var params [pulseCount10]int16
@@ -1249,10 +1187,10 @@ func buildCode10i40(
 		track := pos - 5*position
 		index := position
 		if dnSign[pos] > 0 {
-			code[pos] = fxp.Add16(code[pos], 4096)
+			result.code[pos] = fxp.Add16(result.code[pos], 4096)
 			signs[k] = 8192
 		} else {
-			code[pos] = fxp.Sub16(code[pos], 4096)
+			result.code[pos] = fxp.Sub16(result.code[pos], 4096)
 			signs[k] = -8192
 			index += 8
 		}
@@ -1280,12 +1218,13 @@ func buildCode10i40(
 		}
 	}
 
-	synthesizeMR122CodebookTarget(codvec[:], signs[:], h, y)
+	result.y2 = synthesizeMR122CodebookTarget(codvec[:], signs[:], h)
 
 	for i := range params {
 		params[i] = quantizePulsePosition(params[i], i)
 	}
-	return code10i40Result{params: params}
+	result.paramCount = copy(result.params[:], params[:])
+	return result
 }
 
 func quantizePulsePosition(index int16, pulse int) int16 {

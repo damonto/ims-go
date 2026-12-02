@@ -8,6 +8,7 @@ import (
 )
 
 type decodedSubframe struct {
+	consumed int
 	samples  []int16
 	t0       int16
 	t0Frac   int16
@@ -25,30 +26,31 @@ type decodeGoodSubframeInput struct {
 	lsfForCBGain     []int16
 }
 
-func (s *decoderCoreState) decodeGoodSubframe(in decodeGoodSubframeInput) (int, decodedSubframe, error) {
+func (s *decoderCoreState) decodeGoodSubframe(in decodeGoodSubframeInput) (decodedSubframe, error) {
 	if in.subframe < 0 || in.subframe > 3 {
-		return 0, decodedSubframe{}, fmt.Errorf("AMR-NB subframe %d outside 0..3", in.subframe)
+		return decodedSubframe{}, fmt.Errorf("AMR-NB subframe %d outside 0..3", in.subframe)
 	}
 	if len(in.params) == 0 {
-		return 0, decodedSubframe{}, errors.New("AMR-NB subframe has no pitch parameter")
+		return decodedSubframe{}, errors.New("AMR-NB subframe has no pitch parameter")
 	}
 
 	consumed := 0
 	pitchIndex := in.params[consumed]
 	consumed++
 
-	t0, t0Frac, err := s.decodeSubframePitch(in.mode, in.subframe, pitchIndex, in.badFrame)
+	lag, err := s.decodeSubframePitch(in.mode, in.subframe, pitchIndex, in.badFrame)
 	if err != nil {
-		return 0, decodedSubframe{}, err
+		return decodedSubframe{}, err
 	}
 
 	fixed, err := s.decodeSubframeFixed(in.mode, in.subframe, in.params[consumed:], in.badFrame)
 	if err != nil {
-		return 0, decodedSubframe{}, err
+		return decodedSubframe{}, err
 	}
 	consumed += fixed.consumed
 
-	addPitchContribution(s.code[:], t0, fixed.pitchSharpness)
+	s.code = fixed.code
+	addPitchContribution(s.code[:], lag.samples, fixed.pitchSharpness)
 
 	evenSubfr := int16(0)
 	if in.subframe%2 == 0 {
@@ -63,12 +65,11 @@ func (s *decoderCoreState) decodeGoodSubframe(in decodeGoodSubframeInput) (int, 
 		code:     s.code[:],
 	})
 	if err != nil {
-		return 0, decodedSubframe{}, err
+		return decodedSubframe{}, err
 	}
 	consumed += gain.consumed
+	gain = s.updateSubframeGains(in.badFrame, gain)
 	gainPit, gainCode := gain.pitch, gain.code
-
-	gainPit, gainCode = s.updateSubframeGains(in.badFrame, gainPit, gainCode)
 	gainPit = s.limitBackgroundPitchGain(in.mode, gainPit, in.badFrame)
 	gainCodeMix := gainCode
 	if in.lsfForCBGain != nil {
@@ -78,33 +79,42 @@ func (s *decoderCoreState) decodeGoodSubframe(in decodeGoodSubframeInput) (int, 
 	if !in.badFrame {
 		s.pushLTPGain(gainPit)
 	}
-	samples := s.synthesizeCurrentSubframe(in.subframe, s.code[:], gainPit, gainCode, gainCodeMix, in.mode, in.dst)
-	s.oldT0 = t0
+	gain.pitch = gainPit
+	samples := s.synthesizeCurrentSubframe(in.dst, subframeSynthesisInput{
+		subframe: in.subframe,
+		code:     s.code[:],
+		gain:     gain,
+		mixGain:  gainCodeMix,
+		mode:     in.mode,
+	})
+	s.oldT0 = lag.samples
 
-	return consumed, decodedSubframe{
+	return decodedSubframe{
+		consumed: consumed,
 		samples:  samples,
-		t0:       t0,
-		t0Frac:   t0Frac,
+		t0:       lag.samples,
+		t0Frac:   lag.fraction,
 		gainPit:  gainPit,
 		gainCode: gainCode,
 	}, nil
 }
 
-func (s *decoderCoreState) decodeSubframePitch(mode Mode, subframe int, index int16, badFrame bool) (t0, t0Frac int16, err error) {
+func (s *decoderCoreState) decodeSubframePitch(mode Mode, subframe int, index int16, badFrame bool) (pitchLag, error) {
 	pitFlag := int16(subframe * subframeSamples)
 	if subframe == 2 && mode != Mode475 && mode != Mode515 {
 		pitFlag = 0
 	}
 
 	if mode == Mode1220 {
-		t0, t0Frac = decodeLag6(index, pitchMinMR122, pitchMax, pitFlag, s.oldT0)
+		lag := decodeLag6(pitchLagInput{
+			index: index, min: pitchMinMR122, max: pitchMax, subframe: pitFlag, previous: s.oldT0,
+		})
 		if badFrame || (pitFlag != 0 && index >= 61) {
-			s.t0LagBuff = t0
-			t0 = s.oldT0
-			t0Frac = 0
+			s.t0LagBuff = lag.samples
+			lag.samples = s.oldT0
+			lag.fraction = 0
 		}
-		err = s.predictPitch(t0, t0Frac, false)
-		return t0, t0Frac, err
+		return lag, s.predictPitch(lag.samples, lag.fraction, false)
 	}
 
 	deltaLow := int16(5)
@@ -123,25 +133,27 @@ func (s *decoderCoreState) decodeSubframePitch(mode Mode, subframe int, index in
 		t0Min = t0Max - deltaRange
 	}
 	flag4 := mode == Mode475 || mode == Mode515 || mode == Mode590 || mode == Mode670
-	t0, t0Frac = decodeLag3(index, t0Min, t0Max, pitFlag, s.oldT0, flag4)
-	s.t0LagBuff = t0
+	lag := decodeLag3(pitchLagInput{
+		index: index, min: t0Min, max: t0Max, subframe: pitFlag, previous: s.oldT0, fourBit: flag4,
+	})
+	s.t0LagBuff = lag.samples
 	if badFrame {
 		if s.oldT0 < pitchMax {
 			s.oldT0++
 		}
-		t0 = s.oldT0
-		t0Frac = 0
+		lag.samples = s.oldT0
+		lag.fraction = 0
 		if s.inBackgroundNoise &&
 			s.voicedHangover > 4 &&
 			(mode == Mode475 || mode == Mode515 || mode == Mode590) {
-			t0 = s.t0LagBuff
+			lag.samples = s.t0LagBuff
 		}
 	}
-	err = s.predictPitch(t0, t0Frac, true)
-	return t0, t0Frac, err
+	return lag, s.predictPitch(lag.samples, lag.fraction, true)
 }
 
 type decodedFixedCodebook struct {
+	code           [subframeSamples]int16
 	pitchSharpness int16
 	pitchGain      int16
 	consumed       int
@@ -153,32 +165,32 @@ func (s *decoderCoreState) decodeSubframeFixed(mode Mode, subframe int, params [
 		if len(params) < 2 {
 			return decodedFixedCodebook{}, fmt.Errorf("AMR-NB fixed codebook needs 2 params for mode %d", mode)
 		}
-		s.decodeFixed2I40At9Bits(int16(subframe), params[1], params[0])
-		return decodedFixedCodebook{pitchSharpness: fxp.Shl16(s.sharp, 1), consumed: 2}, nil
+		return decodedFixedCodebook{
+			code: decode2I40At9Bits(int16(subframe), params[1], params[0]), pitchSharpness: fxp.Shl16(s.sharp, 1), consumed: 2}, nil
 	case Mode590:
 		if len(params) < 2 {
 			return decodedFixedCodebook{}, fmt.Errorf("AMR-NB fixed codebook needs 2 params for mode %d", mode)
 		}
-		s.decodeFixed2I40At11Bits(params[1], params[0])
-		return decodedFixedCodebook{pitchSharpness: fxp.Shl16(s.sharp, 1), consumed: 2}, nil
+		return decodedFixedCodebook{
+			code: decode2I40At11Bits(params[1], params[0]), pitchSharpness: fxp.Shl16(s.sharp, 1), consumed: 2}, nil
 	case Mode670:
 		if len(params) < 2 {
 			return decodedFixedCodebook{}, fmt.Errorf("AMR-NB fixed codebook needs 2 params for mode %d", mode)
 		}
-		s.decodeFixed3I40At14Bits(params[1], params[0])
-		return decodedFixedCodebook{pitchSharpness: fxp.Shl16(s.sharp, 1), consumed: 2}, nil
+		return decodedFixedCodebook{
+			code: decode3I40At14Bits(params[1], params[0]), pitchSharpness: fxp.Shl16(s.sharp, 1), consumed: 2}, nil
 	case Mode740, Mode795:
 		if len(params) < 2 {
 			return decodedFixedCodebook{}, fmt.Errorf("AMR-NB fixed codebook needs 2 params for mode %d", mode)
 		}
-		s.decodeFixed4I40At17Bits(params[1], params[0])
-		return decodedFixedCodebook{pitchSharpness: fxp.Shl16(s.sharp, 1), consumed: 2}, nil
+		return decodedFixedCodebook{
+			code: decode4I40At17Bits(params[1], params[0]), pitchSharpness: fxp.Shl16(s.sharp, 1), consumed: 2}, nil
 	case Mode1020:
 		if len(params) < 7 {
 			return decodedFixedCodebook{}, errors.New("AMR-NB MR102 fixed codebook needs 7 params")
 		}
-		s.decodeFixed8I40At31Bits(params[:7])
-		return decodedFixedCodebook{pitchSharpness: fxp.Shl16(s.sharp, 1), consumed: 7}, nil
+		return decodedFixedCodebook{
+			code: decode8I40At31Bits(params[:7]), pitchSharpness: fxp.Shl16(s.sharp, 1), consumed: 7}, nil
 	case Mode1220:
 		if len(params) < 11 {
 			return decodedFixedCodebook{}, errors.New("AMR-NB MR122 fixed codebook needs 11 params")
@@ -189,8 +201,8 @@ func (s *decoderCoreState) decodeSubframeFixed(mode Mode, subframe int, params [
 		} else {
 			gainPit = dGainPitch(mode, params[0])
 		}
-		s.decodeFixed10I40At35Bits(params[1:11])
-		return decodedFixedCodebook{pitchSharpness: fxp.Shl16(gainPit, 1), pitchGain: gainPit, consumed: 11}, nil
+		return decodedFixedCodebook{
+			code: decode10I40At35Bits(params[1:11]), pitchSharpness: fxp.Shl16(gainPit, 1), pitchGain: gainPit, consumed: 11}, nil
 	default:
 		return decodedFixedCodebook{}, fmt.Errorf("AMR-NB fixed codebook mode %d is not supported", mode)
 	}
@@ -225,8 +237,9 @@ func (s *decoderCoreState) decodeSubframeGain(in decodeSubframeGainInput) (decod
 		if in.badFrame {
 			return decodedSubframeGain{pitch: s.ecGainPitch.conceal(s.state), code: s.ecGainCode.conceal(&s.predState, s.state), consumed: consumed}, nil
 		}
-		gp, gc := decGain(&s.predState, in.mode, s.gainIndexMR475, in.code, in.even)
-		return decodedSubframeGain{pitch: gp, code: gc, consumed: consumed}, nil
+		gain := s.predState.decodeJointGain(in.mode, s.gainIndexMR475, in.code, in.even)
+		gain.consumed = consumed
+		return gain, nil
 	case in.mode <= Mode740 || in.mode == Mode1020:
 		if len(in.params) < 1 {
 			return decodedSubframeGain{}, fmt.Errorf("AMR-NB gain needs 1 param for mode %d", in.mode)
@@ -234,8 +247,9 @@ func (s *decoderCoreState) decodeSubframeGain(in decodeSubframeGainInput) (decod
 		if in.badFrame {
 			return decodedSubframeGain{pitch: s.ecGainPitch.conceal(s.state), code: s.ecGainCode.conceal(&s.predState, s.state), consumed: 1}, nil
 		}
-		gp, gc := decGain(&s.predState, in.mode, in.params[0], in.code, in.even)
-		return decodedSubframeGain{pitch: gp, code: gc, consumed: 1}, nil
+		gain := s.predState.decodeJointGain(in.mode, in.params[0], in.code, in.even)
+		gain.consumed = 1
+		return gain, nil
 	case in.mode == Mode795:
 		if len(in.params) < 2 {
 			return decodedSubframeGain{}, errors.New("AMR-NB MR795 gain needs 2 params")
@@ -244,7 +258,7 @@ func (s *decoderCoreState) decodeSubframeGain(in decodeSubframeGainInput) (decod
 			return decodedSubframeGain{pitch: s.ecGainPitch.conceal(s.state), code: s.ecGainCode.conceal(&s.predState, s.state), consumed: 2}, nil
 		}
 		gp := dGainPitch(in.mode, in.params[0])
-		gc := dGainCode(&s.predState, in.mode, in.params[1], in.code)
+		gc := s.predState.decodeCodeGain(in.mode, in.params[1], in.code)
 		return decodedSubframeGain{pitch: gp, code: gc, consumed: 2}, nil
 	case in.mode == Mode1220:
 		if len(in.params) < 1 {
@@ -253,17 +267,17 @@ func (s *decoderCoreState) decodeSubframeGain(in decodeSubframeGainInput) (decod
 		if in.badFrame {
 			return decodedSubframeGain{pitch: in.gainPit, code: s.ecGainCode.conceal(&s.predState, s.state), consumed: 1}, nil
 		}
-		gc := dGainCode(&s.predState, in.mode, in.params[0], in.code)
+		gc := s.predState.decodeCodeGain(in.mode, in.params[0], in.code)
 		return decodedSubframeGain{pitch: in.gainPit, code: gc, consumed: 1}, nil
 	default:
 		return decodedSubframeGain{}, fmt.Errorf("AMR-NB gain mode %d is not supported", in.mode)
 	}
 }
 
-func (s *decoderCoreState) updateSubframeGains(badFrame bool, gainPit, gainCode int16) (int16, int16) {
-	gainPit = s.ecGainPitch.update(badFrame, s.prevBF, gainPit)
-	gainCode = s.ecGainCode.update(badFrame, s.prevBF, gainCode)
-	return gainPit, gainCode
+func (s *decoderCoreState) updateSubframeGains(badFrame bool, gain decodedSubframeGain) decodedSubframeGain {
+	gain.pitch = s.ecGainPitch.update(badFrame, s.prevBF, gain.pitch)
+	gain.code = s.ecGainCode.update(badFrame, s.prevBF, gain.code)
+	return gain
 }
 
 func (s *decoderCoreState) mixSubframeCodeGain(mode Mode, gainCode int16, lsf []int16, badFrame, potentialDegrade bool) int16 {

@@ -68,43 +68,22 @@ func (s *encoderDTXState) reset() {
 	clear(s.sumD[:])
 }
 
-func (e *Encoder) encodeDTX(dst []byte, pcm []int16) ([]byte, error) {
-	if _, err := e.prepareFrame(pcm); err != nil {
-		return nil, err
-	}
-	active, err := e.vad.decide(e.vadSpeech[:])
-	if err != nil {
-		return nil, fmt.Errorf("encode AMR-WB DTX frame: %w", err)
-	}
-	e.updateEncoderVADHistory(active)
-	if active {
-		e.dtxState.handleActivity(true, e.mode)
+func (e *Encoder) encodeDTX(dst []byte, active bool) ([]byte, error) {
+	if !e.dtxState.handleActivity(active) {
 		e.dtxState.noteSpeechFrame()
-		data, err := e.encodePreparedFrameSpeech(dst, false)
-		e.lastMode = e.mode
-		return data, err
-	}
-
-	usedMode, _ := e.dtxState.handleActivity(false, e.mode)
-	if usedMode != ModeSID {
-		e.dtxState.noteSpeechFrame()
-		data, err := e.encodePreparedFrameSpeech(dst, true)
+		data, err := e.encodeSpeech(dst, !active)
 		e.lastMode = e.mode
 		return data, err
 	}
 
 	frameType := e.dtxState.nextSIDFrameType()
 	switch frameType {
-	case txSIDFirst:
-		data, err := e.encodeSID(dst, false)
-		e.lastMode = ModeSID
-		return data, err
-	case txSIDUpdate:
-		data, err := e.encodeSID(dst, true)
+	case txSIDFirst, txSIDUpdate:
+		data, err := e.encodeSID(dst, frameType == txSIDUpdate)
 		e.lastMode = ModeSID
 		return data, err
 	default:
-		params, err := e.sidParamsPrepared()
+		params, err := e.sidParams()
 		if err != nil {
 			return nil, err
 		}
@@ -119,7 +98,7 @@ func (e *Encoder) encodeDTX(dst []byte, pcm []int16) ([]byte, error) {
 }
 
 func (e *Encoder) encodeSID(dst []byte, update bool) ([]byte, error) {
-	params, err := e.sidParamsPrepared()
+	params, err := e.sidParams()
 	if err != nil {
 		return nil, err
 	}
@@ -138,14 +117,7 @@ func (e *Encoder) encodeSID(dst []byte, update bool) ([]byte, error) {
 	return (Speech{Mode: ModeSID, Serial: serial}).Pack(dst)
 }
 
-func (e *Encoder) sidParams(pcm []int16) ([]int16, error) {
-	if _, err := e.prepareFrame(pcm); err != nil {
-		return nil, err
-	}
-	return e.sidParamsPrepared()
-}
-
-func (e *Encoder) sidParamsPrepared() ([]int16, error) {
+func (e *Encoder) sidParams() ([]int16, error) {
 	if cap(e.params) < 7 {
 		e.params = make([]int16, 7)
 	} else {
@@ -164,7 +136,7 @@ func (e *Encoder) sidParamsPrepared() ([]int16, error) {
 	if err != nil {
 		return nil, fmt.Errorf("prepare AMR-WB SID parameters: %w", err)
 	}
-	if _, _, err := e.estimateOpenLoopPitch(weighted); err != nil {
+	if _, err := e.estimateOpenLoopPitch(weighted); err != nil {
 		return nil, fmt.Errorf("prepare AMR-WB SID parameters: %w", err)
 	}
 	logEnergy, err := e.dtxLogEnergyForUnquantizedLPC(lpc.a[3*lpcCoeffCount : 4*lpcCoeffCount])
@@ -245,23 +217,21 @@ func quantizeISFNoise(isf []int16) ([5]int16, error) {
 	return indices, nil
 }
 
-func (s *encoderDTXState) handleActivity(active bool, mode Mode) (Mode, bool) {
+// handleActivity updates the hangover and reports whether to emit SID or no-data frames.
+func (s *encoderDTXState) handleActivity(active bool) bool {
 	s.decAnaElapsed = saturatingAdd16(s.decAnaElapsed, 1)
 	if active {
 		s.hangoverCount = encoderDTXHangConst
-		return mode, false
+		return false
 	}
 
 	if s.hangoverCount == 0 {
 		s.decAnaElapsed = 0
-		return ModeSID, true
+		return true
 	}
 
 	s.hangoverCount--
-	if saturatingAdd16(s.decAnaElapsed, s.hangoverCount) < encoderDTXElapsedFramesThresh {
-		return ModeSID, false
-	}
-	return mode, false
+	return saturatingAdd16(s.decAnaElapsed, s.hangoverCount) < encoderDTXElapsedFramesThresh
 }
 
 func (s *encoderDTXState) nextSIDFrameType() encoderTXFrameType {

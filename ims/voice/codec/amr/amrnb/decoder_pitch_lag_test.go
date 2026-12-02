@@ -14,17 +14,17 @@ func TestDecodeLag3FirstOrThirdSubframe(t *testing.T) {
 		{index: 255, wantT0: 143, wantFrac: 0},
 	}
 	for _, tt := range tests {
-		t0, frac := decodeLag3(tt.index, 0, 0, 0, 0, false)
-		if t0 != tt.wantT0 || frac != tt.wantFrac {
-			t.Fatalf("decodeLag3(%d) = %d/%d, want %d/%d", tt.index, t0, frac, tt.wantT0, tt.wantFrac)
+		lag := decodeLag3(pitchLagInput{index: tt.index})
+		if lag.samples != tt.wantT0 || lag.fraction != tt.wantFrac {
+			t.Fatalf("decodeLag3(%d) = %d/%d, want %d/%d", tt.index, lag.samples, lag.fraction, tt.wantT0, tt.wantFrac)
 		}
 	}
 }
 
 func TestDecodeLag3RelativeNormal(t *testing.T) {
-	t0, frac := decodeLag3(20, 20, 29, subframeSamples, 0, false)
-	if t0 != 26 || frac != 0 {
-		t.Fatalf("decodeLag3(relative normal) = %d/%d, want 26/0", t0, frac)
+	lag := decodeLag3(pitchLagInput{index: 20, min: 20, max: 29, subframe: subframeSamples})
+	if lag.samples != 26 || lag.fraction != 0 {
+		t.Fatalf("decodeLag3(relative normal) = %d/%d, want 26/0", lag.samples, lag.fraction)
 	}
 }
 
@@ -42,9 +42,9 @@ func TestDecodeLag3RelativeFourBit(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t0, frac := decodeLag3(tt.index, 40, 50, subframeSamples, tt.previous, true)
-			if t0 != tt.wantT0 || frac != tt.wantFrac {
-				t.Fatalf("decodeLag3(4-bit) = %d/%d, want %d/%d", t0, frac, tt.wantT0, tt.wantFrac)
+			lag := decodeLag3(pitchLagInput{index: tt.index, min: 40, max: 50, subframe: subframeSamples, previous: tt.previous, fourBit: true})
+			if lag.samples != tt.wantT0 || lag.fraction != tt.wantFrac {
+				t.Fatalf("decodeLag3(4-bit) = %d/%d, want %d/%d", lag.samples, lag.fraction, tt.wantT0, tt.wantFrac)
 			}
 		})
 	}
@@ -62,21 +62,21 @@ func TestDecodeLag6FirstOrThirdSubframe(t *testing.T) {
 		{index: 511, wantT0: 143, wantFrac: 0},
 	}
 	for _, tt := range tests {
-		t0, frac := decodeLag6(tt.index, 18, pitchMax, 0, 0)
-		if t0 != tt.wantT0 || frac != tt.wantFrac {
-			t.Fatalf("decodeLag6(%d) = %d/%d, want %d/%d", tt.index, t0, frac, tt.wantT0, tt.wantFrac)
+		lag := decodeLag6(pitchLagInput{index: tt.index, min: 18, max: pitchMax})
+		if lag.samples != tt.wantT0 || lag.fraction != tt.wantFrac {
+			t.Fatalf("decodeLag6(%d) = %d/%d, want %d/%d", tt.index, lag.samples, lag.fraction, tt.wantT0, tt.wantFrac)
 		}
 	}
 }
 
 func TestDecodeLag6RelativeSubframe(t *testing.T) {
-	t0, frac := decodeLag6(20, 18, pitchMax, subframeSamples, 40)
-	if t0 != 38 || frac != -1 {
-		t.Fatalf("decodeLag6(relative) = %d/%d, want 38/-1", t0, frac)
+	lag := decodeLag6(pitchLagInput{index: 20, min: 18, max: pitchMax, subframe: subframeSamples, previous: 40})
+	if lag.samples != 38 || lag.fraction != -1 {
+		t.Fatalf("decodeLag6(relative) = %d/%d, want 38/-1", lag.samples, lag.fraction)
 	}
 
-	t0, frac = decodeLag6(20, 18, pitchMax, subframeSamples, 140)
-	if t0 != 137 || frac != -1 {
-		t.Fatalf("decodeLag6(relative clipped) = %d/%d, want 137/-1", t0, frac)
+	lag = decodeLag6(pitchLagInput{index: 20, min: 18, max: pitchMax, subframe: subframeSamples, previous: 140})
+	if lag.samples != 137 || lag.fraction != -1 {
+		t.Fatalf("decodeLag6(relative clipped) = %d/%d, want 137/-1", lag.samples, lag.fraction)
 	}
 }

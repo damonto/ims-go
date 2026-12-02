@@ -36,9 +36,15 @@ var phaseImpulseMidWB = [...]int16{
 	1563, 108, -580, 1642, -2458, 957, 544, 2540,
 }
 
+type phaseDispersionState struct {
+	previousState    int16
+	previousCodeGain int16
+	pitchHistory     [6]int16
+}
+
 type phaseDispersionResult struct {
 	code   [subframeSamples]int16
-	memory [8]int16
+	memory phaseDispersionState
 }
 
 func phaseDispersion(
@@ -46,12 +52,9 @@ func phaseDispersion(
 	gainPit int16,
 	code [subframeSamples]int16,
 	mode int16,
-	memory [8]int16,
+	memory phaseDispersionState,
 ) phaseDispersionResult {
 	out := phaseDispersionResult{code: code, memory: memory}
-	prevState := &out.memory[0]
-	prevGainCode := &out.memory[1]
-	prevGainPit := out.memory[2:8]
 
 	state := int16(2)
 	if gainPit < phasePitch06 {
@@ -60,32 +63,30 @@ func phaseDispersion(
 		state = 1
 	}
 
-	for i := 5; i > 0; i-- {
-		prevGainPit[i] = prevGainPit[i-1]
-	}
-	prevGainPit[0] = gainPit
+	copy(out.memory.pitchHistory[1:], out.memory.pitchHistory[:])
+	out.memory.pitchHistory[0] = gainPit
 
-	if fxp.Sub16(gainCode, *prevGainCode) > fxp.Shl16(*prevGainCode, 1) {
+	if fxp.Sub16(gainCode, out.memory.previousCodeGain) > fxp.Shl16(out.memory.previousCodeGain, 1) {
 		if state < 2 {
 			state++
 		}
 	} else {
 		lowCount := int16(0)
-		for i := range 6 {
-			if prevGainPit[i] < phasePitch06 {
+		for _, pastGain := range out.memory.pitchHistory {
+			if pastGain < phasePitch06 {
 				lowCount++
 			}
 		}
 		if lowCount > 2 {
 			state = 0
 		}
-		if state > *prevState+1 {
+		if state > out.memory.previousState+1 {
 			state--
 		}
 	}
 
-	*prevGainCode = gainCode
-	*prevState = state
+	out.memory.previousCodeGain = gainCode
+	out.memory.previousState = state
 
 	dispersion := state + mode
 	if dispersion >= 2 {

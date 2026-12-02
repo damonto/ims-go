@@ -61,17 +61,15 @@ func (s *decoderCoreState) decodeComfortNoise(
 			return nil, fmt.Errorf("decode comfort noise: %w", err)
 		}
 		outOffset := iSubframe + (iSubframe >> 2)
-		if _, err := s.synthesize(
-			aq[:],
-			noise.excitation[iSubframe:iSubframe+subframeSamples],
-			0,
-			dst[outOffset:outOffset+subframeSamples16k],
-			1,
-			hfISF[:],
-			mode,
-			dtxState,
-			badFrame,
-		); err != nil {
+		if err := s.synthesize(dst[outOffset:outOffset+subframeSamples16k], subframeSynthesisInput{
+			lpc:        aq[:],
+			excitation: noise.excitation[iSubframe : iSubframe+subframeSamples],
+			hfGain:     1,
+			hfISF:      hfISF[:],
+			mode:       mode,
+			dtxState:   dtxState,
+			badFrame:   badFrame,
+		}); err != nil {
 			return nil, fmt.Errorf("decode comfort noise: subframe %d: %w", iSubframe/subframeSamples, err)
 		}
 	}

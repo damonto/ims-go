@@ -169,13 +169,11 @@ func decodeGain(memory gainDecoderState, input gainDecodeInput) (gainDecodeResul
 		return out, fmt.Errorf("decode gain: invalid index width %d", input.nbits)
 	}
 
-	pastQuaEn := out.memory.pastQuantizedEnergy[:]
-	pastGainPit := &out.memory.pastPitchGain
-	pastGainCode := &out.memory.pastCodeGain
-	prevGC := &out.memory.previousCodeGain
-	pbuf := out.memory.pitchHistory[:]
-	gbuf := out.memory.codeHistory[:]
-	pbuf2 := out.memory.pitchHistory2[:]
+	history := &out.memory
+	pastQuaEn := history.pastQuantizedEnergy[:]
+	pbuf := history.pitchHistory[:]
+	gbuf := history.codeHistory[:]
+	pbuf2 := history.pitchHistory2[:]
 
 	predicted := int32(gainMeanEnergy) << 24
 	for i := range gainPredOrder {
@@ -200,21 +198,21 @@ func decodeGain(memory gainDecoderState, input gainDecodeInput) (gainDecodeResul
 	gainCode := fxp.Shl32(fxp.LMult(gCode, gcode0), expGcode0+4)
 
 	if input.previousBad {
-		limit := fxp.LMult(*prevGC, 5120)
+		limit := fxp.LMult(history.previousCodeGain, 5120)
 		if gainCode > limit && gainCode > 6553600 {
 			gainCode = limit
 		}
 	}
 
-	*pastGainCode = fxp.Round(fxp.Shl32(gainCode, 3))
-	*pastGainPit = gainPit
-	*prevGC = *pastGainCode
+	history.pastCodeGain = fxp.Round(fxp.Shl32(gainCode, 3))
+	history.pastPitchGain = gainPit
+	history.previousCodeGain = history.pastCodeGain
 	copy(gbuf, gbuf[1:])
 	copy(pbuf, pbuf[1:])
 	copy(pbuf2, pbuf2[1:])
-	gbuf[4] = *pastGainCode
-	pbuf[4] = *pastGainPit
-	pbuf2[4] = *pastGainPit
+	gbuf[4] = history.pastCodeGain
+	pbuf[4] = history.pastPitchGain
+	pbuf2[4] = history.pastPitchGain
 
 	exp, frac = fxp.LExtract(gainCode)
 	gainCode = fxp.Shl32(fxp.Mpy32By16(exp, frac, gcodeInov), 3)
@@ -230,11 +228,10 @@ func decodeGain(memory gainDecoderState, input gainDecodeInput) (gainDecodeResul
 
 func decodeErasedGain(memory gainDecoderState, input gainDecodeInput, gcodeInov int16) gainDecodeResult {
 	out := gainDecodeResult{memory: memory}
-	pastQuaEn := out.memory.pastQuantizedEnergy[:]
-	pastGainPit := &out.memory.pastPitchGain
-	pastGainCode := &out.memory.pastCodeGain
-	pbuf := out.memory.pitchHistory[:]
-	gbuf := out.memory.codeHistory[:]
+	history := &out.memory
+	pastQuaEn := history.pastQuantizedEnergy[:]
+	pbuf := history.pitchHistory[:]
+	gbuf := history.codeHistory[:]
 
 	state := int(input.state)
 	if state < 0 {
@@ -243,22 +240,19 @@ func decodeErasedGain(memory gainDecoderState, input gainDecodeInput, gcodeInov 
 		state = len(gainPDownUsable) - 1
 	}
 
-	*pastGainPit = median5(pbuf[0:5])
-	if *pastGainPit > 15565 {
-		*pastGainPit = 15565
-	}
-	gainPit := fxp.Mult(gainPDownUsable[state], *pastGainPit)
+	history.pastPitchGain = min(median5(pbuf), 15565)
+	gainPit := fxp.Mult(gainPDownUsable[state], history.pastPitchGain)
 	if input.unusableFrame {
-		gainPit = fxp.Mult(gainPDownUnusable[state], *pastGainPit)
+		gainPit = fxp.Mult(gainPDownUnusable[state], history.pastPitchGain)
 	}
 
-	tmp := median5(gbuf[0:5])
+	tmp := median5(gbuf)
 	if input.vadHistory > 2 {
-		*pastGainCode = tmp
+		history.pastCodeGain = tmp
 	} else if input.unusableFrame {
-		*pastGainCode = fxp.Mult(gainCDownUnusable[state], tmp)
+		history.pastCodeGain = fxp.Mult(gainCDownUnusable[state], tmp)
 	} else {
-		*pastGainCode = fxp.Mult(gainCDownUsable[state], tmp)
+		history.pastCodeGain = fxp.Mult(gainCDownUsable[state], tmp)
 	}
 
 	sum := int32(pastQuaEn[3]) + int32(pastQuaEn[2]) + int32(pastQuaEn[1]) + int32(pastQuaEn[0])
@@ -271,12 +265,12 @@ func decodeErasedGain(memory gainDecoderState, input gainDecodeInput, gcodeInov 
 
 	copy(gbuf, gbuf[1:])
 	copy(pbuf, pbuf[1:])
-	gbuf[4] = *pastGainCode
-	pbuf[4] = *pastGainPit
+	gbuf[4] = history.pastCodeGain
+	pbuf[4] = history.pastPitchGain
 
 	out.gains = decodedGains{
 		pitch: gainPit,
-		code:  fxp.LMult(*pastGainCode, gcodeInov),
+		code:  fxp.LMult(history.pastCodeGain, gcodeInov),
 	}
 	return out
 }

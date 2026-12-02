@@ -25,7 +25,7 @@ func TestDecodeGoodSubframeConsumesModeParameters(t *testing.T) {
 			state := newDecoderCoreState()
 			setIdentityLPC(&state)
 
-			used, got, err := state.decodeGoodSubframe(decodeGoodSubframeInput{
+			got, err := state.decodeGoodSubframe(decodeGoodSubframeInput{
 				mode:     tt.mode,
 				subframe: 0,
 				params:   tt.params,
@@ -34,8 +34,8 @@ func TestDecodeGoodSubframeConsumesModeParameters(t *testing.T) {
 			if err != nil {
 				t.Fatalf("decodeGoodSubframe error = %v", err)
 			}
-			if used != tt.wantUsed {
-				t.Fatalf("used = %d, want %d", used, tt.wantUsed)
+			if got.consumed != tt.wantUsed {
+				t.Fatalf("consumed = %d, want %d", got.consumed, tt.wantUsed)
 			}
 			if got.gainPit != tt.wantGainPit {
 				t.Fatalf("gainPit = %d, want %d", got.gainPit, tt.wantGainPit)
@@ -63,14 +63,14 @@ func TestDecodeGoodSubframeMR475ReusesGainIndexOnOddSubframe(t *testing.T) {
 	state := newDecoderCoreState()
 	setIdentityLPC(&state)
 
-	if used, _, err := state.decodeGoodSubframe(decodeGoodSubframeInput{
+	if first, err := state.decodeGoodSubframe(decodeGoodSubframeInput{
 		mode:     Mode475,
 		subframe: 0,
 		params:   []int16{197, 0, 0, 5},
-	}); err != nil || used != 4 {
-		t.Fatalf("first MR475 subframe used=%d err=%v, want used=4 nil", used, err)
+	}); err != nil || first.consumed != 4 {
+		t.Fatalf("first MR475 subframe consumed=%d err=%v, want consumed=4 nil", first.consumed, err)
 	}
-	used, got, err := state.decodeGoodSubframe(decodeGoodSubframeInput{
+	got, err := state.decodeGoodSubframe(decodeGoodSubframeInput{
 		mode:     Mode475,
 		subframe: 1,
 		params:   []int16{4, 0, 0},
@@ -79,8 +79,8 @@ func TestDecodeGoodSubframeMR475ReusesGainIndexOnOddSubframe(t *testing.T) {
 	if err != nil {
 		t.Fatalf("odd MR475 subframe error = %v", err)
 	}
-	if used != 3 {
-		t.Fatalf("odd MR475 used = %d, want 3", used)
+	if got.consumed != 3 {
+		t.Fatalf("odd MR475 consumed = %d, want 3", got.consumed)
 	}
 	if got.gainPit != 11807 {
 		t.Fatalf("odd MR475 gainPit = %d, want reused-index odd gain 11807", got.gainPit)
@@ -103,7 +103,7 @@ func TestDecodeSubframeGainMR102KeepsPitchGainForSynthesis(t *testing.T) {
 		t.Fatalf("decodeSubframeGain(MR102) error = %v", err)
 	}
 	if gain.consumed != 1 {
-		t.Fatalf("used = %d, want 1", gain.consumed)
+		t.Fatalf("consumed = %d, want 1", gain.consumed)
 	}
 	if gain.pitch != 577 {
 		t.Fatalf("gainPit = %d, want full decoded gain 577", gain.pitch)
@@ -116,15 +116,13 @@ func TestGoodSubframeGainUpdateLimitsAfterBadFrame(t *testing.T) {
 	state.ecGainPitch.prevGP = 100
 	state.ecGainCode.prevGC = 50
 
-	gainPit := int16(200)
-	gainCode := int16(90)
-	gainPit, gainCode = state.updateSubframeGains(false, gainPit, gainCode)
+	gain := state.updateSubframeGains(false, decodedSubframeGain{pitch: 200, code: 90})
 
-	if gainPit != 100 {
-		t.Fatalf("gainPit after previous bad frame = %d, want 100", gainPit)
+	if gain.pitch != 100 {
+		t.Fatalf("gainPit after previous bad frame = %d, want 100", gain.pitch)
 	}
-	if gainCode != 50 {
-		t.Fatalf("gainCode after previous bad frame = %d, want 50", gainCode)
+	if gain.code != 50 {
+		t.Fatalf("gainCode after previous bad frame = %d, want 50", gain.code)
 	}
 	if state.ecGainPitch.pbuf[4] != 100 || state.ecGainCode.gbuf[4] != 50 {
 		t.Fatalf("EC gain tails = %d/%d, want 100/50", state.ecGainPitch.pbuf[4], state.ecGainCode.gbuf[4])
@@ -135,7 +133,7 @@ func TestDecodeGoodSubframeRejectsShortParams(t *testing.T) {
 	state := newDecoderCoreState()
 	setIdentityLPC(&state)
 
-	if _, _, err := state.decodeGoodSubframe(decodeGoodSubframeInput{
+	if _, err := state.decodeGoodSubframe(decodeGoodSubframeInput{
 		mode:     Mode1020,
 		subframe: 0,
 		params:   []int16{197, 0, 0},
@@ -153,7 +151,7 @@ func TestDecodeBadSubframeUsesConcealedGains(t *testing.T) {
 	state.ecGainCode.pastGainCode = 200
 	state.ecGainCode.gbuf = [5]int16{200, 200, 200, 200, 200}
 
-	used, got, err := state.decodeGoodSubframe(decodeGoodSubframeInput{
+	got, err := state.decodeGoodSubframe(decodeGoodSubframeInput{
 		mode:     Mode590,
 		subframe: 0,
 		params:   []int16{197, 0, 0, 0},
@@ -163,8 +161,8 @@ func TestDecodeBadSubframeUsesConcealedGains(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode bad subframe error = %v", err)
 	}
-	if used != 4 {
-		t.Fatalf("used = %d, want 4", used)
+	if got.consumed != 4 {
+		t.Fatalf("consumed = %d, want 4", got.consumed)
 	}
 	if got.gainPit == 0 || got.gainCode == 0 {
 		t.Fatalf("concealed gains = %d/%d, want non-zero", got.gainPit, got.gainCode)

@@ -159,14 +159,8 @@ func (s Speech) Pack(dst []byte) ([]byte, error) {
 	dst = resizeBytes(dst, ByteLen(s.BitLen))
 
 	for i := range s.BitLen {
-		src := orderedIndex(s.Order, i)
-		if src < 0 || src >= s.BitLen {
-			return nil, fmt.Errorf("bit order %d maps to %d outside 0..%d", i, src, s.BitLen-1)
-		}
-		bit := s.Serial[src]
-		if bit != 0 {
-			dst[i/bitsPerByte] |= 1 << (bitsPerByte - 1 - i%bitsPerByte)
-		}
+		bit := s.Serial[orderedIndex(s.Order, i)]
+		dst[i/bitsPerByte] |= bit << (bitsPerByte - 1 - i%bitsPerByte)
 	}
 	return dst, nil
 }
@@ -213,9 +207,6 @@ func (s *Speech) UnmarshalBinary(speech []byte) error {
 
 	for i := range s.BitLen {
 		dstIndex := orderedIndex(s.Order, i)
-		if dstIndex < 0 || dstIndex >= s.BitLen {
-			return fmt.Errorf("bit order %d maps to %d outside 0..%d", i, dstIndex, s.BitLen-1)
-		}
 		s.Serial[dstIndex] = (speech[i/bitsPerByte] >> (bitsPerByte - 1 - i%bitsPerByte)) & 1
 	}
 	return nil

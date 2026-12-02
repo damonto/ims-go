@@ -114,9 +114,9 @@ func TestPitchFrFullSearchRoundTrip(t *testing.T) {
 	if got.t0 != 40 || got.t0Frac != 0 || !got.useThirdResolution {
 		t.Fatalf("pitch = %d/%d third=%v, want 40/0 true", got.t0, got.t0Frac, got.useThirdResolution)
 	}
-	t0, frac := decodeLag3(got.index, 0, 0, 0, 0, false)
-	if t0 != got.t0 || frac != got.t0Frac {
-		t.Fatalf("decoded index %d = %d/%d, want %d/%d", got.index, t0, frac, got.t0, got.t0Frac)
+	lag := decodeLag3(pitchLagInput{index: got.index})
+	if lag.samples != got.t0 || lag.fraction != got.t0Frac {
+		t.Fatalf("decoded index %d = %d/%d, want %d/%d", got.index, lag.samples, lag.fraction, got.t0, got.t0Frac)
 	}
 	if state.prevT0 != got.t0 {
 		t.Fatalf("prevT0 = %d, want %d", state.prevT0, got.t0)

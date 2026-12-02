@@ -141,16 +141,28 @@ func (s *encoderVADState) filterBank(input []int16) ([vadBands]int16, error) {
 		filtered = filter5(tmp[8*i+2], tmp[8*i+6], s.data5[4])
 		tmp[8*i+2], tmp[8*i+6] = filtered.low, filtered.high
 		s.data5[4] = filtered.memory
-		tmp[8*i+3], tmp[8*i+7], s.data3[0] = filter3(tmp[8*i+3], tmp[8*i+7], s.data3[0])
+		split := filter3(tmp[8*i+3], tmp[8*i+7], s.data3[0])
+		tmp[8*i+3], tmp[8*i+7] = split.low, split.high
+		s.data3[0] = split.memory
 	}
 	for i := range 16 {
-		tmp[16*i], tmp[16*i+8], s.data3[1] = filter3(tmp[16*i], tmp[16*i+8], s.data3[1])
-		tmp[16*i+4], tmp[16*i+12], s.data3[2] = filter3(tmp[16*i+4], tmp[16*i+12], s.data3[2])
-		tmp[16*i+6], tmp[16*i+14], s.data3[3] = filter3(tmp[16*i+6], tmp[16*i+14], s.data3[3])
+		split := filter3(tmp[16*i], tmp[16*i+8], s.data3[1])
+		tmp[16*i], tmp[16*i+8] = split.low, split.high
+		s.data3[1] = split.memory
+		split = filter3(tmp[16*i+4], tmp[16*i+12], s.data3[2])
+		tmp[16*i+4], tmp[16*i+12] = split.low, split.high
+		s.data3[2] = split.memory
+		split = filter3(tmp[16*i+6], tmp[16*i+14], s.data3[3])
+		tmp[16*i+6], tmp[16*i+14] = split.low, split.high
+		s.data3[3] = split.memory
 	}
 	for i := range 8 {
-		tmp[32*i], tmp[32*i+16], s.data3[4] = filter3(tmp[32*i], tmp[32*i+16], s.data3[4])
-		tmp[32*i+8], tmp[32*i+24], s.data3[5] = filter3(tmp[32*i+8], tmp[32*i+24], s.data3[5])
+		split := filter3(tmp[32*i], tmp[32*i+16], s.data3[4])
+		tmp[32*i], tmp[32*i+16] = split.low, split.high
+		s.data3[4] = split.memory
+		split = filter3(tmp[32*i+8], tmp[32*i+24], s.data3[5])
+		tmp[32*i+8], tmp[32*i+24] = split.low, split.high
+		s.data3[5] = split.memory
 	}
 
 	for i, band := range vadLevelBands {
@@ -365,10 +377,15 @@ func filter5(in0 int16, in1 int16, memory [2]int16) filter5Result {
 	return filter5Result{low: halfAdd(temp1, temp2), high: halfSub(temp1, temp2), memory: memory}
 }
 
-func filter3(in0 int16, in1 int16, data int16) (int16, int16, int16) {
+type filter3Result struct {
+	low, high int16
+	memory    int16
+}
+
+func filter3(in0, in1, data int16) filter3Result {
 	temp1 := fxp.Sub16(in1, fxp.Mult(vadCoeff3, data))
 	temp2 := fxp.Add16(data, fxp.Mult(vadCoeff3, temp1))
-	return halfAdd(in0, temp2), halfSub(in0, temp2), temp1
+	return filter3Result{low: halfAdd(in0, temp2), high: halfSub(in0, temp2), memory: temp1}
 }
 
 func halfAdd(a int16, b int16) int16 {

@@ -50,32 +50,29 @@ func TestPitchFR4FindsSyntheticLag(t *testing.T) {
 	h := make([]int16, subframeSamples)
 	h[0] = 32767
 
-	t0, frac, err := pitchFR4(
-		excitation,
-		offset,
-		xn,
-		h,
-		period-8,
-		period+8,
-		0,
-		pitchMin,
-		pitchFrac1At9Bits,
-	)
+	lag, err := pitchFR4(pitchSearchInput{
+		excitation: excitation,
+		offset:     offset,
+		target:     xn,
+		impulse:    h,
+		bounds:     pitchLagState{t0Min: period - 8, t0Max: period + 8},
+		halfStepAt: pitchMin,
+		fullStepAt: pitchFrac1At9Bits,
+	})
 
 	if err != nil {
 		t.Fatalf("pitchFR4() error = %v", err)
 	}
-	if t0 != period || frac != 0 {
-		t.Fatalf("pitchFR4() = %d/%d, want %d/0", t0, frac, period)
+	if lag.samples != period || lag.fraction != 0 {
+		t.Fatalf("pitchFR4() = %d/%d, want %d/0", lag.samples, lag.fraction, period)
 	}
 }
 
 func TestNormalizedPitchCorrelationRejectsShortExcitation(t *testing.T) {
 	xn := make([]int16, subframeSamples)
 	h := make([]int16, subframeSamples)
-	corr := make([]int16, 1)
 
-	if err := normalizedPitchCorrelation(nil, 0, xn, h, 34, 34, corr); err == nil {
+	if _, err := normalizedPitchCorrelation(pitchSearchInput{target: xn, impulse: h}, 34, 34); err == nil {
 		t.Fatal("normalizedPitchCorrelation(short) error = nil")
 	}
 }

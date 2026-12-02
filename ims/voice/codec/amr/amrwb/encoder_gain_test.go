@@ -14,11 +14,11 @@ func TestEncoderGainQuantizerSelectsValidWidths(t *testing.T) {
 
 	got := state.quantize(Mode885, &sf, false)
 
-	if got.nbits != 6 {
-		t.Fatalf("Mode885 gain bits = %d, want 6", got.nbits)
-	}
 	if got.index < 0 || got.index >= 1<<6 {
 		t.Fatalf("Mode885 gain index = %d outside 6 bits", got.index)
+	}
+	if want := gainTable6Bit[2*got.index]; got.pitch != want {
+		t.Fatalf("Mode885 pitch gain = %d, want table value %d", got.pitch, want)
 	}
 	if got.pitch == 0 || got.code == 0 {
 		t.Fatalf("quantized gains = pitch %d code %d, want non-zero", got.pitch, got.code)
@@ -28,11 +28,11 @@ func TestEncoderGainQuantizerSelectsValidWidths(t *testing.T) {
 	}
 
 	got = state.quantize(Mode1265, &sf, false)
-	if got.nbits != 7 {
-		t.Fatalf("Mode1265 gain bits = %d, want 7", got.nbits)
-	}
 	if got.index < 0 || got.index >= 1<<7 {
 		t.Fatalf("Mode1265 gain index = %d outside 7 bits", got.index)
+	}
+	if want := gainTable7Bit[2*got.index]; got.pitch != want {
+		t.Fatalf("Mode1265 pitch gain = %d, want table value %d", got.pitch, want)
 	}
 }
 

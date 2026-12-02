@@ -147,12 +147,12 @@ func TestEncodeExplicitDTXProducesSIDUpdate(t *testing.T) {
 	if serial[amrSIDRxTypeBitOffset] != 1 {
 		t.Fatalf("SID type bit = %d, want update", serial[amrSIDRxTypeBitOffset])
 	}
-	mode, rxType, err := decodeSIDFrame(serial, true)
+	sid, err := decodeSIDFrame(serial, true)
 	if err != nil {
 		t.Fatalf("decodeSIDFrame() error = %v", err)
 	}
-	if mode != Mode1220 || rxType != RXSIDUpdate {
-		t.Fatalf("SID mode/rx = %d/%d, want %d/%d", mode, rxType, Mode1220, RXSIDUpdate)
+	if sid.mode != Mode1220 || sid.rxType != RXSIDUpdate {
+		t.Fatalf("SID mode/rx = %d/%d, want %d/%d", sid.mode, sid.rxType, Mode1220, RXSIDUpdate)
 	}
 	sidParams := Params{Mode: ModeDTX}
 	if err := sidParams.UnmarshalBinary(serial[:35]); err != nil {

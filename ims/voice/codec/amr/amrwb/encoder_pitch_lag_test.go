@@ -3,14 +3,14 @@ package amrwb
 import "testing"
 
 func TestEncodePitchLag8BitFirstSubframeRoundTrip(t *testing.T) {
-	index, state := encodePitchLag(60, 2, nBits660, 0, pitchLagState{})
-	t0, frac, decodedState := decodePitchLag(index, nBits660, 0, pitchLagState{})
+	encoded := encodePitchLag(pitchLag{samples: 60, fraction: 2}, nBits660, 0, pitchLagState{})
+	decoded := decodePitchLag(encoded.index, nBits660, 0, pitchLagState{})
 
-	if t0 != 60 || frac != 2 {
-		t.Fatalf("decoded lag = %d/%d, want 60/2", t0, frac)
+	if decoded.lag.samples != 60 || decoded.lag.fraction != 2 {
+		t.Fatalf("decoded lag = %d/%d, want 60/2", decoded.lag.samples, decoded.lag.fraction)
 	}
-	if decodedState != state {
-		t.Fatalf("decoded state = %+v, encoded state %+v", decodedState, state)
+	if decoded.state != encoded.state {
+		t.Fatalf("decoded state = %+v, encoded state %+v", decoded.state, encoded.state)
 	}
 }
 
@@ -24,13 +24,13 @@ func TestEncodePitchLag9BitFirstSubframeRoundTrip(t *testing.T) {
 		{t0: 180, frac: 0},
 	}
 	for _, tt := range tests {
-		index, state := encodePitchLag(tt.t0, tt.frac, nBits1265, 0, pitchLagState{})
-		t0, frac, decodedState := decodePitchLag(index, nBits1265, 0, pitchLagState{})
-		if t0 != tt.t0 || frac != tt.frac {
-			t.Fatalf("decoded lag = %d/%d, want %d/%d", t0, frac, tt.t0, tt.frac)
+		encoded := encodePitchLag(pitchLag{samples: tt.t0, fraction: tt.frac}, nBits1265, 0, pitchLagState{})
+		decoded := decodePitchLag(encoded.index, nBits1265, 0, pitchLagState{})
+		if decoded.lag.samples != tt.t0 || decoded.lag.fraction != tt.frac {
+			t.Fatalf("decoded lag = %d/%d, want %d/%d", decoded.lag.samples, decoded.lag.fraction, tt.t0, tt.frac)
 		}
-		if decodedState != state {
-			t.Fatalf("decoded state = %+v, encoded state %+v", decodedState, state)
+		if decoded.state != encoded.state {
+			t.Fatalf("decoded state = %+v, encoded state %+v", decoded.state, encoded.state)
 		}
 	}
 }
@@ -38,21 +38,21 @@ func TestEncodePitchLag9BitFirstSubframeRoundTrip(t *testing.T) {
 func TestEncodePitchLagDeltaRoundTrip(t *testing.T) {
 	state := pitchLagState{t0Min: 52, t0Max: 67}
 
-	index, next := encodePitchLag(57, 2, nBits660, 1, state)
-	t0, frac, decodedState := decodePitchLag(index, nBits660, 1, state)
-	if t0 != 57 || frac != 2 {
-		t.Fatalf("8-bit delta decoded lag = %d/%d, want 57/2", t0, frac)
+	encoded := encodePitchLag(pitchLag{samples: 57, fraction: 2}, nBits660, 1, state)
+	decoded := decodePitchLag(encoded.index, nBits660, 1, state)
+	if decoded.lag.samples != 57 || decoded.lag.fraction != 2 {
+		t.Fatalf("8-bit delta decoded lag = %d/%d, want 57/2", decoded.lag.samples, decoded.lag.fraction)
 	}
-	if decodedState != next {
-		t.Fatalf("8-bit delta state = %+v, want %+v", decodedState, next)
+	if decoded.state != encoded.state {
+		t.Fatalf("8-bit delta state = %+v, want %+v", decoded.state, encoded.state)
 	}
 
-	index, next = encodePitchLag(61, 3, nBits1265, 1, state)
-	t0, frac, decodedState = decodePitchLag(index, nBits1265, 1, state)
-	if t0 != 61 || frac != 3 {
-		t.Fatalf("9-bit delta decoded lag = %d/%d, want 61/3", t0, frac)
+	encoded = encodePitchLag(pitchLag{samples: 61, fraction: 3}, nBits1265, 1, state)
+	decoded = decodePitchLag(encoded.index, nBits1265, 1, state)
+	if decoded.lag.samples != 61 || decoded.lag.fraction != 3 {
+		t.Fatalf("9-bit delta decoded lag = %d/%d, want 61/3", decoded.lag.samples, decoded.lag.fraction)
 	}
-	if decodedState != next {
-		t.Fatalf("9-bit delta state = %+v, want %+v", decodedState, next)
+	if decoded.state != encoded.state {
+		t.Fatalf("9-bit delta state = %+v, want %+v", decoded.state, encoded.state)
 	}
 }

@@ -61,7 +61,7 @@ type decoderCoreState struct {
 	oldT0Frac  int16
 	lagHist    [5]int16
 	decGain    gainDecoderState
-	dispMem    [8]int16
+	dispMem    phaseDispersionState
 	prevBFI    bool
 	state      int16
 	firstFrame bool
@@ -105,7 +105,7 @@ func (s *decoderCoreState) reset(resetAll bool) {
 	s.firstFrame = true
 	s.gcThresh = 0
 	s.tiltCode = 0
-	clear(s.dispMem[:])
+	s.dispMem = phaseDispersionState{}
 	s.qOld = qMax
 	for i := range s.qSubframe {
 		s.qSubframe[i] = qMax

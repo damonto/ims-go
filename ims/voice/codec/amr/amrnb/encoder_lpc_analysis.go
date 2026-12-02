@@ -44,8 +44,8 @@ func (s *encoderLPCState) analyze(mode Mode, speech []int16) ([azFrameCount]int1
 		if err != nil {
 			return a, err
 		}
-		rh, rl := lagWindow(corr.rh, corr.rl)
-		mid, err := s.levinson.levinson(rh[:], rl[:])
+		corr = corr.windowed()
+		mid, err := s.levinson.levinson(corr.rh[:], corr.rl[:])
 		if err != nil {
 			return a, err
 		}
@@ -55,8 +55,8 @@ func (s *encoderLPCState) analyze(mode Mode, speech []int16) ([azFrameCount]int1
 		if err != nil {
 			return a, err
 		}
-		rh, rl = lagWindow(corr.rh, corr.rl)
-		final, err := s.levinson.levinson(rh[:], rl[:])
+		corr = corr.windowed()
+		final, err := s.levinson.levinson(corr.rh[:], corr.rl[:])
 		if err != nil {
 			return a, err
 		}
@@ -68,8 +68,8 @@ func (s *encoderLPCState) analyze(mode Mode, speech []int16) ([azFrameCount]int1
 	if err != nil {
 		return a, err
 	}
-	rh, rl := lagWindow(corr.rh, corr.rl)
-	final, err := s.levinson.levinson(rh[:], rl[:])
+	corr = corr.windowed()
+	final, err := s.levinson.levinson(corr.rh[:], corr.rl[:])
 	if err != nil {
 		return a, err
 	}

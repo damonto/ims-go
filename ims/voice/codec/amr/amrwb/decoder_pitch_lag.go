@@ -23,12 +23,22 @@ const (
 	nBits2385         int16 = 477
 )
 
+type pitchLag struct {
+	samples  int16
+	fraction int16
+}
+
 type pitchLagState struct {
 	t0Min int16
 	t0Max int16
 }
 
-func decodePitchLag(index int16, nbits int16, pitFlag int16, state pitchLagState) (int16, int16, pitchLagState) {
+type decodedPitchLag struct {
+	lag   pitchLag
+	state pitchLagState
+}
+
+func decodePitchLag(index int16, nbits int16, pitFlag int16, state pitchLagState) decodedPitchLag {
 	var t0 int16
 	var t0Frac int16
 	if pitFlag == 0 {
@@ -63,7 +73,7 @@ func decodePitchLag(index int16, nbits int16, pitFlag int16, state pitchLagState
 			state.t0Max = pitchMax
 			state.t0Min = pitchMax - 15
 		}
-		return t0, t0Frac, state
+		return decodedPitchLag{lag: pitchLag{samples: t0, fraction: t0Frac}, state: state}
 	}
 
 	if nbits <= nBits885 {
@@ -74,5 +84,5 @@ func decodePitchLag(index int16, nbits int16, pitFlag int16, state pitchLagState
 		t0 = state.t0Min + (index >> 2)
 		t0Frac = index - ((t0 - state.t0Min) << 2)
 	}
-	return t0, t0Frac, state
+	return decodedPitchLag{lag: pitchLag{samples: t0, fraction: t0Frac}, state: state}
 }

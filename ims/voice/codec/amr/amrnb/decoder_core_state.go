@@ -109,46 +109,11 @@ func (s *decoderCoreState) beginFrame(mode Mode, rxType RXFrameType, params []in
 		return params, nil
 	}
 	if rxType == RXNoData || rxType == RXOnset {
-		params, nextSeed, err := buildCNParam(s.nodataSeed, mode, params)
-		if err != nil {
-			return nil, err
-		}
-		s.nodataSeed = nextSeed
-		return params, nil
+		return s.comfortNoiseParams(params, mode)
 	}
 	return params, nil
 }
 
 func (s *decoderCoreState) predictPitch(t0, frac int16, useThirdResolution bool) error {
 	return predictAdaptiveCodebook(s.oldExc[:], s.excOffset, t0, frac, subframeSamples, useThirdResolution)
-}
-
-func (s *decoderCoreState) decodeFixed2I40At9Bits(subframeNumber, sign, index int16) []int16 {
-	s.code = decode2I40At9Bits(subframeNumber, sign, index)
-	return s.code[:]
-}
-
-func (s *decoderCoreState) decodeFixed2I40At11Bits(sign, index int16) []int16 {
-	s.code = decode2I40At11Bits(sign, index)
-	return s.code[:]
-}
-
-func (s *decoderCoreState) decodeFixed3I40At14Bits(sign, index int16) []int16 {
-	s.code = decode3I40At14Bits(sign, index)
-	return s.code[:]
-}
-
-func (s *decoderCoreState) decodeFixed4I40At17Bits(sign, index int16) []int16 {
-	s.code = decode4I40At17Bits(sign, index)
-	return s.code[:]
-}
-
-func (s *decoderCoreState) decodeFixed8I40At31Bits(index []int16) []int16 {
-	s.code = decode8I40At31Bits(index)
-	return s.code[:]
-}
-
-func (s *decoderCoreState) decodeFixed10I40At35Bits(index []int16) []int16 {
-	s.code = decode10I40At35Bits(index)
-	return s.code[:]
 }

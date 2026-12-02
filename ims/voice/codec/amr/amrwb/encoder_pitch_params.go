@@ -37,13 +37,9 @@ func encodeSubframePitchLag(in subframePitchLagInput) encodedPitchLag {
 		}
 	}
 
-	index, next := encodePitchLag(in.lag, in.fraction, nbits, pitFlag, state)
-	return encodedPitchLag{
-		index:   index,
-		width:   width,
-		state:   next,
-		pitFlag: pitFlag,
-	}
+	encoded := encodePitchLag(pitchLag{samples: in.lag, fraction: in.fraction}, nbits, pitFlag, state)
+	encoded.width = width
+	return encoded
 }
 
 func subframePitchSearchState(mode Mode, subframe int, tOp2 int16, state pitchLagState) (int16, pitchLagState) {

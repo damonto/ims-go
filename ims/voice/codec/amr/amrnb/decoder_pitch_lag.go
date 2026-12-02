@@ -7,54 +7,71 @@
 
 package amrnb
 
-func decodeLag3(index, t0Min, t0Max, subframe, previousT0 int16, flag4 bool) (t0, t0Frac int16) {
-	if subframe == 0 {
+type pitchLag struct {
+	samples  int16
+	fraction int16
+}
+
+type pitchLagInput struct {
+	index    int16
+	min, max int16
+	subframe int16
+	previous int16
+	fourBit  bool
+}
+
+func decodeLag3(in pitchLagInput) pitchLag {
+	index := in.index
+	var t0, t0Frac int16
+	if in.subframe == 0 {
 		if index < 197 {
 			tmp := int16((int32(index+2) * 10923) >> 15)
 			i := tmp + 19
 			t0 = i
 			i = i + (i << 1)
 			t0Frac = index - i + 58
-			return t0, t0Frac
+			return pitchLag{samples: t0, fraction: t0Frac}
 		}
-		return index - 112, 0
+		return pitchLag{samples: index - 112}
 	}
 
-	if !flag4 {
+	if !in.fourBit {
 		i := int16((int32(index+2) * 10923) >> 15)
 		i--
-		t0 = i + t0Min
+		t0 = i + in.min
 		i = i + (i << 1)
 		t0Frac = index - 2 - i
-		return t0, t0Frac
+		return pitchLag{samples: t0, fraction: t0Frac}
 	}
 
-	tmpLag := previousT0
-	if tmpLag-t0Min > 5 {
-		tmpLag = t0Min + 5
+	tmpLag := in.previous
+	if tmpLag-in.min > 5 {
+		tmpLag = in.min + 5
 	}
-	if t0Max-tmpLag > 4 {
-		tmpLag = t0Max - 4
+	if in.max-tmpLag > 4 {
+		tmpLag = in.max - 4
 	}
 
 	if index < 4 {
 		t0 = tmpLag - 5 + index
-		return t0, 0
+		return pitchLag{samples: t0}
 	}
 	if index < 12 {
 		i := int16((int32(index-5) * 10923) >> 15)
 		i--
 		t0 = i + tmpLag
 		t0Frac = index - 9 - (i + (i << 1))
-		return t0, t0Frac
+		return pitchLag{samples: t0, fraction: t0Frac}
 	}
 
 	t0 = index - 12 + tmpLag + 1
-	return t0, 0
+	return pitchLag{samples: t0}
 }
 
-func decodeLag6(index, pitchMin, pitchMax, subframe int16, previousT0 int16) (t0, t0Frac int16) {
-	if subframe == 0 {
+func decodeLag6(in pitchLagInput) pitchLag {
+	index := in.index
+	var t0, t0Frac int16
+	if in.subframe == 0 {
 		if index < 463 {
 			i := int16((int32(index+5) * 5462) >> 15)
 			i += 17
@@ -62,18 +79,18 @@ func decodeLag6(index, pitchMin, pitchMax, subframe int16, previousT0 int16) (t0
 			i = i + (i << 1)
 			i <<= 1
 			t0Frac = index - i + 105
-			return t0, t0Frac
+			return pitchLag{samples: t0, fraction: t0Frac}
 		}
-		return index - 368, 0
+		return pitchLag{samples: index - 368}
 	}
 
-	t0Min := previousT0 - 5
+	t0Min := in.previous - 5
 
-	t0Min = max(t0Min, pitchMin)
+	t0Min = max(t0Min, in.min)
 
 	t0Max := t0Min + 9
-	if t0Max > pitchMax {
-		t0Max = pitchMax
+	if t0Max > in.max {
+		t0Max = in.max
 		t0Min = t0Max - 9
 	}
 
@@ -83,5 +100,5 @@ func decodeLag6(index, pitchMin, pitchMax, subframe int16, previousT0 int16) (t0
 	i = i + (i << 1)
 	i <<= 1
 	t0Frac = index - 3 - i
-	return t0, t0Frac
+	return pitchLag{samples: t0, fraction: t0Frac}
 }

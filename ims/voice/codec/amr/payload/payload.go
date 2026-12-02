@@ -2,7 +2,6 @@
 package payload
 
 import (
-	"errors"
 	"fmt"
 	"io"
 )
@@ -16,210 +15,199 @@ const (
 )
 
 // Spec describes the codec-specific parts of one AMR single-frame payload.
-type Spec struct {
+// FrameBytes returns the speech byte count or an error for an unsupported mode.
+type Spec[M ~int] struct {
 	Codec      string
-	ValidMode  func(mode int) bool
-	FrameBytes func(mode int) (int, error)
+	FrameBytes func(mode M) (int, error)
 }
 
 // Header is one AMR ToC byte without the follow bit.
-type Header struct {
-	Mode    int
+type Header[M ~int] struct {
+	Mode    M
 	Quality bool
 }
 
 // Frame is one AMR access unit without an RTP CMR byte.
-type Frame struct {
-	Mode    int
+type Frame[M ~int] struct {
+	Mode    M
 	Quality bool
 	Data    []byte
 }
 
-// AppendHeader appends the AMR ToC byte for h.
-func (s Spec) AppendHeader(dst []byte, h Header) ([]byte, error) {
-	if err := s.validateHeader("marshaling", h); err != nil {
+// AppendHeader appends one AMR ToC byte to dst.
+func (s Spec[M]) AppendHeader(dst []byte, h Header[M]) ([]byte, error) {
+	if _, err := s.frameBytes(h.Mode); err != nil {
 		return nil, err
 	}
+	return append(dst, h.octet()), nil
+}
+
+func (h Header[M]) octet() byte {
 	header := byte(h.Mode) << headerTypeShift
 	if h.Quality {
 		header |= headerQualityFlag
 	}
-	return append(dst, header), nil
-}
-
-// MarshalHeader returns the AMR ToC byte for h.
-func (s Spec) MarshalHeader(h Header) ([]byte, error) {
-	return s.AppendHeader(nil, h)
+	return header
 }
 
 // WriteHeader writes one AMR ToC byte to w.
-func (s Spec) WriteHeader(w io.Writer, h Header) (int64, error) {
-	data, err := s.MarshalHeader(h)
-	if err != nil {
+func (s Spec[M]) WriteHeader(w io.Writer, h Header[M]) (int64, error) {
+	if _, err := s.frameBytes(h.Mode); err != nil {
 		return 0, err
 	}
-	return writeFull(w, data)
+	return writeBytes(w, []byte{h.octet()})
 }
 
-// UnmarshalHeader decodes one AMR ToC byte into h.
-func (s Spec) UnmarshalHeader(h *Header, data []byte) error {
-	if h == nil {
-		return errors.New("unmarshaling AMR frame header: missing destination")
+// DecodeHeader decodes one AMR ToC byte.
+func (s Spec[M]) DecodeHeader(data []byte) (Header[M], error) {
+	h, err := s.parseHeader(data)
+	if err != nil {
+		return Header[M]{}, err
 	}
+	if _, err := s.frameBytes(h.Mode); err != nil {
+		return Header[M]{}, err
+	}
+	return h, nil
+}
+
+func (s Spec[M]) parseHeader(data []byte) (Header[M], error) {
 	if len(data) != 1 {
-		return fmt.Errorf("unmarshaling %s frame header: byte count %d, want 1", s.codec(), len(data))
+		return Header[M]{}, fmt.Errorf("unmarshaling %s frame header: byte count %d, want 1", s.codec(), len(data))
 	}
 	header := data[0]
 	if header&headerFollowFlag != 0 {
-		return fmt.Errorf("unmarshaling %s frame header: follow bit is set", s.codec())
+		return Header[M]{}, fmt.Errorf("unmarshaling %s frame header: follow bit is set", s.codec())
 	}
 	if header&headerPaddingBitMask != 0 {
-		return fmt.Errorf("unmarshaling %s frame header: padding bits are set", s.codec())
+		return Header[M]{}, fmt.Errorf("unmarshaling %s frame header: padding bits are set", s.codec())
 	}
-	out := Header{
-		Mode:    int((header >> headerTypeShift) & headerTypeMask),
+	return Header[M]{
+		Mode:    M((header >> headerTypeShift) & headerTypeMask),
 		Quality: header&headerQualityFlag != 0,
-	}
-	if err := s.validateHeader("unmarshaling", out); err != nil {
-		return err
-	}
-	*h = out
-	return nil
+	}, nil
 }
 
-// ReadHeader reads one AMR ToC byte from r.
-func (s Spec) ReadHeader(r io.Reader, h *Header) (int64, error) {
+// ReadHeader reads one AMR ToC byte and reports the number of bytes consumed.
+func (s Spec[M]) ReadHeader(r io.Reader) (Header[M], int64, error) {
+	h, n, err := s.readHeader(r)
+	if err != nil {
+		return Header[M]{}, n, err
+	}
+	if _, err := s.frameBytes(h.Mode); err != nil {
+		return Header[M]{}, n, err
+	}
+	return h, n, nil
+}
+
+func (s Spec[M]) readHeader(r io.Reader) (Header[M], int64, error) {
 	var data [1]byte
 	n, err := io.ReadFull(r, data[:])
 	if err != nil {
-		return int64(n), fmt.Errorf("reading %s frame header: %w", s.codec(), err)
+		return Header[M]{}, int64(n), fmt.Errorf("reading %s frame header: %w", s.codec(), err)
 	}
-	if err := s.UnmarshalHeader(h, data[:]); err != nil {
-		return int64(n), err
-	}
-	return int64(n), nil
+	h, err := s.parseHeader(data[:])
+	return h, int64(n), err
 }
 
 // AppendFrame appends the AMR ToC byte and speech bytes for f.
-func (s Spec) AppendFrame(dst []byte, f Frame) ([]byte, error) {
-	if err := s.validateFrame("marshaling", f); err != nil {
+func (s Spec[M]) AppendFrame(dst []byte, f Frame[M]) ([]byte, error) {
+	if err := s.checkFrameSize(f.Mode, len(f.Data)); err != nil {
 		return nil, err
 	}
-	dst, err := s.AppendHeader(dst, Header{Mode: f.Mode, Quality: f.Quality})
-	if err != nil {
-		return nil, err
-	}
+	header := Header[M]{Mode: f.Mode, Quality: f.Quality}
+	dst = append(dst, header.octet())
 	return append(dst, f.Data...), nil
 }
 
-// MarshalFrame returns the AMR ToC byte and speech bytes for f.
-func (s Spec) MarshalFrame(f Frame) ([]byte, error) {
-	return s.AppendFrame(nil, f)
-}
-
 // WriteFrame writes one AMR binary frame to w.
-func (s Spec) WriteFrame(w io.Writer, f Frame) (int64, error) {
-	if err := s.validateFrame("marshaling", f); err != nil {
+func (s Spec[M]) WriteFrame(w io.Writer, f Frame[M]) (int64, error) {
+	if err := s.checkFrameSize(f.Mode, len(f.Data)); err != nil {
 		return 0, err
 	}
-	n, err := s.WriteHeader(w, Header{Mode: f.Mode, Quality: f.Quality})
-	if err != nil {
+	header := Header[M]{Mode: f.Mode, Quality: f.Quality}
+	n, err := writeBytes(w, []byte{header.octet()})
+	if err != nil || len(f.Data) == 0 {
 		return n, err
 	}
-	written, err := writeFull(w, f.Data)
+	written, err := writeBytes(w, f.Data)
 	return n + written, err
 }
 
-// UnmarshalFrame decodes one AMR frame encoded as ToC byte plus speech bytes.
-func (s Spec) UnmarshalFrame(f *Frame, data []byte) error {
-	if f == nil {
-		return errors.New("unmarshaling AMR frame: missing destination")
-	}
+// DecodeFrame decodes a ToC byte followed by speech, reusing dst for frame data.
+func (s Spec[M]) DecodeFrame(dst, data []byte) (Frame[M], error) {
 	if len(data) == 0 {
-		return fmt.Errorf("unmarshaling %s frame: frame is empty", s.codec())
+		return Frame[M]{}, fmt.Errorf("unmarshaling %s frame: frame is empty", s.codec())
 	}
-	var header Header
-	if err := s.UnmarshalHeader(&header, data[:1]); err != nil {
-		return err
-	}
-	want, err := s.frameBytes(header.Mode)
+	h, err := s.parseHeader(data[:1])
 	if err != nil {
-		return err
+		return Frame[M]{}, err
 	}
-	if len(data)-1 != want {
-		return fmt.Errorf("unmarshaling %s frame: speech byte count %d, want %d", s.codec(), len(data)-1, want)
+	if err := s.checkFrameSize(h.Mode, len(data)-1); err != nil {
+		return Frame[M]{}, err
 	}
-	f.Mode = header.Mode
-	f.Quality = header.Quality
-	f.Data = append(f.Data[:0], data[1:]...)
-	return nil
+	return Frame[M]{Mode: h.Mode, Quality: h.Quality, Data: append(dst[:0], data[1:]...)}, nil
 }
 
-// ReadFrame reads one AMR binary frame from r.
-func (s Spec) ReadFrame(r io.Reader, f *Frame) (int64, error) {
-	if f == nil {
-		return 0, errors.New("reading AMR frame: missing destination")
-	}
-	var header Header
-	n, err := s.ReadHeader(r, &header)
+// ReadFrame reads one binary frame and reports the bytes consumed. It reuses dst
+// for speech data when possible. A short speech read can overwrite part of dst.
+func (s Spec[M]) ReadFrame(r io.Reader, dst []byte) (Frame[M], int64, error) {
+	h, n, err := s.readHeader(r)
 	if err != nil {
-		return n, err
+		return Frame[M]{}, n, err
 	}
-	size, err := s.frameBytes(header.Mode)
+	size, err := s.frameBytes(h.Mode)
 	if err != nil {
-		return n, err
+		return Frame[M]{}, n, err
 	}
-	if cap(f.Data) < size {
-		f.Data = make([]byte, size)
+	if cap(dst) < size {
+		dst = make([]byte, size)
 	} else {
-		f.Data = f.Data[:size]
+		dst = dst[:size]
 	}
-	read, err := io.ReadFull(r, f.Data)
+	read, err := io.ReadFull(r, dst)
 	n += int64(read)
 	if err != nil {
-		return n, fmt.Errorf("reading %s frame speech: %w", s.codec(), err)
+		return Frame[M]{}, n, fmt.Errorf("reading %s frame speech: %w", s.codec(), err)
 	}
-	f.Mode = header.Mode
-	f.Quality = header.Quality
-	return n, nil
+	return Frame[M]{Mode: h.Mode, Quality: h.Quality, Data: dst}, n, nil
 }
 
-func (s Spec) validateFrame(action string, f Frame) error {
-	if err := s.validateHeader(action, Header{Mode: f.Mode, Quality: f.Quality}); err != nil {
-		return err
-	}
-	want, err := s.frameBytes(f.Mode)
+func (s Spec[M]) checkFrameSize(mode M, size int) error {
+	want, err := s.frameBytes(mode)
 	if err != nil {
 		return err
 	}
-	if len(f.Data) != want {
-		return fmt.Errorf("%s %s frame: speech byte count %d, want %d", action, s.codec(), len(f.Data), want)
+	if size != want {
+		return fmt.Errorf("%s frame: speech byte count %d, want %d", s.codec(), size, want)
 	}
 	return nil
 }
 
-func (s Spec) validateHeader(action string, h Header) error {
-	if h.Mode < 0 || h.Mode > headerTypeMask || s.ValidMode == nil || !s.ValidMode(h.Mode) {
-		return fmt.Errorf("%s %s frame header: invalid mode %d", action, s.codec(), h.Mode)
+func (s Spec[M]) frameBytes(mode M) (int, error) {
+	if mode < 0 || mode > headerTypeMask {
+		return 0, fmt.Errorf("%s frame header: invalid mode %d", s.codec(), mode)
 	}
-	return nil
-}
-
-func (s Spec) frameBytes(mode int) (int, error) {
 	if s.FrameBytes == nil {
 		return 0, fmt.Errorf("%s frame byte table is missing", s.codec())
 	}
-	return s.FrameBytes(mode)
+	size, err := s.FrameBytes(mode)
+	if err != nil {
+		return 0, err
+	}
+	if size < 0 {
+		return 0, fmt.Errorf("%s frame mode %d: invalid speech byte count %d", s.codec(), mode, size)
+	}
+	return size, nil
 }
 
-func (s Spec) codec() string {
+func (s Spec[M]) codec() string {
 	if s.Codec == "" {
 		return "AMR"
 	}
 	return s.Codec
 }
 
-func writeFull(w io.Writer, data []byte) (int64, error) {
+func writeBytes(w io.Writer, data []byte) (int64, error) {
 	n, err := w.Write(data)
 	if n != len(data) && err == nil {
 		err = io.ErrShortWrite

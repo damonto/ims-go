@@ -24,7 +24,8 @@ func TestEncodeSubframePitchLagWidths(t *testing.T) {
 func TestEncodeSubframePitchLagRoundTrip(t *testing.T) {
 	state := initialPitchLagState(80)
 	first := encodeSubframePitchLag(subframePitchLagInput{mode: Mode1265, subframe: 0, openLoop: 100, lag: 80, state: state})
-	t0, frac, decodedState := decodePitchLag(first.index, nBits1265, first.pitFlag, state)
+	decoded := decodePitchLag(first.index, nBits1265, first.pitFlag, state)
+	t0, frac, decodedState := decoded.lag.samples, decoded.lag.fraction, decoded.state
 	if t0 != 80 || frac != 0 {
 		t.Fatalf("first decoded lag = %d/%d, want 80/0", t0, frac)
 	}
@@ -33,7 +34,8 @@ func TestEncodeSubframePitchLagRoundTrip(t *testing.T) {
 	}
 
 	second := encodeSubframePitchLag(subframePitchLagInput{mode: Mode1265, subframe: 1, openLoop: 100, lag: 82, fraction: 3, state: first.state})
-	t0, frac, decodedState = decodePitchLag(second.index, nBits1265, second.pitFlag, first.state)
+	decoded = decodePitchLag(second.index, nBits1265, second.pitFlag, first.state)
+	t0, frac, decodedState = decoded.lag.samples, decoded.lag.fraction, decoded.state
 	if t0 != 82 || frac != 3 {
 		t.Fatalf("second decoded lag = %d/%d, want 82/3", t0, frac)
 	}
@@ -43,7 +45,8 @@ func TestEncodeSubframePitchLagRoundTrip(t *testing.T) {
 
 	third := encodeSubframePitchLag(subframePitchLagInput{mode: Mode1265, subframe: 2, openLoop: 110, lag: 110, state: second.state})
 	resetState := pitchSearchRange(110)
-	t0, frac, decodedState = decodePitchLag(third.index, nBits1265, third.pitFlag, resetState)
+	decoded = decodePitchLag(third.index, nBits1265, third.pitFlag, resetState)
+	t0, frac, decodedState = decoded.lag.samples, decoded.lag.fraction, decoded.state
 	if t0 != 110 || frac != 0 {
 		t.Fatalf("third decoded lag = %d/%d, want 110/0", t0, frac)
 	}

@@ -6,7 +6,7 @@ func TestEncodeLPCParametersMode660(t *testing.T) {
 	enc := newPreparedEncoder(t, Mode660)
 	params := make([]int16, mustParameterCount(t, Mode660))
 
-	_, quant, err := enc.encodeLPCParameters(params)
+	lpc, err := enc.encodeLPCParameters(params)
 
 	if err != nil {
 		t.Fatalf("encodeLPCParameters() error = %v", err)
@@ -14,8 +14,8 @@ func TestEncodeLPCParametersMode660(t *testing.T) {
 	if params[0] != 1 {
 		t.Fatalf("vad flag = %d, want 1", params[0])
 	}
-	if quant.indexCount != 5 {
-		t.Fatalf("indexCount = %d, want 5", quant.indexCount)
+	if lpc.quantized.indexCount != 5 {
+		t.Fatalf("indexCount = %d, want 5", lpc.quantized.indexCount)
 	}
 	if params[3] >= 1<<14 {
 		t.Fatalf("packed 6.60 ISF split index = %d, want 14-bit value", params[3])
@@ -34,13 +34,13 @@ func TestEncodeLPCParametersMode885(t *testing.T) {
 	enc := newPreparedEncoder(t, Mode885)
 	params := make([]int16, mustParameterCount(t, Mode885))
 
-	_, quant, err := enc.encodeLPCParameters(params)
+	lpc, err := enc.encodeLPCParameters(params)
 
 	if err != nil {
 		t.Fatalf("encodeLPCParameters() error = %v", err)
 	}
-	if quant.indexCount != 7 {
-		t.Fatalf("indexCount = %d, want 7", quant.indexCount)
+	if lpc.quantized.indexCount != 7 {
+		t.Fatalf("indexCount = %d, want 7", lpc.quantized.indexCount)
 	}
 	if _, err := (Params{Mode: Mode885, Values: params}).Pack(nil); err != nil {
 		t.Fatalf("Params.Pack() error = %v", err)
@@ -68,7 +68,7 @@ func TestEncodeLPCParametersRejectsShortBufferWithoutChangingState(t *testing.T)
 			isfBefore := enc.isfQuant
 			pitchClipBefore := enc.pitchClip
 
-			if _, _, err := enc.encodeLPCParameters(make([]int16, tt.size)); err == nil {
+			if _, err := enc.encodeLPCParameters(make([]int16, tt.size)); err == nil {
 				t.Fatal("encodeLPCParameters() error = nil")
 			}
 			if enc.lpc != lpcBefore || enc.isfQuant != isfBefore || enc.pitchClip != pitchClipBefore {
@@ -88,9 +88,7 @@ func newPreparedEncoder(t *testing.T, mode Mode) *Encoder {
 	for i := range pcm {
 		pcm[i] = int16((i%97 - 48) * 96)
 	}
-	if _, err := enc.prepareFrame(pcm[:]); err != nil {
-		t.Fatalf("prepareFrame() error = %v", err)
-	}
+	enc.prepareFrame(&pcm)
 	return enc
 }
 

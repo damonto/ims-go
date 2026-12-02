@@ -20,15 +20,10 @@ type encoderSubframePitch struct {
 	target2      [subframeSamples]int16
 	impulse      [subframeSamples]int16
 	codeTarget   [subframeSamples]int16
-	codeImpulse  [subframeSamples]int16
 	code         [subframeSamples]int16
 	codeFiltered [subframeSamples]int16
-	codeIndex    int16
-	codeIndices  [8]int16
 	gainIndex    int16
 	gainCode     int32
-	gainBits     int16
-	quantGain    int16
 	hfGainIndex  int16
 	filtered     [subframeSamples]int16
 }
@@ -74,13 +69,12 @@ func (c encoderSubframeContext) quantLPC() []int16 {
 }
 
 type analyzedSubframePitch struct {
+	subframe encoderSubframePitch
 	lagState pitchLagState
 	clipGain bool
 }
 
 type highBandCorrection struct {
-	sf          *encoderSubframePitch
-	gainIndex   int
 	active      bool
 	adaptiveExc [subframeSamples]int16
 	voiceFactor int16
@@ -94,7 +88,7 @@ func (e *Encoder) analyzePitchSubframes(analysis encoderAnalysis, params []int16
 	if err != nil {
 		return out, fmt.Errorf("analyze AMR-WB subframes: %w", err)
 	}
-	lagState := initialPitchLagState(analysis.tOp)
+	lagState := initialPitchLagState(analysis.openLoop.first)
 	for subframe := range 4 {
 		ctx := encoderSubframeContext{
 			analysis:   &analysis,
@@ -102,64 +96,60 @@ func (e *Encoder) analyzePitchSubframes(analysis encoderAnalysis, params []int16
 			excitation: out.excitation[:],
 			subframe:   subframe,
 		}
-		sf := &out.subframes[subframe]
-
-		if err := e.prepareSubframeTarget(ctx, sf); err != nil {
+		target, err := e.prepareSubframeTarget(ctx)
+		if err != nil {
 			return out, fmt.Errorf("analyze AMR-WB subframe %d target: %w", subframe, err)
 		}
-		pitch, err := e.analyzeSubframePitch(ctx, sf, lagState, params)
+		pitch, err := e.analyzeSubframePitch(ctx, target, lagState, params)
 		if err != nil {
 			return out, fmt.Errorf("analyze AMR-WB subframe %d pitch: %w", subframe, err)
 		}
 		lagState = pitch.lagState
+		sf := &pitch.subframe
 
-		if err := e.searchSubframeCodebook(sf, params); err != nil {
+		fixed, err := e.searchSubframeCodebook(sf, params)
+		if err != nil {
 			return out, fmt.Errorf("analyze AMR-WB subframe %d codebook: %w", subframe, err)
 		}
+		sf.code = fixed.code
+		sf.codeFiltered = fixed.filtered
 
-		gainIndex, err := e.quantizeSubframeGain(sf, pitch.clipGain, params)
+		gain, err := e.quantizeSubframeGain(sf, pitch.clipGain, params)
 		if err != nil {
 			return out, fmt.Errorf("analyze AMR-WB subframe %d gain: %w", subframe, err)
 		}
-		highBand := e.prepareHighBandCorrection(ctx, sf, gainIndex)
+		sf.gainIndex = gain.index
+		sf.gain = gain.pitch
+		sf.gainCode = gain.code
+		highBand := e.prepareHighBandCorrection(ctx, sf)
 
 		if err := e.updateSubframeFeedback(ctx, sf); err != nil {
 			return out, fmt.Errorf("analyze AMR-WB subframe %d feedback: %w", subframe, err)
 		}
-		if err := e.applyHighBandCorrection(ctx, highBand, params); err != nil {
+		sf.hfGainIndex, err = e.applyHighBandCorrection(ctx, sf, highBand, gain.parameter, params)
+		if err != nil {
 			return out, fmt.Errorf("analyze AMR-WB subframe %d high-band correction: %w", subframe, err)
 		}
+		out.subframes[subframe] = *sf
 	}
 	copy(e.oldExc[:], out.excitation[frameSamples12k8:frameSamples12k8+pitchMax+interpolationLen])
 	return out, nil
 }
 
-func (e *Encoder) quantizeSubframeGain(sf *encoderSubframePitch, clipGain bool, params []int16) (int, error) {
+func (e *Encoder) quantizeSubframeGain(sf *encoderSubframePitch, clipGain bool, params []int16) (encodedSubframeGain, error) {
 	gainIndex := gainParameterIndex(e.mode, sf.param)
 	if gainIndex < 0 || gainIndex >= len(params) {
-		return 0, fmt.Errorf("quantize subframe gain: parameter index %d outside buffer length %d", gainIndex, len(params))
+		return encodedSubframeGain{}, fmt.Errorf("quantize subframe gain: parameter index %d outside buffer length %d", gainIndex, len(params))
 	}
 	gain := e.gainQuant.quantize(e.mode, sf, clipGain)
 	params[gainIndex] = gain.index
-	sf.gainIndex = gain.index
-	sf.gain = gain.pitch
-	sf.gainCode = gain.code
-	sf.gainBits = gain.nbits
-	sf.quantGain = gain.codeTable
-	e.pitchClip.updateGain(e.mode, sf.gain)
-	return gainIndex, nil
+	gain.parameter = gainIndex
+	e.pitchClip.updateGain(e.mode, gain.pitch)
+	return gain, nil
 }
 
-func (e *Encoder) prepareHighBandCorrection(
-	ctx encoderSubframeContext,
-	sf *encoderSubframePitch,
-	gainIndex int,
-) highBandCorrection {
-	out := highBandCorrection{
-		sf:        sf,
-		gainIndex: gainIndex,
-		active:    e.mode == Mode2385,
-	}
+func (e *Encoder) prepareHighBandCorrection(ctx encoderSubframeContext, sf *encoderSubframePitch) highBandCorrection {
+	out := highBandCorrection{active: e.mode == Mode2385}
 	if !out.active {
 		return out
 	}
@@ -181,17 +171,18 @@ func (e *Encoder) prepareHighBandCorrection(
 
 func (e *Encoder) applyHighBandCorrection(
 	ctx encoderSubframeContext,
+	sf *encoderSubframePitch,
 	highBand highBandCorrection,
+	gainParameter int,
 	params []int16,
-) error {
+) (int16, error) {
 	if !highBand.active {
-		return nil
+		return 0, nil
 	}
-	hfIndex := highBandCorrectionParameterIndex(e.mode, highBand.gainIndex)
+	hfIndex := highBandCorrectionParameterIndex(e.mode, gainParameter)
 	if hfIndex < 0 || hfIndex >= len(params) {
-		return fmt.Errorf("apply high-band correction: parameter index %d outside buffer length %d", hfIndex, len(params))
+		return 0, fmt.Errorf("apply high-band correction: parameter index %d outside buffer length %d", hfIndex, len(params))
 	}
-	sf := highBand.sf
 	hfGainIndex, err := e.highBandCorrectionIndex(
 		ctx.quantLPC(),
 		highBand.adaptiveExc[:],
@@ -202,14 +193,20 @@ func (e *Encoder) applyHighBandCorrection(
 		ctx.subframe,
 	)
 	if err != nil {
-		return fmt.Errorf("apply high-band correction: %w", err)
+		return 0, fmt.Errorf("apply high-band correction: %w", err)
 	}
-	sf.hfGainIndex = hfGainIndex
-	params[hfIndex] = sf.hfGainIndex
-	return nil
+	params[hfIndex] = hfGainIndex
+	return hfGainIndex, nil
 }
 
-func (e *Encoder) prepareSubframeTarget(ctx encoderSubframeContext, sf *encoderSubframePitch) error {
+type subframeTarget struct {
+	signal  [subframeSamples]int16
+	code    [subframeSamples]int16
+	impulse [subframeSamples]int16
+}
+
+func (e *Encoder) prepareSubframeTarget(ctx encoderSubframeContext) (subframeTarget, error) {
+	var target subframeTarget
 	iSubframe := ctx.offset()
 	a := ctx.lpc()
 	aq := ctx.quantLPC()
@@ -218,7 +215,7 @@ func (e *Encoder) prepareSubframeTarget(ctx encoderSubframeContext, sf *encoderS
 		ctx.speech[iSubframe:iSubframe+lpcOrder+subframeSamples],
 		ctx.excitationSubframe(),
 	); err != nil {
-		return fmt.Errorf("prepare subframe target excitation: %w", err)
+		return subframeTarget{}, fmt.Errorf("prepare subframe target excitation: %w", err)
 	}
 
 	var residualError [lpcOrder + subframeSamples]int16
@@ -227,39 +224,37 @@ func (e *Encoder) prepareSubframeTarget(ctx encoderSubframeContext, sf *encoderS
 	}
 	synthesizedError, err := encoderSynthesisFilter(aq, ctx.excitationSubframe(), residualError[:lpcOrder], subframeSamples)
 	if err != nil {
-		return fmt.Errorf("prepare subframe target synthesis error: %w", err)
+		return subframeTarget{}, fmt.Errorf("prepare subframe target synthesis error: %w", err)
 	}
 	copy(residualError[lpcOrder:], synthesizedError.signal[:])
 
 	weightedA, err := weightLPC(a, encoderGamma1)
 	if err != nil {
-		return fmt.Errorf("prepare weighted subframe target: %w", err)
+		return subframeTarget{}, fmt.Errorf("prepare weighted subframe target: %w", err)
 	}
-	if err := encoderResidual(weightedA[:], residualError[:], sf.target[:]); err != nil {
-		return fmt.Errorf("prepare weighted subframe target: %w", err)
+	if err := encoderResidual(weightedA[:], residualError[:], target.signal[:]); err != nil {
+		return subframeTarget{}, fmt.Errorf("prepare weighted subframe target: %w", err)
 	}
-	e.memW0 = deemphasis2(sf.target[:], encoderTiltFac, e.memW0)
-	sf.codeTarget, err = innovationSearchTarget(
+	e.memW0 = deemphasis2(target.signal[:], encoderTiltFac, e.memW0)
+	target.code, err = innovationSearchTarget(
 		aq,
 		weightedA[:],
-		sf.target[:],
+		target.signal[:],
 		ctx.excitationSubframe(),
 	)
 	if err != nil {
-		return fmt.Errorf("prepare subframe innovation target: %w", err)
+		return subframeTarget{}, fmt.Errorf("prepare subframe innovation target: %w", err)
 	}
-	sf.impulse, err = impulseResponse(a, aq)
+	target.impulse, err = impulseResponse(a, aq)
 	if err != nil {
-		return fmt.Errorf("prepare subframe impulse response: %w", err)
+		return subframeTarget{}, fmt.Errorf("prepare subframe impulse response: %w", err)
 	}
-	copy(sf.codeImpulse[:], sf.impulse[:])
-	scaleSignalRound(sf.codeImpulse[:], -2)
-	return nil
+	return target, nil
 }
 
 func (e *Encoder) analyzeSubframePitch(
 	ctx encoderSubframeContext,
-	sf *encoderSubframePitch,
+	target subframeTarget,
 	lagState pitchLagState,
 	params []int16,
 ) (analyzedSubframePitch, error) {
@@ -276,38 +271,39 @@ func (e *Encoder) analyzeSubframePitch(
 		}
 	}
 
-	var hSearch [subframeSamples]int16
-	copy(hSearch[:], sf.impulse[:])
+	sf := &out.subframe
+	sf.target = target.signal
+	sf.impulse = target.impulse
+	hSearch := target.impulse
 	scaleSignalRound(sf.target[:], ctx.analysis.weighted.shift)
 	scaleSignalRound(hSearch[:], ctx.analysis.weighted.shift+1)
 
-	pitFlag, searchState := subframePitchSearchState(e.mode, ctx.subframe, ctx.analysis.tOp2, lagState)
+	pitFlag, searchState := subframePitchSearchState(e.mode, ctx.subframe, ctx.analysis.openLoop.second, lagState)
 	t0Frac2, t0Frac1 := pitchMin, pitchFrac1At8Bits
 	if e.mode > Mode885 {
 		t0Frac2, t0Frac1 = pitchFrac2, pitchFrac1At9Bits
 	}
-	t0, t0Frac, err := pitchFR4(
-		ctx.excitation,
-		ctx.excitationOffset(),
-		sf.target[:],
-		hSearch[:],
-		searchState.t0Min,
-		searchState.t0Max,
-		pitFlag,
-		t0Frac2,
-		t0Frac1,
-	)
+	lag, err := pitchFR4(pitchSearchInput{
+		excitation: ctx.excitation,
+		offset:     ctx.excitationOffset(),
+		target:     sf.target[:],
+		impulse:    hSearch[:],
+		bounds:     searchState,
+		pitFlag:    pitFlag,
+		halfStepAt: t0Frac2,
+		fullStepAt: t0Frac1,
+	})
 	if err != nil {
 		return out, fmt.Errorf("analyze subframe pitch: %w", err)
 	}
 	pitchParam := encodeSubframePitchLag(subframePitchLagInput{
-		mode: e.mode, subframe: ctx.subframe, openLoop: ctx.analysis.tOp2,
-		lag: t0, fraction: t0Frac, state: lagState,
+		mode: e.mode, subframe: ctx.subframe, openLoop: ctx.analysis.openLoop.second,
+		lag: lag.samples, fraction: lag.fraction, state: lagState,
 	})
 	out.lagState = pitchParam.state
 	params[paramIndex] = pitchParam.index
 
-	predictAdaptiveCodebook(ctx.excitation, ctx.excitationOffset(), t0, t0Frac, subframeSamples+1)
+	predictAdaptiveCodebook(ctx.excitation, ctx.excitationOffset(), lag.samples, lag.fraction, subframeSamples+1)
 	out.clipGain = e.pitchClip.clip(e.mode)
 	pitch, err := selectPitchPrediction(
 		e.mode,
@@ -324,7 +320,7 @@ func (e *Encoder) analyzeSubframePitch(
 	}
 	copy(ctx.excitation[ctx.excitationOffset():], pitch.excitation[:])
 	sf.codeTarget, err = updateTarget(
-		sf.codeTarget[:],
+		target.code[:],
 		ctx.excitationSubframe(),
 		pitch.gain,
 	)
@@ -336,8 +332,8 @@ func (e *Encoder) analyzeSubframePitch(
 	copy(sf.codeFiltered[:], pitch.codeSeed[:])
 	copy(sf.target2[:], pitch.target2[:])
 	copy(sf.gCoeff[:], pitch.gCoeff[:])
-	sf.t0 = t0
-	sf.t0Frac = t0Frac
+	sf.t0 = lag.samples
+	sf.t0Frac = lag.fraction
 	sf.index = pitchParam.index
 	sf.param = paramIndex
 	sf.gain = pitch.gain
@@ -345,58 +341,6 @@ func (e *Encoder) analyzeSubframePitch(
 	sf.pitFlag = pitchParam.pitFlag
 	sf.qxn = e.preprocess.qOld + ctx.analysis.weighted.shift
 	return out, nil
-}
-
-func (e *Encoder) searchSubframeCodebook(sf *encoderSubframePitch, params []int16) error {
-	codeIndex := sf.param + 2
-	codeIndexCount := 4
-	if e.mode <= Mode885 {
-		codeIndex = sf.param + 1
-	}
-	switch e.mode {
-	case Mode660:
-		codeIndexCount = 1
-	case Mode885, Mode1265, Mode1425, Mode1585:
-	case Mode1825, Mode1985, Mode2305, Mode2385:
-		codeIndexCount = 8
-	default:
-		return fmt.Errorf("search subframe codebook: invalid mode %d", e.mode)
-	}
-	if codeIndex < 0 || codeIndex+codeIndexCount > len(params) {
-		return fmt.Errorf("search subframe codebook: parameter range %d:%d outside buffer length %d", codeIndex, codeIndex+codeIndexCount, len(params))
-	}
-
-	var err error
-	switch e.mode {
-	case Mode660:
-		err = e.searchMode660Codebook(sf)
-	case Mode885:
-		err = e.searchMode885Codebook(sf)
-	case Mode1265:
-		err = e.searchMode1265Codebook(sf)
-	case Mode1425:
-		err = e.searchMode1425Codebook(sf)
-	case Mode1585:
-		err = e.searchMode1585Codebook(sf)
-	case Mode1825:
-		err = e.searchMode1825Codebook(sf)
-	case Mode1985:
-		err = e.searchMode1985Codebook(sf)
-	case Mode2305:
-		err = e.searchMode2305Codebook(sf)
-	case Mode2385:
-		err = e.searchMode2385Codebook(sf)
-	}
-	if err != nil {
-		return fmt.Errorf("search subframe codebook: %w", err)
-	}
-
-	if codeIndexCount == 1 {
-		params[codeIndex] = sf.codeIndex
-		return nil
-	}
-	copy(params[codeIndex:codeIndex+codeIndexCount], sf.codeIndices[:codeIndexCount])
-	return nil
 }
 
 func pitchParameterIndex(mode Mode, subframe int) int {

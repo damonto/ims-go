@@ -18,8 +18,8 @@ func TestEncoderLevinsonStableCorrelation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encoderAutocorrelation() error = %v", err)
 	}
-	rh, rl := encoderLagWindow(corr.rh, corr.rl)
-	got, err := state.levinson(rh[:], rl[:])
+	corr = corr.windowed()
+	got, err := state.levinson(corr.rh[:], corr.rl[:])
 	if err != nil {
 		t.Fatalf("levinson() error = %v", err)
 	}

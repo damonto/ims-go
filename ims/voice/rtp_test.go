@@ -526,19 +526,19 @@ func TestAMRWBPayloadRoundTrip(t *testing.T) {
 
 func TestAMRPayloadUsesNegotiatedFormat(t *testing.T) {
 	tests := []struct {
-		name       string
-		media      NegotiatedMedia
-		wantLength int
+		name  string
+		media NegotiatedMedia
+		want  []byte
 	}{
 		{
-			name:       "bandwidth efficient",
-			media:      NegotiatedMedia{AudioFormat: AudioFormat{Codec: CodecAMRWB, PayloadType: 104}},
-			wantLength: 7,
+			name:  "bandwidth efficient",
+			media: NegotiatedMedia{AudioFormat: AudioFormat{Codec: " amrwb ", PayloadType: 104}},
+			want:  []byte{0xfc, 0xde, 0x11, 0x22, 0x33, 0x44, 0x55},
 		},
 		{
-			name:       "octet aligned",
-			media:      NegotiatedMedia{AudioFormat: AudioFormat{Codec: CodecAMRWB, PayloadType: 104, OctetAlign: true}},
-			wantLength: 8,
+			name:  "octet aligned",
+			media: NegotiatedMedia{AudioFormat: AudioFormat{Codec: CodecAMRWB, PayloadType: 104, OctetAlign: true}},
+			want:  []byte{0xf0, 0xcc, 0x78, 0x11, 0x22, 0x33, 0x44, 0x55},
 		},
 	}
 
@@ -553,8 +553,8 @@ func TestAMRPayloadUsesNegotiatedFormat(t *testing.T) {
 			if err != nil {
 				t.Fatalf("AMRPayloadCodec.Marshal() error = %v", err)
 			}
-			if len(wire) != tt.wantLength {
-				t.Fatalf("payload length = %d, want %d", len(wire), tt.wantLength)
+			if !bytes.Equal(wire, tt.want) {
+				t.Fatalf("payload = %x, want %x", wire, tt.want)
 			}
 			got, err := codec.Unmarshal(wire)
 			if err != nil {
@@ -562,6 +562,11 @@ func TestAMRPayloadUsesNegotiatedFormat(t *testing.T) {
 			}
 			if len(got.Frames) != len(frames) {
 				t.Fatalf("frames = %d, want %d", len(got.Frames), len(frames))
+			}
+			for n := range len(wire) {
+				if _, err := codec.Unmarshal(wire[:n]); err == nil {
+					t.Fatalf("AMRPayloadCodec.Unmarshal(%x) succeeded for truncated payload", wire[:n])
+				}
 			}
 		})
 	}
@@ -626,24 +631,39 @@ func TestAMRPayloadCodecRoundTrip(t *testing.T) {
 }
 
 func TestAMRPayloadCodecAppend(t *testing.T) {
-	codec := AMRPayloadCodec{Media: NegotiatedMedia{AudioFormat: AudioFormat{Codec: CodecAMRWB, OctetAlign: true}}}
 	payload := AMRPayload{
 		CMR: AMRNoModeRequest,
 		Frames: []AMRFrame{
 			{FrameType: 9, Quality: true, Data: []byte{0x22, 0x33, 0x44, 0x55, 0x66}},
 		},
 	}
-	got, err := codec.Append([]byte{0xaa, 0xbb}, payload)
-	if err != nil {
-		t.Fatalf("AMRPayloadCodec.Append() error = %v", err)
-	}
-	wire, err := codec.Marshal(payload)
-	if err != nil {
-		t.Fatalf("AMRPayloadCodec.Marshal() error = %v", err)
-	}
-	want := append([]byte{0xaa, 0xbb}, wire...)
-	if !bytes.Equal(got, want) {
-		t.Fatalf("AMRPayloadCodec.Append() = %x, want %x", got, want)
+	for _, tt := range []struct {
+		name       string
+		octetAlign bool
+	}{
+		{name: "bandwidth efficient"},
+		{name: "octet aligned", octetAlign: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			codec := AMRPayloadCodec{Media: NegotiatedMedia{AudioFormat: AudioFormat{Codec: CodecAMRWB, OctetAlign: tt.octetAlign}}}
+			wire, err := codec.Marshal(payload)
+			if err != nil {
+				t.Fatalf("AMRPayloadCodec.Marshal() error = %v", err)
+			}
+			want := append([]byte{0xaa, 0xbb}, wire...)
+			dst := make([]byte, 2, len(want))
+			copy(dst, want[:2])
+			got, err := codec.Append(dst, payload)
+			if err != nil {
+				t.Fatalf("AMRPayloadCodec.Append() error = %v", err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("AMRPayloadCodec.Append() = %x, want %x", got, want)
+			}
+			if &got[0] != &dst[0] {
+				t.Fatal("AMRPayloadCodec.Append() did not reuse destination capacity")
+			}
+		})
 	}
 }
 

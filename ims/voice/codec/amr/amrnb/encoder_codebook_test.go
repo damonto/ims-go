@@ -47,19 +47,14 @@ func TestAddPitchSharpness(t *testing.T) {
 }
 
 func TestSetSignConvertsCorrelationToMagnitudeAndSign(t *testing.T) {
-	dn := make([]int16, subframeSamples)
-	dn[0] = -120
-	dn[1] = 80
-	sign := make([]int16, subframeSamples)
-	dn2 := make([]int16, subframeSamples)
+	search := lowRateSearch{dn: [subframeSamples]int16{-120, 80}}
+	search.setSigns(8)
 
-	setSign(dn, sign, dn2, 8)
-
-	if dn[0] != 120 || sign[0] != -32767 {
-		t.Fatalf("negative correlation = %d/%d, want magnitude/sign 120/-32767", dn[0], sign[0])
+	if search.dn[0] != 120 || search.sign[0] != -32767 {
+		t.Fatalf("negative correlation = %d/%d, want magnitude/sign 120/-32767", search.dn[0], search.sign[0])
 	}
-	if dn[1] != 80 || sign[1] != 32767 {
-		t.Fatalf("positive correlation = %d/%d, want magnitude/sign 80/32767", dn[1], sign[1])
+	if search.dn[1] != 80 || search.sign[1] != 32767 {
+		t.Fatalf("positive correlation = %d/%d, want magnitude/sign 80/32767", search.dn[1], search.sign[1])
 	}
 }
 
@@ -72,10 +67,8 @@ func TestBuildCode2i40RoundTripsThroughDecoder(t *testing.T) {
 	dnSign[17] = -32767
 	h := make([]int16, subframeSamples)
 	h[0] = 4096
-	code := make([]int16, subframeSamples)
-	y := make([]int16, subframeSamples)
 
-	got := buildCode2i40(0, codvec, dnSign, code, h, y)
+	got := buildCode2i40(0, codvec, dnSign, h)
 
 	decoded := decode2I40At9Bits(0, got.sign, got.index)
 	if decoded[10] != 8191 || decoded[17] != -8192 {
@@ -84,8 +77,8 @@ func TestBuildCode2i40RoundTripsThroughDecoder(t *testing.T) {
 	if got.sign != 1 {
 		t.Fatalf("sign index = %d, want first pulse positive only", got.sign)
 	}
-	if y[10] == 0 || y[17] == 0 {
-		t.Fatalf("filtered code missing pulse response y[10]=%d y[17]=%d", y[10], y[17])
+	if got.y2[10] == 0 || got.y2[17] == 0 {
+		t.Fatalf("filtered code missing pulse response y2[10]=%d y2[17]=%d", got.y2[10], got.y2[17])
 	}
 }
 
@@ -95,20 +88,18 @@ func TestCode2i409BitsSelectsStrongTargetPulses(t *testing.T) {
 	x[17] = -2800
 	h := make([]int16, subframeSamples)
 	h[0] = 4096
-	code := make([]int16, subframeSamples)
-	y := make([]int16, subframeSamples)
 
-	got := code2I40At9Bits(0, x, h, subframeSamples, 0, code, y)
+	got := code2I40At9Bits(0, x, h, subframeSamples, 0)
 
 	decoded := decode2I40At9Bits(0, got.sign, got.index)
 	if decoded[10] != 8191 || decoded[17] != -8192 {
 		t.Fatalf("decoded pulses = %d/%d, want target pulse positions", decoded[10], decoded[17])
 	}
-	if code[10] != 8191 || code[17] != -8192 {
-		t.Fatalf("code pulses = %d/%d, want target pulse positions", code[10], code[17])
+	if got.code[10] != 8191 || got.code[17] != -8192 {
+		t.Fatalf("code pulses = %d/%d, want target pulse positions", got.code[10], got.code[17])
 	}
-	if y[10] == 0 || y[17] == 0 {
-		t.Fatalf("filtered code missing pulse response y[10]=%d y[17]=%d", y[10], y[17])
+	if got.y2[10] == 0 || got.y2[17] == 0 {
+		t.Fatalf("filtered code missing pulse response y2[10]=%d y2[17]=%d", got.y2[10], got.y2[17])
 	}
 }
 
@@ -121,10 +112,8 @@ func TestBuildCode2I40At11BitsRoundTripsThroughDecoder(t *testing.T) {
 	dnSign[22] = -32767
 	h := make([]int16, subframeSamples)
 	h[0] = 4096
-	code := make([]int16, subframeSamples)
-	y := make([]int16, subframeSamples)
 
-	got := buildCode2I40At11Bits(codvec, dnSign, code, h, y)
+	got := buildCode2I40At11Bits(codvec, dnSign, h)
 
 	decoded := decode2I40At11Bits(got.sign, got.index)
 	if decoded[11] != 8191 || decoded[22] != -8192 {
@@ -133,8 +122,8 @@ func TestBuildCode2I40At11BitsRoundTripsThroughDecoder(t *testing.T) {
 	if got.sign != 1 {
 		t.Fatalf("sign index = %d, want first pulse positive only", got.sign)
 	}
-	if y[11] == 0 || y[22] == 0 {
-		t.Fatalf("filtered code missing pulse response y[11]=%d y[22]=%d", y[11], y[22])
+	if got.y2[11] == 0 || got.y2[22] == 0 {
+		t.Fatalf("filtered code missing pulse response y2[11]=%d y2[22]=%d", got.y2[11], got.y2[22])
 	}
 }
 
@@ -144,20 +133,18 @@ func TestCode2i4011BitsSelectsStrongTargetPulses(t *testing.T) {
 	x[22] = -2800
 	h := make([]int16, subframeSamples)
 	h[0] = 4096
-	code := make([]int16, subframeSamples)
-	y := make([]int16, subframeSamples)
 
-	got := code2I40At11Bits(x, h, subframeSamples, 0, code, y)
+	got := code2I40At11Bits(x, h, subframeSamples, 0)
 
 	decoded := decode2I40At11Bits(got.sign, got.index)
 	if decoded[11] != 8191 || decoded[22] != -8192 {
 		t.Fatalf("decoded pulses = %d/%d, want target pulse positions", decoded[11], decoded[22])
 	}
-	if code[11] != 8191 || code[22] != -8192 {
-		t.Fatalf("code pulses = %d/%d, want target pulse positions", code[11], code[22])
+	if got.code[11] != 8191 || got.code[22] != -8192 {
+		t.Fatalf("code pulses = %d/%d, want target pulse positions", got.code[11], got.code[22])
 	}
-	if y[11] == 0 || y[22] == 0 {
-		t.Fatalf("filtered code missing pulse response y[11]=%d y[22]=%d", y[11], y[22])
+	if got.y2[11] == 0 || got.y2[22] == 0 {
+		t.Fatalf("filtered code missing pulse response y2[11]=%d y2[22]=%d", got.y2[11], got.y2[22])
 	}
 }
 
@@ -170,10 +157,8 @@ func TestBuildCode3i40RoundTripsThroughDecoder(t *testing.T) {
 	dnSign[16] = -32767
 	h := make([]int16, subframeSamples)
 	h[0] = 4096
-	code := make([]int16, subframeSamples)
-	y := make([]int16, subframeSamples)
 
-	got := buildCode3i40(codvec, dnSign, code, h, y)
+	got := buildCode3i40(codvec, dnSign, h)
 
 	decoded := decode3I40At14Bits(got.sign, got.index)
 	if decoded[10] != 8191 || decoded[16] != -8192 || decoded[22] != 8191 {
@@ -187,8 +172,8 @@ func TestBuildCode3i40RoundTripsThroughDecoder(t *testing.T) {
 	if got.sign != 5 {
 		t.Fatalf("sign index = %d, want tracks 0 and 2 positive", got.sign)
 	}
-	if y[10] == 0 || y[16] == 0 || y[22] == 0 {
-		t.Fatalf("filtered code missing pulse response y[10]=%d y[16]=%d y[22]=%d", y[10], y[16], y[22])
+	if got.y2[10] == 0 || got.y2[16] == 0 || got.y2[22] == 0 {
+		t.Fatalf("filtered code missing pulse response y2[10]=%d y2[16]=%d y2[22]=%d", got.y2[10], got.y2[16], got.y2[22])
 	}
 }
 
@@ -199,10 +184,8 @@ func TestCode3i4014BitsSelectsStrongTargetPulses(t *testing.T) {
 	x[22] = 2800
 	h := make([]int16, subframeSamples)
 	h[0] = 4096
-	code := make([]int16, subframeSamples)
-	y := make([]int16, subframeSamples)
 
-	got := code3I40At14Bits(x, h, subframeSamples, 0, code, y)
+	got := code3I40At14Bits(x, h, subframeSamples, 0)
 
 	decoded := decode3I40At14Bits(got.sign, got.index)
 	if decoded[10] != 8191 || decoded[16] != -8192 || decoded[22] != 8191 {
@@ -213,11 +196,11 @@ func TestCode3i4014BitsSelectsStrongTargetPulses(t *testing.T) {
 			decoded[22],
 		)
 	}
-	if code[10] != 8191 || code[16] != -8192 || code[22] != 8191 {
-		t.Fatalf("code pulses = %d/%d/%d, want target pulse positions", code[10], code[16], code[22])
+	if got.code[10] != 8191 || got.code[16] != -8192 || got.code[22] != 8191 {
+		t.Fatalf("code pulses = %d/%d/%d, want target pulse positions", got.code[10], got.code[16], got.code[22])
 	}
-	if y[10] == 0 || y[16] == 0 || y[22] == 0 {
-		t.Fatalf("filtered code missing pulse response y[10]=%d y[16]=%d y[22]=%d", y[10], y[16], y[22])
+	if got.y2[10] == 0 || got.y2[16] == 0 || got.y2[22] == 0 {
+		t.Fatalf("filtered code missing pulse response y2[10]=%d y2[16]=%d y2[22]=%d", got.y2[10], got.y2[16], got.y2[22])
 	}
 }
 
@@ -230,10 +213,8 @@ func TestBuildCode4i40RoundTripsThroughDecoder(t *testing.T) {
 	dnSign[16] = -32767
 	h := make([]int16, subframeSamples)
 	h[0] = 4096
-	code := make([]int16, subframeSamples)
-	y := make([]int16, subframeSamples)
 
-	got := buildCode4i40(codvec, dnSign, code, h, y)
+	got := buildCode4i40(codvec, dnSign, h)
 
 	decoded := decode4I40At17Bits(got.sign, got.index)
 	if decoded[10] != 8191 || decoded[16] != -8192 || decoded[22] != 8191 || decoded[33] != 8191 {
@@ -248,13 +229,13 @@ func TestBuildCode4i40RoundTripsThroughDecoder(t *testing.T) {
 	if got.sign != 13 {
 		t.Fatalf("sign index = %d, want tracks 0, 2 and 3 positive", got.sign)
 	}
-	if y[10] == 0 || y[16] == 0 || y[22] == 0 || y[33] == 0 {
+	if got.y2[10] == 0 || got.y2[16] == 0 || got.y2[22] == 0 || got.y2[33] == 0 {
 		t.Fatalf(
-			"filtered code missing pulse response y[10]=%d y[16]=%d y[22]=%d y[33]=%d",
-			y[10],
-			y[16],
-			y[22],
-			y[33],
+			"filtered code missing pulse response y2[10]=%d y2[16]=%d y2[22]=%d y2[33]=%d",
+			got.y2[10],
+			got.y2[16],
+			got.y2[22],
+			got.y2[33],
 		)
 	}
 }
@@ -267,10 +248,8 @@ func TestCode4i4017BitsSelectsStrongTargetPulses(t *testing.T) {
 	x[33] = 2800
 	h := make([]int16, subframeSamples)
 	h[0] = 4096
-	code := make([]int16, subframeSamples)
-	y := make([]int16, subframeSamples)
 
-	got := code4I40At17Bits(x, h, subframeSamples, 0, code, y)
+	got := code4I40At17Bits(x, h, subframeSamples, 0)
 
 	decoded := decode4I40At17Bits(got.sign, got.index)
 	if decoded[10] != 8191 || decoded[16] != -8192 || decoded[22] != 8191 || decoded[33] != 8191 {
@@ -282,16 +261,16 @@ func TestCode4i4017BitsSelectsStrongTargetPulses(t *testing.T) {
 			decoded[33],
 		)
 	}
-	if code[10] != 8191 || code[16] != -8192 || code[22] != 8191 || code[33] != 8191 {
-		t.Fatalf("code pulses = %d/%d/%d/%d, want target pulse positions", code[10], code[16], code[22], code[33])
+	if got.code[10] != 8191 || got.code[16] != -8192 || got.code[22] != 8191 || got.code[33] != 8191 {
+		t.Fatalf("code pulses = %d/%d/%d/%d, want target pulse positions", got.code[10], got.code[16], got.code[22], got.code[33])
 	}
-	if y[10] == 0 || y[16] == 0 || y[22] == 0 || y[33] == 0 {
+	if got.y2[10] == 0 || got.y2[16] == 0 || got.y2[22] == 0 || got.y2[33] == 0 {
 		t.Fatalf(
-			"filtered code missing pulse response y[10]=%d y[16]=%d y[22]=%d y[33]=%d",
-			y[10],
-			y[16],
-			y[22],
-			y[33],
+			"filtered code missing pulse response y2[10]=%d y2[16]=%d y2[22]=%d y2[33]=%d",
+			got.y2[10],
+			got.y2[16],
+			got.y2[22],
+			got.y2[33],
 		)
 	}
 }
@@ -306,19 +285,17 @@ func TestBuildCode8i40RoundTripsThroughDecoder(t *testing.T) {
 	dnSign[14] = -32767
 	h := make([]int16, subframeSamples)
 	h[0] = 4096
-	code := make([]int16, subframeSamples)
-	y := make([]int16, subframeSamples)
 
-	got := buildCode8i40(codvec, dnSign, code, h, y)
+	got := buildCode8i40(codvec, dnSign, h)
 
-	decoded := decode8I40At31Bits(got.params[:])
-	for i := range code {
-		if decoded[i] != code[i] {
-			t.Fatalf("decoded[%d] = %d, want %d", i, decoded[i], code[i])
+	decoded := decode8I40At31Bits(got.params[:got.paramCount])
+	for i := range got.code {
+		if decoded[i] != got.code[i] {
+			t.Fatalf("decoded[%d] = %d, want %d", i, decoded[i], got.code[i])
 		}
 	}
-	if y[0] == 0 || y[14] == 0 {
-		t.Fatalf("filtered code missing pulse response y[0]=%d y[14]=%d", y[0], y[14])
+	if got.y2[0] == 0 || got.y2[14] == 0 {
+		t.Fatalf("filtered code missing pulse response y2[0]=%d y2[14]=%d", got.y2[0], got.y2[14])
 	}
 }
 
@@ -344,21 +321,19 @@ func TestCode8i4031BitsSelectsStrongTargetPulses(t *testing.T) {
 	}
 	h := make([]int16, subframeSamples)
 	h[0] = 4096
-	code := make([]int16, subframeSamples)
-	y := make([]int16, subframeSamples)
 
-	got := code8I40At31Bits(x, cn, h, code, y)
+	got := code8I40At31Bits(x, cn, h)
 
-	decoded := decode8I40At31Bits(got.params[:])
+	decoded := decode8I40At31Bits(got.params[:got.paramCount])
 	for _, target := range targets {
 		if decoded[target.pos] == 0 {
 			t.Fatalf("decoded[%d] = 0, want selected target pulse", target.pos)
 		}
 	}
-	if allZero(code) {
+	if allZero(got.code[:]) {
 		t.Fatal("code vector is all zero")
 	}
-	if allZero(y) {
+	if allZero(got.y2[:]) {
 		t.Fatal("filtered code vector is all zero")
 	}
 }
@@ -373,19 +348,17 @@ func TestBuildCode10i40RoundTripsThroughDecoder(t *testing.T) {
 	dnSign[17] = -32767
 	h := make([]int16, subframeSamples)
 	h[0] = 4096
-	code := make([]int16, subframeSamples)
-	y := make([]int16, subframeSamples)
 
-	got := buildCode10i40(codvec, dnSign, code, h, y)
+	got := buildCode10i40(codvec, dnSign, h)
 
-	decoded := decode10I40At35Bits(got.params[:])
-	for i := range code {
-		if decoded[i] != code[i] {
-			t.Fatalf("decoded[%d] = %d, want %d", i, decoded[i], code[i])
+	decoded := decode10I40At35Bits(got.params[:got.paramCount])
+	for i := range got.code {
+		if decoded[i] != got.code[i] {
+			t.Fatalf("decoded[%d] = %d, want %d", i, decoded[i], got.code[i])
 		}
 	}
-	if y[0] == 0 || y[24] == 0 {
-		t.Fatalf("filtered code missing pulse response y[0]=%d y[24]=%d", y[0], y[24])
+	if got.y2[0] == 0 || got.y2[24] == 0 {
+		t.Fatalf("filtered code missing pulse response y2[0]=%d y2[24]=%d", got.y2[0], got.y2[24])
 	}
 }
 
@@ -413,21 +386,19 @@ func TestCode10i4035BitsSelectsStrongTargetPulses(t *testing.T) {
 	}
 	h := make([]int16, subframeSamples)
 	h[0] = 4096
-	code := make([]int16, subframeSamples)
-	y := make([]int16, subframeSamples)
 
-	got := code10I40At35Bits(x, cn, h, code, y)
+	got := code10I40At35Bits(x, cn, h)
 
-	decoded := decode10I40At35Bits(got.params[:])
+	decoded := decode10I40At35Bits(got.params[:got.paramCount])
 	for _, target := range targets {
 		if decoded[target.pos] == 0 {
 			t.Fatalf("decoded[%d] = 0, want selected target pulse", target.pos)
 		}
 	}
-	if allZero(code) {
+	if allZero(got.code[:]) {
 		t.Fatal("code vector is all zero")
 	}
-	if allZero(y) {
+	if allZero(got.y2[:]) {
 		t.Fatal("filtered code vector is all zero")
 	}
 }

@@ -88,11 +88,13 @@ func (s *postFilterState) process(mode Mode, speech []int16, az [azFrameCount]in
 			return [FrameSamples]int16{}, err
 		}
 
-		residual(ap3[:], s.synthBuf[subframe:], s.residual2[:])
+		s.residual2 = residual(ap3[:], s.synthBuf[subframe:])
 		tilt := postFilterTilt(ap3[:], ap4[:])
 		s.preemphMem = preemphasis(s.residual2[:], tilt, s.preemphMem)
 		out := filtered[subframe : subframe+subframeSamples]
-		s.memSyn = synthesisFilter(ap4[:], s.residual2[:], out, s.memSyn[:])
+		synthesized := synthesisFilter(ap4[:], s.residual2[:], s.memSyn[:])
+		s.memSyn = synthesized.memory
+		copy(out, synthesized.signal[:])
 		s.agc(
 			s.synthBuf[lpcOrder+subframe:lpcOrder+subframe+subframeSamples],
 			out,
@@ -125,7 +127,8 @@ func weightLPC(a []int16, factor []int16) ([lpcCoeffCount]int16, error) {
 func postFilterTilt(ap3 []int16, ap4 []int16) int16 {
 	var h [postFilterImpulseLen]int16
 	copy(h[:], ap3)
-	synthesisFilter(ap4, h[:], h[:], h[lpcOrder+1:])
+	filtered := synthesisFilter(ap4, h[:], h[lpcOrder+1:])
+	copy(h[:], filtered.signal[:])
 
 	corr0 := int32(0)
 	for _, sample := range h {

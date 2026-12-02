@@ -5,26 +5,26 @@ import "testing"
 func TestEncodeLag3FullSearchRoundTripFractional(t *testing.T) {
 	index := encodeLag3(40, 1, 0, 0, 0, false, false)
 
-	t0, frac := decodeLag3(index, 0, 0, 0, 0, false)
+	lag := decodeLag3(pitchLagInput{index: index})
 
 	if index != 63 {
 		t.Fatalf("index = %d, want 63", index)
 	}
-	if t0 != 40 || frac != 1 {
-		t.Fatalf("decodeLag3(%d) = %d/%d, want 40/1", index, t0, frac)
+	if lag.samples != 40 || lag.fraction != 1 {
+		t.Fatalf("decodeLag3(%d) = %d/%d, want 40/1", index, lag.samples, lag.fraction)
 	}
 }
 
 func TestEncodeLag3FullSearchRoundTripInteger(t *testing.T) {
 	index := encodeLag3(90, 0, 0, 0, 0, false, false)
 
-	t0, frac := decodeLag3(index, 0, 0, 0, 0, false)
+	lag := decodeLag3(pitchLagInput{index: index})
 
 	if index != 202 {
 		t.Fatalf("index = %d, want 202", index)
 	}
-	if t0 != 90 || frac != 0 {
-		t.Fatalf("decodeLag3(%d) = %d/%d, want 90/0", index, t0, frac)
+	if lag.samples != 90 || lag.fraction != 0 {
+		t.Fatalf("decodeLag3(%d) = %d/%d, want 90/0", index, lag.samples, lag.fraction)
 	}
 }
 
@@ -53,13 +53,13 @@ func TestEncodeLag3DeltaFlag4Branches(t *testing.T) {
 func TestEncodeLag6FullSearchRoundTrip(t *testing.T) {
 	index := encodeLag6(40, 2, 0, false)
 
-	t0, frac := decodeLag6(index, pitchMinMR122, pitchMax, 0, 0)
+	lag := decodeLag6(pitchLagInput{index: index, min: pitchMinMR122, max: pitchMax})
 
 	if index != 137 {
 		t.Fatalf("index = %d, want 137", index)
 	}
-	if t0 != 40 || frac != 2 {
-		t.Fatalf("decodeLag6(%d) = %d/%d, want 40/2", index, t0, frac)
+	if lag.samples != 40 || lag.fraction != 2 {
+		t.Fatalf("decodeLag6(%d) = %d/%d, want 40/2", index, lag.samples, lag.fraction)
 	}
 }
 

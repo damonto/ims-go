@@ -152,7 +152,12 @@ func scaleHighpassWeightedSpeechMemory(memory [9]int16, exp int16) [9]int16 {
 	return memory
 }
 
-func (e *Encoder) estimateOpenLoopPitch(weighted encoderWeightedSpeech) (int16, int16, error) {
+type openLoopPitch struct {
+	first  int16
+	second int16
+}
+
+func (e *Encoder) estimateOpenLoopPitch(weighted encoderWeightedSpeech) (openLoopPitch, error) {
 	var wsp [oldWspSamples + frameSamples12k8/2]int16
 	copy(wsp[:oldWspSamples], e.oldWsp[:])
 	copy(wsp[oldWspSamples:], weighted.wsp[:])
@@ -160,29 +165,29 @@ func (e *Encoder) estimateOpenLoopPitch(weighted encoderWeightedSpeech) (int16, 
 	if e.mode == Mode660 {
 		t0, err := e.pitchMedOL(wsp[:], oldWspSamples, frameSamples12k8/2)
 		if err != nil {
-			return 0, 0, fmt.Errorf("estimate open-loop pitch: %w", err)
+			return openLoopPitch{}, fmt.Errorf("estimate open-loop pitch: %w", err)
 		}
 		e.updateOpenLoopWeighting(t0)
 		e.vad.toneDetection(e.olGain)
 		t0 *= 2
 		copy(e.oldWsp[:], wsp[frameSamples12k8/2:frameSamples12k8/2+oldWspSamples])
-		return t0, t0, nil
+		return openLoopPitch{first: t0, second: t0}, nil
 	}
 
 	t0, err := e.pitchMedOL(wsp[:], oldWspSamples, frameSamples12k8/4)
 	if err != nil {
-		return 0, 0, fmt.Errorf("estimate first open-loop pitch: %w", err)
+		return openLoopPitch{}, fmt.Errorf("estimate first open-loop pitch: %w", err)
 	}
 	e.updateOpenLoopWeighting(t0)
 	e.vad.toneDetection(e.olGain)
 	t02, err := e.pitchMedOL(wsp[:], oldWspSamples+frameSamples12k8/4, frameSamples12k8/4)
 	if err != nil {
-		return 0, 0, fmt.Errorf("estimate second open-loop pitch: %w", err)
+		return openLoopPitch{}, fmt.Errorf("estimate second open-loop pitch: %w", err)
 	}
 	e.updateOpenLoopWeighting(t02)
 	e.vad.toneDetection(e.olGain)
 	copy(e.oldWsp[:], wsp[frameSamples12k8/2:frameSamples12k8/2+oldWspSamples])
-	return t0 * 2, t02 * 2, nil
+	return openLoopPitch{first: t0 * 2, second: t02 * 2}, nil
 }
 
 func (e *Encoder) updateOpenLoopWeighting(t0 int16) {

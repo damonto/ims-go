@@ -10,27 +10,33 @@ package amrnb
 
 import "github.com/damonto/ims-go/ims/voice/codec/amr/fxp"
 
-func synthesisFilter(a, x, y, memory []int16) [lpcOrder]int16 {
+type synthesisResult struct {
+	signal [subframeSamples]int16
+	memory [lpcOrder]int16
+}
+
+func synthesisFilter(a, x, memory []int16) synthesisResult {
+	var result synthesisResult
 	var history [lpcOrder + subframeSamples]int16
 	copy(history[:lpcOrder], memory[:lpcOrder])
 
-	for i := range len(x) {
+	for i := range x {
 		sum := fxp.LMult(x[i], a[0])
 		for j := 1; j <= lpcOrder; j++ {
 			sum = fxp.LMsu(sum, a[j], history[lpcOrder+i-j])
 		}
 		out := fxp.Round(fxp.Shl32(sum, 3))
 		history[lpcOrder+i] = out
-		y[i] = out
+		result.signal[i] = out
 	}
 
-	var nextMemory [lpcOrder]int16
-	copy(nextMemory[:], history[len(x):len(x)+lpcOrder])
-	return nextMemory
+	copy(result.memory[:], history[len(x):len(x)+lpcOrder])
+	return result
 }
 
-func residual(a []int16, x []int16, y []int16) {
-	for i := range len(y) {
+func residual(a, x []int16) [subframeSamples]int16 {
+	var y [subframeSamples]int16
+	for i := range y {
 		base := i + lpcOrder
 		sum := fxp.LMult(x[base], a[0])
 		for j := 1; j <= lpcOrder; j++ {
@@ -38,6 +44,7 @@ func residual(a []int16, x []int16, y []int16) {
 		}
 		y[i] = fxp.Round(fxp.Shl32(sum, 3))
 	}
+	return y
 }
 
 func addPitchContribution(code []int16, t0 int16, pitSharp int16) {
@@ -50,15 +57,15 @@ func (s *decoderCoreState) currentExcitation() []int16 {
 	return s.oldExc[s.excOffset : s.excOffset+subframeSamples]
 }
 
-func (s *decoderCoreState) synthesizeCurrentSubframe(
-	subframe int,
-	code []int16,
-	gainPit int16,
-	gainCode int16,
-	gainCodeMix int16,
-	mode Mode,
-	dst []int16,
-) []int16 {
+type subframeSynthesisInput struct {
+	subframe int
+	code     []int16
+	gain     decodedSubframeGain
+	mixGain  int16
+	mode     Mode
+}
+
+func (s *decoderCoreState) synthesizeCurrentSubframe(dst []int16, in subframeSynthesisInput) []int16 {
 	if cap(dst) < subframeSamples {
 		dst = make([]int16, subframeSamples)
 	} else {
@@ -69,11 +76,11 @@ func (s *decoderCoreState) synthesizeCurrentSubframe(
 	var synthesisExcitation [subframeSamples]int16
 	copy(synthesisExcitation[:], exc)
 
-	pitSharp := gainPit
-	if mode != Mode1220 && pitSharp > sharpMax {
+	pitSharp := in.gain.pitch
+	if in.mode != Mode1220 && pitSharp > sharpMax {
 		pitSharp = sharpMax
 	}
-	if mode == Mode1020 && s.oldT0 > subframeSamples+5 {
+	if in.mode == Mode1020 && s.oldT0 > subframeSamples+5 {
 		pitSharp = fxp.Shr16(pitSharp, 2)
 	}
 	pitSharp = fxp.Shl16(pitSharp, 1)
@@ -82,22 +89,22 @@ func (s *decoderCoreState) synthesizeCurrentSubframe(
 	if usePitchEnhancement {
 		for i := range subframeSamples {
 			temp := fxp.Mult(exc[i], pitSharp)
-			acc := fxp.LMult(temp, gainPit)
-			if mode == Mode1220 {
+			acc := fxp.LMult(temp, in.gain.pitch)
+			if in.mode == Mode1220 {
 				acc = fxp.Shr32(acc, 1)
 			}
 			pitchEnhanced[i] = fxp.Round(acc)
 		}
 	}
 
-	pitchFactor := gainPit
+	pitchFactor := in.gain.pitch
 	shift := int16(1)
-	if mode == Mode1220 {
-		pitchFactor = fxp.Shr16(gainPit, 1)
+	if in.mode == Mode1220 {
+		pitchFactor = fxp.Shr16(in.gain.pitch, 1)
 		shift = 2
 	}
-	combineExcitation(exc, code, pitchFactor, gainCode, shift)
-	s.phaseDisp.apply(mode, synthesisExcitation[:], gainCodeMix, gainPit, code, pitchFactor, shift)
+	combineExcitation(exc, in.code, pitchFactor, in.gain.code, shift)
+	s.phaseDisp.apply(in.mode, synthesisExcitation[:], in.mixGain, in.gain.pitch, in.code, pitchFactor, shift)
 	s.updateExcitationEnergyHistory(excitationEnergy(synthesisExcitation[:]))
 	synthExcitation := synthesisExcitation[:]
 	if usePitchEnhancement {
@@ -107,8 +114,10 @@ func (s *decoderCoreState) synthesizeCurrentSubframe(
 		agc2(synthesisExcitation[:], pitchEnhanced[:])
 		synthExcitation = pitchEnhanced[:]
 	}
-	azOffset := subframe * lpcCoeffCount
-	s.memSyn = synthesisFilter(s.az[azOffset:azOffset+lpcCoeffCount], synthExcitation, dst, s.memSyn[:])
+	azOffset := in.subframe * lpcCoeffCount
+	filtered := synthesisFilter(s.az[azOffset:azOffset+lpcCoeffCount], synthExcitation, s.memSyn[:])
+	s.memSyn = filtered.memory
+	copy(dst, filtered.signal[:])
 	s.advanceExcitation()
 	return dst
 }

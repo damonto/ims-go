@@ -19,7 +19,6 @@ func (s *decoderCoreState) synthesizeComfortNoise(dst []int16) []int16 {
 	var lspInt [lpcOrder]int16
 	var lspIntVariab [lpcOrder]int16
 	var lsfIntVariab [lpcOrder]int16
-	var excitation [subframeSamples]int16
 	dtx := &s.dtx
 
 	intFac := fxp.Shl16(fxp.Add16(dtx.sinceLastSID, 1), 10)
@@ -55,8 +54,7 @@ func (s *decoderCoreState) synthesizeComfortNoise(dst []int16) []int16 {
 		lsfVariabFactor = fxp.Shl16(lsfVariabFactor, 3)
 	}
 
-	lsfVariabIndex, nextSeed := pseudoNoise(dtx.pnSeedRX, 3)
-	dtx.pnSeedRX = nextSeed
+	lsfVariabIndex := dtx.noise.next(3)
 	lsfInt := lspToLsf(lspInt[:])
 	copy(lsfIntVariab[:], lsfInt[:])
 	for i := range lpcOrder {
@@ -107,13 +105,13 @@ func (s *decoderCoreState) synthesizeComfortNoise(dst []int16) []int16 {
 	)
 	level := int16(pow2Value(logEnergyE, logEnergyM))
 	for range 4 {
-		_, dtx.pnSeedRX = buildCNCode(dtx.pnSeedRX, excitation[:])
+		excitation := dtx.noise.excitation()
 		for j := range subframeSamples {
 			excitation[j] = fxp.Mult(level, excitation[j])
 		}
-		var subframe [subframeSamples]int16
-		s.memSyn = synthesisFilter(acoeffVariab[:], excitation[:], subframe[:], s.memSyn[:])
-		dst = append(dst, subframe[:]...)
+		subframe := synthesisFilter(acoeffVariab[:], excitation[:], s.memSyn[:])
+		s.memSyn = subframe.memory
+		dst = append(dst, subframe.signal[:]...)
 	}
 
 	s.cbGainAvg.hangVar = 20

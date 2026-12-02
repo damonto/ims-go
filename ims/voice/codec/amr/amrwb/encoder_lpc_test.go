@@ -12,9 +12,7 @@ func TestEncoderLPCAnalyzeProducesSubframeFilters(t *testing.T) {
 		pcm[i] = int16((i%80 - 40) * 128)
 	}
 
-	if _, err := enc.prepareFrame(pcm[:]); err != nil {
-		t.Fatalf("prepareFrame() error = %v", err)
-	}
+	enc.prepareFrame(&pcm)
 	got, err := enc.lpc.analyze(enc.oldSpeech[:], enc.speech12k8[:])
 
 	if err != nil {
