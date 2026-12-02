@@ -1,9 +1,6 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * This table data is ported from amr_nb/common/src/window_tab.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of amr_nb/common/src/window_tab.cpp.
 
 package amrnb
 

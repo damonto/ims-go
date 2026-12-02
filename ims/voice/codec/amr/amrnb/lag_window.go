@@ -1,9 +1,6 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * This LPC lag windowing step is ported from amr_nb/enc/src/lag_wind.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of amr_nb/enc/src/lag_wind.cpp.
 
 package amrnb
 

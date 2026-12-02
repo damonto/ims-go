@@ -1,10 +1,7 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * These algorithms are ported from amr_nb/common/src/lsp_lsf.cpp,
- * lsp_az.cpp, int_lpc.cpp, and amr_nb/dec/src/lsp_avg.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of amr_nb/common/src/lsp_lsf.cpp, lsp_az.cpp, int_lpc.cpp, and
+// amr_nb/dec/src/lsp_avg.cpp.
 
 package amrnb
 

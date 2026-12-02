@@ -1,10 +1,6 @@
-/*
- * Copyright 2003-2010, VisualOn, Inc.
- *
- * Licensed under the Apache License, Version 2.0.
- * These encoder ISF conversion and quantization routines are ported from
- * amrwbenc/src/isp_isf.c and amrwbenc/src/qpisf_2s.c.
- */
+// Copyright 2003-2010, VisualOn, Inc.
+// Licensed under the Apache License, Version 2.0.
+// Go port of amrwbenc/src/isp_isf.c and amrwbenc/src/qpisf_2s.c.
 
 package amrwb
 

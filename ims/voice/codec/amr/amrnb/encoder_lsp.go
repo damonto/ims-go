@@ -1,9 +1,6 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * This encoder LSP state machine follows common/src/lsp.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Based on common/src/lsp.cpp.
 
 package amrnb
 

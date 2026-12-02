@@ -1,9 +1,6 @@
-/*
- * Copyright 2003-2010, VisualOn, Inc.
- *
- * Licensed under the Apache License, Version 2.0.
- * This table data is ported from amrwbenc/inc/mime_io.tab.
- */
+// Copyright 2003-2010, VisualOn, Inc.
+// Licensed under the Apache License, Version 2.0.
+// Go port of amrwbenc/inc/mime_io.tab.
 
 package amrwb
 

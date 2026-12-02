@@ -1,9 +1,6 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * These tables are mechanically ported from amr_wb/dec/src/qpisf_2s_tab.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Tables ported from amr_wb/dec/src/qpisf_2s_tab.cpp.
 
 package amrwb
 

@@ -1,10 +1,6 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * These algorithms are ported from amr_wb/dec/src/wb_syn_filt.cpp,
- * deemphasis_32.cpp, and scale_signal.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of amr_wb/dec/src/wb_syn_filt.cpp, deemphasis_32.cpp, and scale_signal.cpp.
 
 package amrwb
 

@@ -1,9 +1,6 @@
-/*
- * Copyright (C) 1998-2010 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * This algorithm is ported from amr_nb/dec/src/post_pro.cpp.
- */
+// Copyright (C) 1998-2010 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of amr_nb/dec/src/post_pro.cpp.
 
 package amrnb
 

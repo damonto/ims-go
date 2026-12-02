@@ -1,10 +1,6 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * These algorithms are ported from amr_wb/dec/src/highpass_50Hz_at_12k8.cpp
- * and highpass_400Hz_at_12k8.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of amr_wb/dec/src/highpass_50Hz_at_12k8.cpp and highpass_400Hz_at_12k8.cpp.
 
 package amrwb
 

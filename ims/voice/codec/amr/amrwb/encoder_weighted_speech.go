@@ -1,10 +1,6 @@
-/*
- * Copyright 2003-2010, VisualOn, Inc.
- *
- * Licensed under the Apache License, Version 2.0.
- * These weighted-speech encoder primitives are ported from amrwbenc/src/residu.c,
- * deemph.c, scale.c, and lp_dec2.c.
- */
+// Copyright 2003-2010, VisualOn, Inc.
+// Licensed under the Apache License, Version 2.0.
+// Go port of amrwbenc/src/residu.c, deemph.c, scale.c, and lp_dec2.c.
 
 package amrwb
 

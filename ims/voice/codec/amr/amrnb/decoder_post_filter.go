@@ -1,10 +1,6 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * This file ports the AMR-NB decoder adaptive post-filter from
- * amr_nb/dec/src/pstfilt.cpp, preemph.cpp, and agc.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of amr_nb/dec/src/pstfilt.cpp, preemph.cpp, and agc.cpp.
 
 package amrnb
 

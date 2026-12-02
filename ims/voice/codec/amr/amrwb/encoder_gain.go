@@ -1,9 +1,6 @@
-/*
- * Copyright 2003-2010, VisualOn, Inc.
- *
- * Licensed under the Apache License, Version 2.0.
- * This encoder gain-quantizer state follows amrwbenc/src/q_gain2.c.
- */
+// Copyright 2003-2010, VisualOn, Inc.
+// Licensed under the Apache License, Version 2.0.
+// Based on amrwbenc/src/q_gain2.c.
 
 package amrwb
 

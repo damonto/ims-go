@@ -1,10 +1,7 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * These algorithms are ported from amr_nb/dec/src/d2_9pf.cpp,
- * d2_11pf.cpp, d3_14pf.cpp, d4_17pf.cpp, d8_31pf.cpp, and d1035pf.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of amr_nb/dec/src/d2_9pf.cpp, d2_11pf.cpp, d3_14pf.cpp, d4_17pf.cpp,
+// d8_31pf.cpp, and d1035pf.cpp.
 
 package amrnb
 

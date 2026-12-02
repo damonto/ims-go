@@ -1,9 +1,6 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * This pitch-gain quantizer is ported from enc/src/q_gain_p.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of enc/src/q_gain_p.cpp.
 
 package amrnb
 

@@ -1,9 +1,6 @@
-/*
- * Copyright 2003-2010, VisualOn, Inc.
- *
- * Licensed under the Apache License, Version 2.0.
- * This A(z) to ISP conversion is ported from amrwbenc/src/az_isp.c.
- */
+// Copyright 2003-2010, VisualOn, Inc.
+// Licensed under the Apache License, Version 2.0.
+// Go port of amrwbenc/src/az_isp.c.
 
 package amrwb
 

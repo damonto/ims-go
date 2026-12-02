@@ -1,10 +1,6 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * These encoder-side pitch search helpers are ported from enc/src/pitch_fr.cpp
- * and enc/src/inter_36.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of enc/src/pitch_fr.cpp and enc/src/inter_36.cpp.
 
 package amrnb
 

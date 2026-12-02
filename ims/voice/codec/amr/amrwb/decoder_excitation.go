@@ -1,10 +1,7 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * These algorithms are ported from amr_wb/dec/src/preemph_amrwb_dec.cpp,
- * pit_shrp.cpp, and noise_gen_amrwb.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of amr_wb/dec/src/preemph_amrwb_dec.cpp, pit_shrp.cpp, and
+// noise_gen_amrwb.cpp.
 
 package amrwb
 

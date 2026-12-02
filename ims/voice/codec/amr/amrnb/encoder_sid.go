@@ -1,10 +1,7 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * This SID parameter path follows the AMR-NB DTX encoder boundary from
- * enc/src/dtx_enc.cpp and enc/src/amrencode.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Follows the AMR-NB DTX encoder boundary from enc/src/dtx_enc.cpp and
+// enc/src/amrencode.cpp.
 
 package amrnb
 

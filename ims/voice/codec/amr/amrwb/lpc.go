@@ -1,10 +1,6 @@
-/*
- * Copyright (C) 1998-2010 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * These algorithms are ported from amr_wb/dec/src/isp_isf.cpp,
- * isp_az.cpp, and interpolate_isp.cpp.
- */
+// Copyright (C) 1998-2010 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of amr_wb/dec/src/isp_isf.cpp, isp_az.cpp, and interpolate_isp.cpp.
 
 package amrwb
 

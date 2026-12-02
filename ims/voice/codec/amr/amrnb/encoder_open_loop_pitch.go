@@ -1,10 +1,7 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * This open-loop pitch search is ported from enc/src/ol_ltp.cpp,
- * enc/src/pitch_ol.cpp, and enc/src/calc_cor.cpp for the non-DTX path.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Non-DTX pitch search ported from enc/src/ol_ltp.cpp, enc/src/pitch_ol.cpp, and
+// enc/src/calc_cor.cpp.
 
 package amrnb
 

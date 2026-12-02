@@ -1,9 +1,6 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * This encoder LPC analysis glue follows amr_nb/enc/src/lpc.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Based on amr_nb/enc/src/lpc.cpp.
 
 package amrnb
 

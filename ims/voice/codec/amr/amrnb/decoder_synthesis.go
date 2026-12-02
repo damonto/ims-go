@@ -1,10 +1,7 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * These algorithms are ported from amr_nb/common/src/syn_filt.cpp,
- * residu.cpp, and the AMR-NB decoder excitation combine loop.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of amr_nb/common/src/syn_filt.cpp, residu.cpp, and the AMR-NB decoder
+// excitation combine loop.
 
 package amrnb
 

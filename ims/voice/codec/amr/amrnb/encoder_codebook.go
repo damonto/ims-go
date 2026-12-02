@@ -1,11 +1,7 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * These AMR-NB fixed-codebook encoder primitives are ported from
- * enc/src/c2_9pf.cpp, enc/src/cor_h_x.cpp, enc/src/cor_h.cpp, and
- * enc/src/set_sign.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of enc/src/c2_9pf.cpp, enc/src/cor_h_x.cpp, enc/src/cor_h.cpp, and
+// enc/src/set_sign.cpp.
 
 package amrnb
 

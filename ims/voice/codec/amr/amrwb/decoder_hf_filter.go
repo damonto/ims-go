@@ -1,10 +1,6 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * These algorithms are ported from amr_wb/dec/src/band_pass_6k_7k.cpp
- * and low_pass_filt_7k.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of amr_wb/dec/src/band_pass_6k_7k.cpp and low_pass_filt_7k.cpp.
 
 package amrwb
 

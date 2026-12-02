@@ -1,10 +1,7 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * These algorithms are ported from amr_nb/common/src/log2.cpp,
- * log2_norm.cpp, log2_tbl.cpp, pow2.cpp, and pow2_tbl.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of amr_nb/common/src/log2.cpp, log2_norm.cpp, log2_tbl.cpp, pow2.cpp, and
+// pow2_tbl.cpp.
 
 package amrnb
 

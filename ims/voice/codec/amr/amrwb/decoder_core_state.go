@@ -1,10 +1,7 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * This state layout follows amr_wb/dec/src/e_pv_amrwbdec.h and
- * pvamrwbdecoder.cpp reset semantics.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// State layout and reset behavior follow amr_wb/dec/src/e_pv_amrwbdec.h and
+// pvamrwbdecoder.cpp.
 
 package amrwb
 

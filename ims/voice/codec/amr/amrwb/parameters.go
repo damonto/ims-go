@@ -1,9 +1,6 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * The parameter ordering follows pvamrwbdecoder.cpp Serial_parm calls.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Parameter order follows pvamrwbdecoder.cpp Serial_parm calls.
 
 package amrwb
 

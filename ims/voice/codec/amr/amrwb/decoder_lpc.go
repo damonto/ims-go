@@ -1,9 +1,6 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * This frame-level LPC flow follows amr_wb/dec/src/pvamrwbdecoder.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Based on amr_wb/dec/src/pvamrwbdecoder.cpp.
 
 package amrwb
 

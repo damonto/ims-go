@@ -1,9 +1,6 @@
-/*
- * Copyright 2003-2010, VisualOn, Inc.
- *
- * Licensed under the Apache License, Version 2.0.
- * This encoder LPC analysis flow follows amrwbenc/src/voAMRWBEnc.c.
- */
+// Copyright 2003-2010, VisualOn, Inc.
+// Licensed under the Apache License, Version 2.0.
+// Based on amrwbenc/src/voAMRWBEnc.c.
 
 package amrwb
 

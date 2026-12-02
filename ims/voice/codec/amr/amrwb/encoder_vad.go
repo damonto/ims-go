@@ -1,9 +1,6 @@
-/*
- * Copyright 2003-2010, VisualOn, Inc.
- *
- * Licensed under the Apache License, Version 2.0.
- * This VAD feature extraction is ported from amrwbenc/src/wb_vad.c.
- */
+// Copyright 2003-2010, VisualOn, Inc.
+// Licensed under the Apache License, Version 2.0.
+// Go port of amrwbenc/src/wb_vad.c.
 
 package amrwb
 

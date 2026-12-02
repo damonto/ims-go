@@ -1,10 +1,6 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * This VAD option 2 path is ported from amr_nb/common/src/vad2.cpp and
- * common/src/r_fft.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of amr_nb/common/src/vad2.cpp and common/src/r_fft.cpp.
 
 package amrnb
 

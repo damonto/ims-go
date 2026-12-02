@@ -1,10 +1,6 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * These encoder-side tone stabilizer primitives are ported from
- * enc/src/ton_stab.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of enc/src/ton_stab.cpp.
 
 package amrnb
 

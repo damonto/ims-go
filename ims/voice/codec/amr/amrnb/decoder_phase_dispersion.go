@@ -1,10 +1,6 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * This file ports the AMR-NB decoder phase dispersion logic from
- * opencore-amr amr_nb/dec/src/ph_disp.cpp and common/src/ph_disp_tab.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of opencore-amr amr_nb/dec/src/ph_disp.cpp and common/src/ph_disp_tab.cpp.
 
 package amrnb
 

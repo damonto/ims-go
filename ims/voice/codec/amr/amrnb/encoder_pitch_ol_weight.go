@@ -1,10 +1,6 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * This weighted open-loop pitch search is ported from enc/src/p_ol_wgh.cpp
- * and common/corrwght.tab for AMR-NB MR102.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of enc/src/p_ol_wgh.cpp and common/corrwght.tab for AMR-NB MR102.
 
 package amrnb
 

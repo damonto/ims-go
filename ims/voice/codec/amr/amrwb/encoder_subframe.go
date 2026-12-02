@@ -1,10 +1,7 @@
-/*
- * Copyright 2003-2010, VisualOn, Inc.
- *
- * Licensed under the Apache License, Version 2.0.
- * These encoder subframe primitives are ported from amrwbenc/src/syn_filt.c,
- * updt_tar.c, and the impulse-response block in voAMRWBEnc.c.
- */
+// Copyright 2003-2010, VisualOn, Inc.
+// Licensed under the Apache License, Version 2.0.
+// Go port of amrwbenc/src/syn_filt.c, updt_tar.c, and the impulse-response block in
+// voAMRWBEnc.c.
 
 package amrwb
 

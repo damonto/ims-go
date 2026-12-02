@@ -1,10 +1,7 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * These algorithms are ported from amr_nb/dec/src/d_gain_p.cpp,
- * d_gain_c.cpp, and amr_nb/common/src/gains_tbl.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of amr_nb/dec/src/d_gain_p.cpp, d_gain_c.cpp, and
+// amr_nb/common/src/gains_tbl.cpp.
 
 package amrnb
 

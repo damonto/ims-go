@@ -1,10 +1,6 @@
-/*
- * Copyright 2003-2010, VisualOn, Inc.
- *
- * Licensed under the Apache License, Version 2.0.
- * This closed-loop pitch search is ported from amrwbenc/src/pitch_f4.c
- * and convolve.c.
- */
+// Copyright 2003-2010, VisualOn, Inc.
+// Licensed under the Apache License, Version 2.0.
+// Go port of amrwbenc/src/pitch_f4.c and convolve.c.
 
 package amrwb
 

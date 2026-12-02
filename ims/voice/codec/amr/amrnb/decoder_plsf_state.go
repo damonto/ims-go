@@ -1,10 +1,7 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * This code is ported from amr_nb/dec/src/d_plsf.cpp,
- * d_plsf_3.cpp, q_plsf_3_tbl.cpp, and common/src/reorder.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of amr_nb/dec/src/d_plsf.cpp, d_plsf_3.cpp, q_plsf_3_tbl.cpp, and
+// common/src/reorder.cpp.
 
 package amrnb
 

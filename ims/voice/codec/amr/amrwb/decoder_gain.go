@@ -1,10 +1,7 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * This algorithm is ported from amr_wb/dec/src/dec_gain2_amr_wb.cpp,
- * q_gain2_tab.cpp, and pvamrwb_math_op.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of amr_wb/dec/src/dec_gain2_amr_wb.cpp, q_gain2_tab.cpp, and
+// pvamrwb_math_op.cpp.
 
 package amrwb
 

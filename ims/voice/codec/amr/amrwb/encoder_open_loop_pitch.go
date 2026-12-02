@@ -1,10 +1,6 @@
-/*
- * Copyright 2003-2010, VisualOn, Inc.
- *
- * Licensed under the Apache License, Version 2.0.
- * These open-loop pitch routines are ported from amrwbenc/src/p_med_ol.c,
- * hp_wsp.c, and math_op.c.
- */
+// Copyright 2003-2010, VisualOn, Inc.
+// Licensed under the Apache License, Version 2.0.
+// Go port of amrwbenc/src/p_med_ol.c, hp_wsp.c, and math_op.c.
 
 package amrwb
 

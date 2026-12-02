@@ -1,11 +1,7 @@
-/*
- * Copyright 2003-2010, VisualOn, Inc.
- *
- * Licensed under the Apache License, Version 2.0.
- * The 23.85 kbit/s encoder carries a 4-bit high-band correction gain after
- * each core subframe. This file follows the VisualOn encoder synthesis()
- * path used to derive that index from the original 16 kHz high band.
- */
+// Copyright 2003-2010, VisualOn, Inc.
+// Licensed under the Apache License, Version 2.0.
+// The VisualOn encoder synthesis() path derives the 4-bit correction gain for each
+// 23.85 kbit/s subframe from the original 16 kHz high band.
 
 package amrwb
 

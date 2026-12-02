@@ -1,10 +1,6 @@
-/*
- * Copyright 2003-2010, VisualOn, Inc.
- *
- * Licensed under the Apache License, Version 2.0.
- * These AMR-WB encoder preprocessing primitives are ported from
- * amrwbenc/src/homing.c and amrwbenc/src/decim54.c.
- */
+// Copyright 2003-2010, VisualOn, Inc.
+// Licensed under the Apache License, Version 2.0.
+// Go port of amrwbenc/src/homing.c and amrwbenc/src/decim54.c.
 
 package amrwb
 

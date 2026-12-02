@@ -1,10 +1,7 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * These algorithms are ported from amr_wb/dec/src/dec_alg_codebook.cpp,
- * dec_acelp_2p_in_64.cpp, and dec_acelp_4p_in_64.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of amr_wb/dec/src/dec_alg_codebook.cpp, dec_acelp_2p_in_64.cpp, and
+// dec_acelp_4p_in_64.cpp.
 
 package amrwb
 

@@ -1,9 +1,6 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * This pitch-lag decoding logic is ported from amr_wb/dec/src/pvamrwbdecoder.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of amr_wb/dec/src/pvamrwbdecoder.cpp.
 
 package amrwb
 

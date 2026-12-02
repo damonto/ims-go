@@ -1,10 +1,6 @@
-/*
- * Copyright 2003-2010, VisualOn, Inc.
- *
- * Licensed under the Apache License, Version 2.0.
- * This innovation-target preparation is ported from the subframe loop in
- * amrwbenc/src/voAMRWBEnc.c and preemph.c.
- */
+// Copyright 2003-2010, VisualOn, Inc.
+// Licensed under the Apache License, Version 2.0.
+// Go port of the subframe loop in amrwbenc/src/voAMRWBEnc.c and preemph.c.
 
 package amrwb
 

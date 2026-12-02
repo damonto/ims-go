@@ -1,10 +1,6 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * These closed-loop LTP primitives are ported from enc/src/convolve.cpp
- * and enc/src/g_pitch.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of enc/src/convolve.cpp and enc/src/g_pitch.cpp.
 
 package amrnb
 

@@ -1,10 +1,6 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * This encoder analysis front-end follows the speech buffer layout from
- * enc/src/cod_amr.cpp and enc/src/sp_enc.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Follows the speech buffer layout from enc/src/cod_amr.cpp and enc/src/sp_enc.cpp.
 
 package amrnb
 

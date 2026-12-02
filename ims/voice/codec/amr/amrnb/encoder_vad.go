@@ -1,10 +1,7 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * This VAD path is ported from the AMR-NB common/src/vad1.cpp filter bank,
- * background estimate, and hangover decision.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of the AMR-NB common/src/vad1.cpp filter bank, background estimate, and
+// hangover decision.
 
 package amrnb
 

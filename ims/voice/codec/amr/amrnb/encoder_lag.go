@@ -1,10 +1,6 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * These pitch-lag encoders are ported from enc/src/enc_lag3.cpp
- * and enc/src/enc_lag6.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of enc/src/enc_lag3.cpp and enc/src/enc_lag6.cpp.
 
 package amrnb
 

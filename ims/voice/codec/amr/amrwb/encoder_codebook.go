@@ -1,10 +1,6 @@
-/*
- * Copyright 2003-2010, VisualOn, Inc.
- *
- * Licensed under the Apache License, Version 2.0.
- * These encoder fixed-codebook primitives are ported from amrwbenc/src/cor_h_x.c
- * and c2t64fx.c.
- */
+// Copyright 2003-2010, VisualOn, Inc.
+// Licensed under the Apache License, Version 2.0.
+// Go port of amrwbenc/src/cor_h_x.c and c2t64fx.c.
 
 package amrwb
 

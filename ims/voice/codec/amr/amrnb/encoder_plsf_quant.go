@@ -1,10 +1,6 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * This encoder-side PLSF quantization is ported from common/src/q_plsf_3.cpp
- * and common/src/q_plsf_5.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of common/src/q_plsf_3.cpp and common/src/q_plsf_5.cpp.
 
 package amrnb
 

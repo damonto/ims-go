@@ -1,10 +1,6 @@
-/*
- * Copyright 2003-2010, VisualOn, Inc.
- *
- * Licensed under the Apache License, Version 2.0.
- * This subframe feedback path follows the post-gain section of
- * amrwbenc/src/voAMRWBEnc.c.
- */
+// Copyright 2003-2010, VisualOn, Inc.
+// Licensed under the Apache License, Version 2.0.
+// Follows the post-gain section of amrwbenc/src/voAMRWBEnc.c.
 
 package amrwb
 

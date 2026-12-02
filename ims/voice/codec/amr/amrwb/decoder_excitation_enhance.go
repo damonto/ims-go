@@ -1,10 +1,7 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * This logic follows the AMR-WB decoder noise and pitch enhancer in
- * amr_wb/dec/src/pvamrwbdecoder.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Follows the AMR-WB decoder noise and pitch enhancer in
+// amr_wb/dec/src/pvamrwbdecoder.cpp.
 
 package amrwb
 

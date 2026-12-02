@@ -1,10 +1,6 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * This transmit-side DTX scheduling follows enc/src/dtx_enc.cpp and
- * enc/src/sid_sync.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// DTX scheduling follows enc/src/dtx_enc.cpp and enc/src/sid_sync.cpp.
 
 package amrnb
 

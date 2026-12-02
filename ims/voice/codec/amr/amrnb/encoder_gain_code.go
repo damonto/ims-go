@@ -1,10 +1,6 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * These encoder-side code-gain primitives are ported from enc/src/g_code.cpp
- * and enc/src/q_gain_c.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of enc/src/g_code.cpp and enc/src/q_gain_c.cpp.
 
 package amrnb
 

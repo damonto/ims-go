@@ -1,11 +1,7 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- * Copyright 2003-2010, VisualOn, Inc.
- *
- * Licensed under the Apache License, Version 2.0.
- * This transmit-side DTX scheduling follows the AMR-WB dtx.h state machine
- * shape from OpenCORE/VisualOn.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Copyright 2003-2010, VisualOn, Inc.
+// Licensed under the Apache License, Version 2.0.
+// DTX scheduling follows the AMR-WB dtx.h state machine shape from OpenCORE/VisualOn.
 
 package amrwb
 

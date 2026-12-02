@@ -1,9 +1,6 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * These tables are generated from AMR-NB PLSF3 codebooks.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Generated from AMR-NB PLSF3 codebooks.
 
 package amrnb
 

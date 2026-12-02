@@ -1,9 +1,6 @@
-/*
- * Copyright (C) 1998-2009 PacketVideo
- *
- * Licensed under the Apache License, Version 2.0.
- * This state machine is ported from amr_wb/dec/src/dtx_decoder_amr_wb.cpp.
- */
+// Copyright (C) 1998-2009 PacketVideo
+// Licensed under the Apache License, Version 2.0.
+// Go port of amr_wb/dec/src/dtx_decoder_amr_wb.cpp.
 
 package amrwb
 

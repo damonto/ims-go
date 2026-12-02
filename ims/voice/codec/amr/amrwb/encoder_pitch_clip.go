@@ -1,9 +1,6 @@
-/*
- * Copyright 2003-2010, VisualOn, Inc.
- *
- * Licensed under the Apache License, Version 2.0.
- * This pitch-gain clipping state follows 3GPP TS 26.173 c-code/gpclip.c.
- */
+// Copyright 2003-2010, VisualOn, Inc.
+// Licensed under the Apache License, Version 2.0.
+// Follows 3GPP TS 26.173 c-code/gpclip.c.
 
 package amrwb
 
