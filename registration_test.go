@@ -19,7 +19,7 @@ func TestRegistrationSnapshotsAndChanges(t *testing.T) {
 		access AccessConfig
 	}{
 		{name: "VoWiFi", access: VoWiFi(VoWiFiConfig{})},
-		{name: "VoLTE", access: VoLTE(lte.Config{AccessNetworkInfo: testVoLTEPANI})},
+		{name: "VoLTE", access: VoLTE(lte.Config{PDN: imsPDNProviderFunc(unexpectedIMSPDNOpen), AccessNetworkInfo: testVoLTEPANI})},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

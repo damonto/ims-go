@@ -108,6 +108,7 @@ func (c AccessConfig) clone() AccessConfig {
 	}
 	if c.VoLTE != nil {
 		volte := *c.VoLTE
+		volte.PCSCFIPs = cloneNetIPs(volte.PCSCFIPs)
 		c.VoLTE = &volte
 	}
 	return c
@@ -204,6 +205,9 @@ func (c Config) trimmed() Config {
 }
 
 func (c Config) validate() error {
+	if c.usesVoLTE() && c.Access.VoLTE.PDN == nil {
+		return errors.New("normalizing client config: IMS PDN provider is required for VoLTE")
+	}
 	if c.ReconnectDelay < 0 {
 		return errors.New("normalizing client config: reconnect delay must be >= 0")
 	}

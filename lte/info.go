@@ -20,32 +20,27 @@ const (
 	accessTypeEUTRANTDD = "3GPP-E-UTRAN-TDD"
 )
 
-// Config describes LTE IMS PDN overrides and transport hints used by VoLTE.
+// Config describes the IMS PDN and access information used by VoLTE.
 type Config struct {
-	InterfaceName     string
-	LocalIPv4         net.IP
-	LocalIPv6         net.IP
+	// PDN opens the IMS packet data network. VoLTE requires a provider.
+	PDN IMSPDNProvider
+	// PCSCFIPs replaces the P-CSCF addresses reported by the PDN when set.
 	PCSCFIPs          []net.IP
 	AccessNetworkInfo string
 	APN               string
 	PDNType           string
-	ProfileIndex      uint8
 	RequireVoPS       bool
 }
 
-// Info is the LTE access state consumed by IMS SIP and media transports.
-type Info struct {
-	InterfaceName     string
-	LocalIPv4         net.IP
-	LocalIPv6         net.IP
-	PCSCFIPs          []net.IP
-	AccessNetworkInfo string
-	VoPSKnown         bool
-	VoPSSupported     bool
-	IMSPDNConnected   bool
-	// VoiceBearerReady is reserved for a lower layer that can explicitly
-	// report the dedicated voice bearer. IMS PDN readiness alone must not set it.
-	VoiceBearerReady bool
+// PDNInfo describes the configured interface and addresses of an IMS PDN.
+type PDNInfo struct {
+	InterfaceName string
+	LocalIPv4     net.IP
+	LocalIPv6     net.IP
+	PCSCFIPs      []net.IP
+	// VoPSSupported is meaningful when VoPSKnown is true.
+	VoPSKnown     bool
+	VoPSSupported bool
 }
 
 // Route describes the local and remote IP pair usable on the IMS PDN.
@@ -54,9 +49,8 @@ type Route struct {
 	RemoteIP net.IP
 }
 
-// Normalized trims text fields, fills LTE IMS defaults, and validates configured IP families.
+// Normalized trims text fields, fills LTE IMS defaults, and validates address overrides.
 func (c Config) Normalized() (Config, error) {
-	c.InterfaceName = strings.TrimSpace(c.InterfaceName)
 	var err error
 	c.AccessNetworkInfo, err = NormalizeAccessNetworkInfo(c.AccessNetworkInfo)
 	if err != nil {
@@ -75,26 +69,6 @@ func (c Config) Normalized() (Config, error) {
 	default:
 		return Config{}, fmt.Errorf("normalizing LTE config: unsupported pdn type %q", c.PDNType)
 	}
-	c.LocalIPv4, err = normalizeConfigIP(c.LocalIPv4)
-	if err != nil {
-		return Config{}, fmt.Errorf("normalizing LTE config: local ipv4: %w", err)
-	}
-	if len(c.LocalIPv4) != 0 && c.LocalIPv4.To4() == nil {
-		return Config{}, errors.New("normalizing LTE config: local ipv4 must be an IPv4 address")
-	}
-	c.LocalIPv6, err = normalizeConfigIP(c.LocalIPv6)
-	if err != nil {
-		return Config{}, fmt.Errorf("normalizing LTE config: local ipv6: %w", err)
-	}
-	if len(c.LocalIPv6) != 0 && c.LocalIPv6.To4() != nil {
-		return Config{}, errors.New("normalizing LTE config: local ipv6 must be an IPv6 address")
-	}
-	if c.PDNType == "ipv4" && len(c.LocalIPv6) != 0 {
-		return Config{}, errors.New("normalizing LTE config: local ipv6 requires ipv6 or ipv4v6 pdn type")
-	}
-	if c.PDNType == "ipv6" && len(c.LocalIPv4) != 0 {
-		return Config{}, errors.New("normalizing LTE config: local ipv4 requires ipv4 or ipv4v6 pdn type")
-	}
 	c.PCSCFIPs, err = normalizeIPList(c.PCSCFIPs)
 	if err != nil {
 		return Config{}, fmt.Errorf("normalizing LTE config: p-cscf addresses: %w", err)
@@ -103,7 +77,7 @@ func (c Config) Normalized() (Config, error) {
 }
 
 // NormalizeAccessNetworkInfo validates and canonicalizes an E-UTRAN
-// P-Access-Network-Info value supplied by the UE.
+// P-Access-Network-PDNInfo value supplied by the UE.
 func NormalizeAccessNetworkInfo(value string) (string, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
@@ -213,8 +187,8 @@ func validateEUTRANCellID(value string) error {
 	return nil
 }
 
-// Clone returns an independent copy of Info, including all net.IP byte slices.
-func (i Info) Clone() Info {
+// Clone returns an independent copy of PDNInfo, including all net.IP byte slices.
+func (i PDNInfo) Clone() PDNInfo {
 	i.LocalIPv4 = append(net.IP(nil), i.LocalIPv4...)
 	i.LocalIPv6 = append(net.IP(nil), i.LocalIPv6...)
 	i.PCSCFIPs = cloneIPs(i.PCSCFIPs)
@@ -222,7 +196,7 @@ func (i Info) Clone() Info {
 }
 
 // LocalIPForRemote chooses the local IMS PDN address matching the remote IP family.
-func (i Info) LocalIPForRemote(remote net.IP) net.IP {
+func (i PDNInfo) LocalIPForRemote(remote net.IP) net.IP {
 	if len(remote) != 0 {
 		addr, ok := netip.AddrFromSlice(remote)
 		if !ok {
@@ -249,7 +223,7 @@ func (i Info) LocalIPForRemote(remote net.IP) net.IP {
 }
 
 // RouteTo chooses a local IMS PDN address matching remote.
-func (i Info) RouteTo(remote net.IP) (Route, bool) {
+func (i PDNInfo) RouteTo(remote net.IP) (Route, bool) {
 	if len(remote) != 0 {
 		if _, ok := netip.AddrFromSlice(remote); !ok {
 			return Route{}, false
@@ -266,7 +240,7 @@ func (i Info) RouteTo(remote net.IP) (Route, bool) {
 }
 
 // RouteToPCSCF chooses the first P-CSCF with a matching local IMS PDN address.
-func (i Info) RouteToPCSCF() (Route, bool) {
+func (i PDNInfo) RouteToPCSCF() (Route, bool) {
 	for _, pcscf := range i.pcscfCandidateIPs() {
 		route, ok := i.RouteTo(pcscf)
 		if ok {
@@ -278,7 +252,7 @@ func (i Info) RouteToPCSCF() (Route, bool) {
 
 // PCSCFCandidateCount reports how many P-CSCF addresses have a matching local
 // IMS PDN address.
-func (i Info) PCSCFCandidateCount() int {
+func (i PDNInfo) PCSCFCandidateCount() int {
 	count := 0
 	for _, pcscf := range i.pcscfCandidateIPs() {
 		if _, ok := i.RouteTo(pcscf); ok {
@@ -290,7 +264,7 @@ func (i Info) PCSCFCandidateCount() int {
 
 // WithNextPCSCF returns a copy with the current P-CSCF removed, making the next
 // usable address the preferred candidate. The receiver is not modified.
-func (i Info) WithNextPCSCF() (Info, bool) {
+func (i PDNInfo) WithNextPCSCF() (PDNInfo, bool) {
 	candidates := i.pcscfCandidateIPs()
 	current, ok := i.RouteToPCSCF()
 	if !ok || i.PCSCFCandidateCount() < 2 {
@@ -308,12 +282,12 @@ func (i Info) WithNextPCSCF() (Info, bool) {
 }
 
 // PCSCFAddresses returns the configured or modem-provided P-CSCF addresses.
-func (i Info) PCSCFAddresses() []net.IP {
+func (i PDNInfo) PCSCFAddresses() []net.IP {
 	return cloneIPs(i.PCSCFIPs)
 }
 
 // DefaultPCSCFIP returns the first usable P-CSCF address.
-func (i Info) DefaultPCSCFIP() net.IP {
+func (i PDNInfo) DefaultPCSCFIP() net.IP {
 	route, ok := i.RouteToPCSCF()
 	if !ok {
 		return nil
@@ -321,7 +295,7 @@ func (i Info) DefaultPCSCFIP() net.IP {
 	return append(net.IP(nil), route.RemoteIP...)
 }
 
-func (i Info) pcscfCandidateIPs() []net.IP {
+func (i PDNInfo) pcscfCandidateIPs() []net.IP {
 	candidates := uniqueIPs(i.PCSCFIPs)
 	if !ipMatchesFamily(i.LocalIPv4, true) || !ipMatchesFamily(i.LocalIPv6, false) {
 		return candidates

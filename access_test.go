@@ -3,13 +3,15 @@ package ims
 import (
 	"context"
 	"errors"
-	"log/slog"
 	"net"
 	"strings"
 	"testing"
 
 	imsvoice "github.com/damonto/ims-go/ims/voice"
+	"github.com/damonto/ims-go/ipsec"
+	ipsectransport "github.com/damonto/ims-go/ipsec/transport"
 	"github.com/damonto/ims-go/lte"
+	lteipsec "github.com/damonto/ims-go/lte/ipsec"
 	swutunnel "github.com/damonto/ims-go/swu/tunnel"
 )
 
@@ -40,8 +42,9 @@ func TestVoWiFiMediaReady(t *testing.T) {
 const testVoLTEPANI = "3GPP-E-UTRAN-FDD;utran-cell-id-3gpp=1112233C476B4321"
 
 type imsPDNSessionStub struct {
-	info       imsPDNInfo
+	info       lte.PDNInfo
 	closeCalls int
+	onClose    func()
 }
 
 func TestVoLTEMediaReady(t *testing.T) {
@@ -72,22 +75,40 @@ func TestVoLTEMediaReady(t *testing.T) {
 	}
 }
 
-func (s *imsPDNSessionStub) Info() imsPDNInfo {
-	return s.info
+func (s *imsPDNSessionStub) Info() lte.PDNInfo {
+	return s.info.Clone()
 }
 
 func (s *imsPDNSessionStub) Close() error {
 	s.closeCalls++
+	if s.onClose != nil {
+		s.onClose()
+	}
 	return nil
 }
 
-type imsPDNReaderStub struct {
-	readerStub
-	session imsPDNSession
+type imsPDNProviderFunc func(context.Context, lte.PDNRequest) (lte.PDNSession, error)
+
+func (f imsPDNProviderFunc) OpenIMSPDN(ctx context.Context, req lte.PDNRequest) (lte.PDNSession, error) {
+	return f(ctx, req)
 }
 
-func (s *imsPDNReaderStub) OpenIMSPDN(context.Context, imsPDNConfig) (imsPDNSession, error) {
-	return s.session, nil
+func unexpectedIMSPDNOpen(context.Context, lte.PDNRequest) (lte.PDNSession, error) {
+	return nil, errors.New("unexpected IMS PDN open")
+}
+
+func TestNewRequiresVoLTEPDNProvider(t *testing.T) {
+	reader := &readerStub{}
+	_, err := New(reader, &Config{
+		Terminal: TerminalInfo{ID: testIMEI},
+		Access:   VoLTE(lte.Config{AccessNetworkInfo: testVoLTEPANI}),
+	})
+	if err == nil || !strings.Contains(err.Error(), "IMS PDN provider is required") {
+		t.Fatalf("New() error = %v, want missing IMS PDN provider", err)
+	}
+	if reader.closeCalls != 1 {
+		t.Fatalf("reader Close() calls = %d, want 1", reader.closeCalls)
+	}
 }
 
 func TestConfigNormalizedAccess(t *testing.T) {
@@ -120,10 +141,10 @@ func TestConfigNormalizedAccess(t *testing.T) {
 			wantAccessInfo: "IEEE-802.11",
 		},
 		{
-			name: "volte defaults qmi ims pdn",
+			name: "volte defaults ims pdn",
 			cfg: Config{
 				Terminal: TerminalInfo{ID: testIMEI},
-				Access:   VoLTE(lte.Config{AccessNetworkInfo: testVoLTEPANI}),
+				Access:   VoLTE(lte.Config{PDN: imsPDNProviderFunc(unexpectedIMSPDNOpen), AccessNetworkInfo: testVoLTEPANI}),
 			},
 			wantVoLTE:      true,
 			wantAPN:        lte.DefaultAPN,
@@ -135,7 +156,7 @@ func TestConfigNormalizedAccess(t *testing.T) {
 			name: "volte requires access network info",
 			cfg: Config{
 				Terminal: TerminalInfo{ID: testIMEI},
-				Access:   VoLTE(lte.Config{}),
+				Access:   VoLTE(lte.Config{PDN: imsPDNProviderFunc(unexpectedIMSPDNOpen)}),
 			},
 			wantErr: true,
 		},
@@ -144,6 +165,7 @@ func TestConfigNormalizedAccess(t *testing.T) {
 			cfg: Config{
 				Terminal: TerminalInfo{ID: testIMEI},
 				Access: VoLTE(lte.Config{
+					PDN:               imsPDNProviderFunc(unexpectedIMSPDNOpen),
 					AccessNetworkInfo: " 3gpp-e-utran-fdd; utran-cell-id-3gpp=1112233c476b4321 ",
 					APN:               " ims ",
 					PDNType:           " IPV6 ",
@@ -159,7 +181,7 @@ func TestConfigNormalizedAccess(t *testing.T) {
 			name: "volte accepts valid ims access network override",
 			cfg: Config{
 				Terminal: TerminalInfo{ID: testIMEI},
-				Access:   VoLTE(lte.Config{}),
+				Access:   VoLTE(lte.Config{PDN: imsPDNProviderFunc(unexpectedIMSPDNOpen)}),
 				IMS:      ServiceConfig{AccessNetworkInfo: testVoLTEPANI},
 			},
 			wantVoLTE:      true,
@@ -172,7 +194,7 @@ func TestConfigNormalizedAccess(t *testing.T) {
 			name: "volte rejects WLAN access network override",
 			cfg: Config{
 				Terminal: TerminalInfo{ID: testIMEI},
-				Access:   VoLTE(lte.Config{}),
+				Access:   VoLTE(lte.Config{PDN: imsPDNProviderFunc(unexpectedIMSPDNOpen)}),
 				IMS:      ServiceConfig{AccessNetworkInfo: "IEEE-802.11;i-wlan-node-id=aabbccddeeff"},
 			},
 			wantErr: true,
@@ -181,7 +203,7 @@ func TestConfigNormalizedAccess(t *testing.T) {
 			name: "volte rejects E-UTRAN without cell identity",
 			cfg: Config{
 				Terminal: TerminalInfo{ID: testIMEI},
-				Access:   VoLTE(lte.Config{AccessNetworkInfo: "3GPP-E-UTRAN-FDD"}),
+				Access:   VoLTE(lte.Config{PDN: imsPDNProviderFunc(unexpectedIMSPDNOpen), AccessNetworkInfo: "3GPP-E-UTRAN-FDD"}),
 			},
 			wantErr: true,
 		},
@@ -189,15 +211,7 @@ func TestConfigNormalizedAccess(t *testing.T) {
 			name: "invalid volte pdn type fails",
 			cfg: Config{
 				Terminal: TerminalInfo{ID: testIMEI},
-				Access:   VoLTE(lte.Config{PDNType: "ipv5"}),
-			},
-			wantErr: true,
-		},
-		{
-			name: "invalid volte local ipv4 fails",
-			cfg: Config{
-				Terminal: TerminalInfo{ID: testIMEI},
-				Access:   VoLTE(lte.Config{LocalIPv4: net.ParseIP("2001:db8::1")}),
+				Access:   VoLTE(lte.Config{PDN: imsPDNProviderFunc(unexpectedIMSPDNOpen), PDNType: "ipv5"}),
 			},
 			wantErr: true,
 		},
@@ -240,51 +254,45 @@ func TestConfigNormalizedAccess(t *testing.T) {
 	}
 }
 
-func TestLTEInfoFromIMSPDN(t *testing.T) {
+func TestApplyVoLTEPDNConfig(t *testing.T) {
 	tests := []struct {
 		name      string
 		cfg       lte.Config
-		pdn       imsPDNInfo
+		pdn       lte.PDNInfo
 		wantIPv4  net.IP
 		wantIPv6  net.IP
 		wantPCSCF []net.IP
-		wantPANI  string
 		wantIF    string
 	}{
 		{
 			name: "uses modem info",
-			cfg:  lte.Config{InterfaceName: "wwan0", AccessNetworkInfo: testVoLTEPANI},
-			pdn: imsPDNInfo{
-				InterfaceName:   "mbim7s1",
-				LocalIPv4:       net.IPv4(10, 0, 0, 2),
-				PCSCFIPs:        []net.IP{net.IPv4(198, 51, 100, 10)},
-				VoPSKnown:       true,
-				VoPSSupported:   true,
-				PacketDataReady: true,
+			pdn: lte.PDNInfo{
+				InterfaceName: "mbim7s1",
+				LocalIPv4:     net.IPv4(10, 0, 0, 2),
+				PCSCFIPs:      []net.IP{net.IPv4(198, 51, 100, 10)},
+				VoPSKnown:     true,
+				VoPSSupported: true,
 			},
 			wantIPv4:  net.IPv4(10, 0, 0, 2),
 			wantPCSCF: []net.IP{net.IPv4(198, 51, 100, 10)},
-			wantPANI:  testVoLTEPANI,
 			wantIF:    "mbim7s1",
 		},
 		{
-			name: "configured values override modem info",
+			name: "configured P-CSCFs override modem info",
 			cfg: lte.Config{
-				LocalIPv4: net.IPv4(10, 1, 0, 2),
-				PCSCFIPs:  []net.IP{net.ParseIP("2001:db8::1")},
+				PCSCFIPs: []net.IP{net.ParseIP("2001:db8::1")},
 			},
-			pdn: imsPDNInfo{
-				LocalIPv4:       net.IPv4(10, 0, 0, 2),
-				PCSCFIPs:        []net.IP{net.IPv4(198, 51, 100, 10)},
-				PacketDataReady: true,
+			pdn: lte.PDNInfo{
+				LocalIPv4: net.IPv4(10, 0, 0, 2),
+				PCSCFIPs:  []net.IP{net.IPv4(198, 51, 100, 10)},
 			},
-			wantIPv4:  net.IPv4(10, 1, 0, 2),
+			wantIPv4:  net.IPv4(10, 0, 0, 2),
 			wantPCSCF: []net.IP{net.ParseIP("2001:db8::1")},
 		},
 		{
 			name: "ipv4 PDN ignores unexpected modem IPv6 address",
 			cfg:  lte.Config{PDNType: "ipv4"},
-			pdn: imsPDNInfo{
+			pdn: lte.PDNInfo{
 				LocalIPv4: net.IPv4(10, 0, 0, 2),
 				LocalIPv6: net.ParseIP("2001:db8::2"),
 			},
@@ -293,7 +301,7 @@ func TestLTEInfoFromIMSPDN(t *testing.T) {
 		{
 			name: "ipv6 PDN ignores unexpected modem IPv4 address",
 			cfg:  lte.Config{PDNType: "ipv6"},
-			pdn: imsPDNInfo{
+			pdn: lte.PDNInfo{
 				LocalIPv4: net.IPv4(10, 0, 0, 2),
 				LocalIPv6: net.ParseIP("2001:db8::2"),
 			},
@@ -303,7 +311,7 @@ func TestLTEInfoFromIMSPDN(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := lteInfoFromIMSPDN(tt.cfg, tt.pdn)
+			got := applyVoLTEPDNConfig(tt.cfg, tt.pdn)
 			if got.InterfaceName != tt.wantIF {
 				t.Fatalf("InterfaceName = %q, want %q", got.InterfaceName, tt.wantIF)
 			}
@@ -321,90 +329,178 @@ func TestLTEInfoFromIMSPDN(t *testing.T) {
 					t.Fatalf("PCSCFIPs[%d] = %v, want %v", i, got.PCSCFIPs[i], want)
 				}
 			}
-			if got.IMSPDNConnected != tt.pdn.PacketDataReady {
-				t.Fatalf("IMSPDNConnected = %v, want %v", got.IMSPDNConnected, tt.pdn.PacketDataReady)
-			}
 			if got.VoPSKnown != tt.pdn.VoPSKnown || got.VoPSSupported != tt.pdn.VoPSSupported {
 				t.Fatalf("VoPS = known %v supported %v, want known %v supported %v", got.VoPSKnown, got.VoPSSupported, tt.pdn.VoPSKnown, tt.pdn.VoPSSupported)
-			}
-			if got.VoiceBearerReady {
-				t.Fatal("VoiceBearerReady = true without a dedicated bearer indication")
-			}
-			if got.AccessNetworkInfo != tt.wantPANI {
-				t.Fatalf("AccessNetworkInfo = %q, want %q", got.AccessNetworkInfo, tt.wantPANI)
 			}
 		})
 	}
 }
 
-func TestOpenVoLTEAccessRequiresReadyIMSPDN(t *testing.T) {
-	interfaceByName := func(name string) (*net.Interface, error) {
+func TestVoLTEPDNRetryAndFailover(t *testing.T) {
+	interfaceErr := errors.New("IMS interface missing")
+	reader := newReaderStubForUSIMLoad()
+	var sessions []*imsPDNSessionStub
+	provider := imsPDNProviderFunc(func(_ context.Context, req lte.PDNRequest) (lte.PDNSession, error) {
+		want := lte.PDNRequest{APN: lte.DefaultAPN, PDNType: lte.DefaultPDNType}
+		if req != want {
+			t.Errorf("PDN request = %+v, want %+v", req, want)
+		}
+		session := &imsPDNSessionStub{info: lte.PDNInfo{
+			InterfaceName: "ims-test0",
+			LocalIPv4:     net.IPv4(192, 0, 2, 10),
+			PCSCFIPs:      []net.IP{net.IPv4(198, 51, 100, 20), net.IPv4(198, 51, 100, 21)},
+		}}
+		sessions = append(sessions, session)
+		return session, nil
+	})
+	cfg := withTestIPSecAlgorithms(Config{
+		Logger:   testLogger(),
+		Terminal: TerminalInfo{ID: testIMEI},
+		Access:   VoLTE(lte.Config{PDN: provider, AccessNetworkInfo: testVoLTEPANI}),
+	})
+	client, err := New(reader, &cfg)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	closeClientAfterTest(t, client)
+	if len(sessions) != 0 {
+		t.Fatal("New() opened an IMS PDN")
+	}
+	client.interfaceByName = func(name string) (*net.Interface, error) {
+		if len(sessions) == 1 {
+			return nil, interfaceErr
+		}
 		return &net.Interface{Name: name, Index: 1}, nil
 	}
-
-	tests := []struct {
-		name    string
-		ready   bool
-		wantErr bool
-	}{
-		{name: "ready IMS PDN", ready: true},
-		{name: "packet data not ready", wantErr: true},
+	if err := client.Connect(t.Context()); !errors.Is(err, interfaceErr) {
+		t.Fatalf("Connect() error = %v, want %v", err, interfaceErr)
+	}
+	if len(sessions) != 1 || sessions[0].closeCalls != 1 || reader.closeCalls != 0 {
+		t.Fatalf("after failed Connect() got %d sessions and %d reader closes", len(sessions), reader.closeCalls)
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			interfaceName := "ims-test0"
-			session := &imsPDNSessionStub{info: imsPDNInfo{
-				LocalIPv4:       net.IPv4(192, 0, 2, 10),
-				PCSCFIPs:        []net.IP{net.IPv4(198, 51, 100, 20)},
-				PacketDataReady: tt.ready,
-			}}
-			client := &Client{
-				cfg: Config{
-					Logger: slog.Default(),
-					Access: VoLTE(lte.Config{
-						InterfaceName:     interfaceName,
-						APN:               lte.DefaultAPN,
-						PDNType:           lte.DefaultPDNType,
-						AccessNetworkInfo: testVoLTEPANI,
-					}),
-				},
-				reader:          &imsPDNReaderStub{session: session},
-				interfaceByName: interfaceByName,
-			}
+	if err := client.state.reserveConnect(false); err != nil {
+		t.Fatalf("reserveConnect() retry error = %v", err)
+	}
+	setup := &connectSetup{client: client, scope: newConnectionScope()}
+	t.Cleanup(func() {
+		if err := setup.rollback(); err != nil {
+			t.Errorf("rollback() error = %v", err)
+		}
+	})
+	if err := client.openAccess(t.Context(), setup); err != nil {
+		t.Fatalf("openAccess() retry error = %v", err)
+	}
+	access := setup.access.(*voLTEAccess)
+	if err := access.SelectNextPCSCF(); err != nil {
+		t.Fatalf("SelectNextPCSCF() error = %v", err)
+	}
+	if got := access.info.DefaultPCSCFIP(); !got.Equal(net.IPv4(198, 51, 100, 21)) {
+		t.Fatalf("selected P-CSCF = %v, want 198.51.100.21", got)
+	}
+	if len(sessions) != 2 || sessions[1].closeCalls != 0 {
+		t.Fatal("P-CSCF switch opened or closed an IMS PDN session")
+	}
+	sessions[1].onClose = func() {
+		if !client.State().Connecting {
+			t.Error("client released the connection attempt before PDN cleanup")
+		}
+	}
+	if err := setup.rollback(); err != nil {
+		t.Fatalf("rollback() error = %v", err)
+	}
+	if sessions[1].closeCalls != 1 || reader.closeCalls != 0 {
+		t.Fatalf("after rollback got %d session closes and %d reader closes", sessions[1].closeCalls, reader.closeCalls)
+	}
+	if client.State().Connecting {
+		t.Fatal("client still connecting after rollback")
+	}
+}
 
-			access, err := client.openVoLTEAccess(t.Context(), &connectSetup{})
-			if tt.wantErr {
-				if err == nil {
-					if closeErr := access.Close(); closeErr != nil {
-						t.Errorf("Close() error = %v", closeErr)
-					}
-					t.Fatal("openVoLTEAccess() error = nil, want non-nil")
-				}
-				if session.closeCalls != 1 {
-					t.Fatalf("IMS PDN Close() calls = %d, want 1", session.closeCalls)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("openVoLTEAccess() error = %v", err)
-			}
-			if err := access.Close(); err != nil {
-				t.Fatalf("Close() error = %v", err)
-			}
-			if session.closeCalls != 1 {
-				t.Fatalf("IMS PDN Close() calls = %d, want 1", session.closeCalls)
-			}
-		})
+func TestCancelVoLTEConnectStartKeepsReservationDuringCleanup(t *testing.T) {
+	client := newClient(Config{Logger: testLogger()})
+	closeClientAfterTest(t, client)
+	pdn := &imsPDNSessionStub{onClose: func() {
+		if client.State().Connecting {
+			t.Error("client reports connecting while the detached PDN is closing")
+		}
+		if err := client.state.reserveConnect(false); err == nil {
+			t.Error("a new connect attempt was accepted during PDN cleanup")
+		}
+	}}
+	active := &activeConn{
+		scope:  newConnectionScope(),
+		access: &voLTEAccess{pdn: pdn},
+	}
+	if err := client.state.commitActive(active); err != nil {
+		t.Fatalf("commitActive() error = %v", err)
+	}
+	if err := client.cancelConnectStart(active, nil); err != nil {
+		t.Fatalf("cancelConnectStart() error = %v", err)
+	}
+	if pdn.closeCalls != 1 || client.State().Connecting {
+		t.Fatalf("after cancelConnectStart got %d PDN closes and Connecting = %t", pdn.closeCalls, client.State().Connecting)
+	}
+	if err := client.state.reserveConnect(false); err != nil {
+		t.Fatalf("reserveConnect() after cleanup error = %v", err)
+	}
+	client.finishConnectAttempt()
+}
+
+type failingVoLTEAttachment struct{ err error }
+
+func (a failingVoLTEAttachment) Close() error { return a.err }
+
+type voLTEPacketSessionStub struct {
+	*lteipsec.Session
+	attachment ipsec.Attachment
+}
+
+func (s voLTEPacketSessionStub) Attach(ipsec.InnerPacketProcessor) (ipsec.Attachment, error) {
+	return s.attachment, nil
+}
+
+func TestVoLTEPCSCFFailoverClosesIPSecAfterNetstackCloseError(t *testing.T) {
+	localIP, pcscf := net.IPv4(192, 0, 2, 10), net.IPv4(198, 51, 100, 20)
+	session, err := lteipsec.NewSession(localIP, pcscf, testLogger())
+	if err != nil {
+		t.Fatalf("NewSession() error = %v", err)
+	}
+	t.Cleanup(func() {
+		if err := session.Close(); err != nil {
+			t.Errorf("Close() error = %v", err)
+		}
+	})
+	closeErr := errors.New("close netstack attachment")
+	netstack, err := ipsectransport.NewNetstack(voLTEPacketSessionStub{
+		Session:    session,
+		attachment: failingVoLTEAttachment{err: closeErr},
+	})
+	if err != nil {
+		t.Fatalf("NewNetstack() error = %v", err)
+	}
+	access := &voLTEAccess{
+		info: lte.PDNInfo{
+			LocalIPv4: localIP,
+			PCSCFIPs:  []net.IP{pcscf, net.IPv4(198, 51, 100, 21)},
+		},
+		netstack: netstack,
+		ipsec:    session,
+	}
+	if err := access.SelectNextPCSCF(); !errors.Is(err, closeErr) {
+		t.Fatalf("SelectNextPCSCF() error = %v, want %v", err, closeErr)
+	}
+	if _, err := session.Attach(netstack); err == nil {
+		t.Fatal("old IPsec session still accepts attachments")
 	}
 }
 
 func TestVoLTEMediaRejectsKnownUnsupportedVoPS(t *testing.T) {
 	tests := []struct {
 		name string
-		info lte.Info
+		info lte.PDNInfo
 	}{
-		{name: "known unsupported", info: lte.Info{VoPSKnown: true}},
+		{name: "known unsupported", info: lte.PDNInfo{VoPSKnown: true}},
 	}
 
 	for _, tt := range tests {
@@ -426,14 +522,14 @@ func TestVoLTEMediaRejectsKnownUnsupportedVoPS(t *testing.T) {
 func TestVoLTEMediaUsesRegisteredSIPFamily(t *testing.T) {
 	tests := []struct {
 		name       string
-		info       lte.Info
+		info       lte.PDNInfo
 		sipLocalIP net.IP
 		remoteIP   net.IP
 		wantErr    string
 	}{
 		{
 			name: "rejects IPv4 media after IPv6 SIP registration",
-			info: lte.Info{
+			info: lte.PDNInfo{
 				LocalIPv4: net.IPv4(192, 0, 2, 10),
 				LocalIPv6: net.ParseIP("2001:db8::10"),
 			},
@@ -443,7 +539,7 @@ func TestVoLTEMediaUsesRegisteredSIPFamily(t *testing.T) {
 		},
 		{
 			name: "rejects media before SIP flow is known",
-			info: lte.Info{
+			info: lte.PDNInfo{
 				LocalIPv4: net.IPv4(192, 0, 2, 10),
 			},
 			remoteIP: net.IPv4(198, 51, 100, 20),

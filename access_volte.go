@@ -15,43 +15,12 @@ import (
 	lteipsec "github.com/damonto/ims-go/lte/ipsec"
 )
 
-type imsPDNClient interface {
-	OpenIMSPDN(context.Context, imsPDNConfig) (imsPDNSession, error)
-}
-
-type imsPDNConfig struct {
-	APN          string
-	PDNType      string
-	ProfileIndex uint8
-}
-
-type imsPDNInfo struct {
-	InterfaceName   string
-	LocalIPv4       net.IP
-	LocalIPv6       net.IP
-	PCSCFIPs        []net.IP
-	VoPSKnown       bool
-	VoPSSupported   bool
-	PacketDataReady bool
-}
-
-type imsPDNSession interface {
-	Info() imsPDNInfo
-	Close() error
-}
-
-type imsPDNMediaReadiness interface {
-	WaitMediaReady(context.Context, imsvoice.MediaConfig) error
-}
-
-var errVoLTEMediaReadinessUnavailable = errors.New("IMS PDN does not report dedicated voice bearer readiness")
-
 type voLTEAccess struct {
 	mu         sync.Mutex
-	info       lte.Info
+	info       lte.PDNInfo
 	network    voLTENetwork
 	sipLocalIP net.IP
-	pdn        imsPDNSession
+	pdn        lte.PDNSession
 	ipsec      *lteipsec.Session
 	netstack   *ipsectransport.Netstack
 	logger     *slog.Logger
@@ -59,27 +28,26 @@ type voLTEAccess struct {
 
 func (c *Client) openVoLTEAccess(ctx context.Context, setup *connectSetup) (*voLTEAccess, error) {
 	c.connectionStage(setup.progressAttempt, stageIMSPDN)
-	client, ok := c.reader.(imsPDNClient)
-	if !ok {
-		return nil, errors.New("opening VoLTE access: WWAN client does not support IMS PDN")
-	}
-	pdn, err := client.OpenIMSPDN(ctx, imsPDNConfig{
-		APN:          c.cfg.Access.VoLTE.APN,
-		PDNType:      c.cfg.Access.VoLTE.PDNType,
-		ProfileIndex: c.cfg.Access.VoLTE.ProfileIndex,
+	cfg := c.cfg.Access.VoLTE
+	pdn, err := cfg.PDN.OpenIMSPDN(ctx, lte.PDNRequest{
+		APN:     cfg.APN,
+		PDNType: cfg.PDNType,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("opening VoLTE IMS PDN: %w", err)
 	}
-	info := lteInfoFromIMSPDN(*c.cfg.Access.VoLTE, pdn.Info())
+	if pdn == nil {
+		return nil, errors.New("opening VoLTE access: IMS PDN provider returned a nil session")
+	}
 	closePDN := func(err error) (*voLTEAccess, error) {
 		return nil, errors.Join(err, pdn.Close())
 	}
-	if c.cfg.Access.VoLTE.RequireVoPS && (!info.VoPSKnown || !info.VoPSSupported) {
-		return closePDN(errors.New("opening VoLTE access: LTE IMS voice over PS support is not confirmed"))
+	if err := ctx.Err(); err != nil {
+		return closePDN(err)
 	}
-	if !info.IMSPDNConnected {
-		return closePDN(errors.New("opening VoLTE access: IMS PDN packet data is not ready"))
+	info := applyVoLTEPDNConfig(*cfg, pdn.Info())
+	if cfg.RequireVoPS && (!info.VoPSKnown || !info.VoPSSupported) {
+		return closePDN(errors.New("opening VoLTE access: LTE IMS voice over PS support is not confirmed"))
 	}
 	if len(info.LocalIPv4) == 0 && len(info.LocalIPv6) == 0 {
 		return closePDN(errors.New("opening VoLTE access: IMS PDN local address is unavailable"))
@@ -91,7 +59,6 @@ func (c *Client) openVoLTEAccess(ctx context.Context, setup *connectSetup) (*voL
 	if err != nil {
 		return closePDN(fmt.Errorf("opening VoLTE access: %w", err))
 	}
-	setup.tunnel = nil
 	return &voLTEAccess{
 		info:    info,
 		network: network,
@@ -103,7 +70,6 @@ func (c *Client) openVoLTEAccess(ctx context.Context, setup *connectSetup) (*voL
 func (a *voLTEAccess) OpenIMS(ctx context.Context, cfg accessIMSConfig) (imsAccess, error) {
 	a.mu.Lock()
 	route, ok := a.info.RouteToPCSCF()
-	accessNetworkInfo := a.info.AccessNetworkInfo
 	a.mu.Unlock()
 	if !ok {
 		return imsAccess{}, errors.New("opening IMS over VoLTE: IMS PDN route to P-CSCF is unavailable")
@@ -135,8 +101,7 @@ func (a *voLTEAccess) OpenIMS(ctx context.Context, cfg accessIMSConfig) (imsAcce
 	a.sipLocalIP = append(net.IP(nil), route.LocalIP...)
 	a.mu.Unlock()
 	return imsAccess{
-		AccessNetworkInfo: accessNetworkInfo,
-		SIP:               transport,
+		SIP: transport,
 		OpenReliableSIP: func(ctx context.Context) (imssession.Transport, error) {
 			reliableCfg := cfg
 			reliableCfg.Transport = "tcp"
@@ -258,8 +223,8 @@ func (a *voLTEAccess) openSecurity(remoteIP net.IP, session *lteipsec.Session, n
 
 func (a *voLTEAccess) openMedia(ctx context.Context, cfg imsvoice.MediaConfig) (imsvoice.MediaTransport, error) {
 	a.mu.Lock()
-	info := a.info.Clone()
-	sipLocalIP := append(net.IP(nil), a.sipLocalIP...)
+	// Reselection and shutdown replace these values without mutating their slices.
+	info, sipLocalIP := a.info, a.sipLocalIP
 	a.mu.Unlock()
 	if info.VoPSKnown && !info.VoPSSupported {
 		return nil, errors.New("opening voice media transport: LTE IMS voice over PS is unavailable")
@@ -288,13 +253,7 @@ func (a *voLTEAccess) Close() error {
 	a.pdn = nil
 	a.mu.Unlock()
 
-	var err error
-	if netstack != nil {
-		err = errors.Join(err, netstack.Close())
-	}
-	if ipsecSession != nil {
-		err = errors.Join(err, ipsecSession.Close())
-	}
+	err := closeVoLTESecurity(netstack, ipsecSession)
 	if pdn != nil {
 		err = errors.Join(err, pdn.Close())
 	}
@@ -320,15 +279,8 @@ func (a *voLTEAccess) SelectNextPCSCF() error {
 	a.ipsec = nil
 	a.sipLocalIP = nil
 	a.mu.Unlock()
-	if netstack != nil {
-		if err := netstack.Close(); err != nil {
-			return fmt.Errorf("selecting next P-CSCF: closing previous userspace network stack: %w", err)
-		}
-	}
-	if ipsecSession != nil {
-		if err := ipsecSession.Close(); err != nil {
-			return fmt.Errorf("selecting next P-CSCF: closing previous LTE IPsec session: %w", err)
-		}
+	if err := closeVoLTESecurity(netstack, ipsecSession); err != nil {
+		return fmt.Errorf("selecting next P-CSCF: %w", err)
 	}
 	a.mu.Lock()
 	a.info = next
@@ -336,27 +288,22 @@ func (a *voLTEAccess) SelectNextPCSCF() error {
 	return nil
 }
 
-func lteInfoFromIMSPDN(cfg lte.Config, pdn imsPDNInfo) lte.Info {
-	interfaceName := cfg.InterfaceName
-	if pdn.InterfaceName != "" {
-		interfaceName = pdn.InterfaceName
+func closeVoLTESecurity(netstack *ipsectransport.Netstack, ipsecSession *lteipsec.Session) error {
+	var err error
+	if netstack != nil {
+		if closeErr := netstack.Close(); closeErr != nil {
+			err = fmt.Errorf("closing VoLTE userspace network stack: %w", closeErr)
+		}
 	}
-	info := lte.Info{
-		InterfaceName:     interfaceName,
-		LocalIPv4:         append(net.IP(nil), pdn.LocalIPv4...),
-		LocalIPv6:         append(net.IP(nil), pdn.LocalIPv6...),
-		PCSCFIPs:          cloneNetIPs(pdn.PCSCFIPs),
-		AccessNetworkInfo: cfg.AccessNetworkInfo,
-		VoPSKnown:         pdn.VoPSKnown,
-		VoPSSupported:     pdn.VoPSSupported,
-		IMSPDNConnected:   pdn.PacketDataReady,
+	if ipsecSession != nil {
+		if closeErr := ipsecSession.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("closing LTE IPsec session: %w", closeErr))
+		}
 	}
-	if len(cfg.LocalIPv4) != 0 {
-		info.LocalIPv4 = append(net.IP(nil), cfg.LocalIPv4...)
-	}
-	if len(cfg.LocalIPv6) != 0 {
-		info.LocalIPv6 = append(net.IP(nil), cfg.LocalIPv6...)
-	}
+	return err
+}
+
+func applyVoLTEPDNConfig(cfg lte.Config, info lte.PDNInfo) lte.PDNInfo {
 	if len(cfg.PCSCFIPs) != 0 {
 		info.PCSCFIPs = cloneNetIPs(cfg.PCSCFIPs)
 	}

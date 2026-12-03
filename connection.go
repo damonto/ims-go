@@ -399,7 +399,8 @@ func (c *Client) commitConnect(setup *connectSetup) (*activeConn, error) {
 
 func (s *connectSetup) rollback() error {
 	if s.client != nil {
-		s.client.finishConnectAttempt()
+		// A new attempt may reuse the same modem and network interface.
+		defer s.client.finishConnectAttempt()
 	}
 	if s.setupStop != nil {
 		s.setupStop()
@@ -453,6 +454,7 @@ func (c *Client) cancelConnectStart(active *activeConn, runDone <-chan struct{})
 	if !c.detachActive(active) {
 		return nil
 	}
+	defer c.state.finishAccessClose()
 
 	closeCtx, cancel := context.WithTimeout(context.Background(), defaultCloseTimeout)
 	defer cancel()
@@ -656,10 +658,6 @@ func (r *imsStack) close() error {
 	}
 	*r = imsStack{}
 	return err
-}
-
-func (c *Client) startReconnect() bool {
-	return c.state.startReconnect()
 }
 
 func (c *Client) finishReconnect() {
@@ -954,7 +952,7 @@ func (r *connectionRunner) reconnectAfterIMSFailure(cause error) bool {
 		r.client.clearSWUPDNTypeRestrictionAfterDisconnect(cause)
 	}
 
-	if !r.client.startReconnect() {
+	if !r.client.state.startReconnectAfterAccessClose() {
 		r.client.emitStatusError(StatusFailed, runErr)
 		return false
 	}

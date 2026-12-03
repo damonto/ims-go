@@ -36,13 +36,16 @@ Set `Config.Access` using `ims.VoWiFi` or `ims.VoLTE`. Provide carrier settings
 through `Config.Carriers` and `Config.WFC`. If you configure IMS without a
 matching profile, set `Config.IMS.IPSecIntegrityAlgorithms` explicitly.
 
+For VoLTE, set `lte.Config.PDN` to an implementation of `lte.IMSPDNProvider`.
+It opens the modem's IMS PDN and configures the host interface and routes.
+The client opens a session on connect and releases it on disconnect.
+
 `ims.New` takes ownership of the SIM reader. Use `Client.Connect` to register
 and `Client.Close` to disconnect and release the reader. See the
 [Go API reference](https://pkg.go.dev/github.com/damonto/ims-go).
 
-Service availability depends on carrier provisioning and hardware. The QCOM
-and MBIM VoLTE adapters require Linux. Voice applications provide their own
-audio capture and playback.
+Service availability depends on carrier provisioning and hardware. Voice
+applications provide their own audio capture and playback.
 
 The `ims/voice` package provides EVS SDP negotiation and RTP payload handling.
 Applications using EVS supply their own encoder and decoder.

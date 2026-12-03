@@ -13,10 +13,8 @@ func TestConfigNormalized(t *testing.T) {
 		wantErr string
 	}{
 		{name: "defaults", cfg: Config{}},
-		{name: "invalid local ip", cfg: Config{LocalIPv4: net.IP{1, 2, 3}}, wantErr: "invalid IP address"},
+		{name: "invalid pcscf address", cfg: Config{PCSCFIPs: []net.IP{{1, 2, 3}}}, wantErr: "invalid IP address"},
 		{name: "empty pcscf entry", cfg: Config{PCSCFIPs: []net.IP{nil}}, wantErr: "address 0 is empty"},
-		{name: "ipv4 pdn rejects ipv6 override", cfg: Config{PDNType: "ipv4", LocalIPv6: net.ParseIP("2001:db8::1")}, wantErr: "local ipv6 requires"},
-		{name: "ipv6 pdn rejects ipv4 override", cfg: Config{PDNType: "ipv6", LocalIPv4: net.IPv4(192, 0, 2, 1)}, wantErr: "local ipv4 requires"},
 	}
 
 	for _, tt := range tests {
@@ -93,13 +91,13 @@ func TestNormalizeAccessNetworkInfo(t *testing.T) {
 }
 
 func TestInfoLocalIPForRemote(t *testing.T) {
-	info := Info{
+	info := PDNInfo{
 		LocalIPv4: net.IPv4(10, 0, 0, 2),
 		LocalIPv6: net.ParseIP("2001:db8::2"),
 	}
 	tests := []struct {
 		name   string
-		info   Info
+		info   PDNInfo
 		remote net.IP
 		want   net.IP
 	}{
@@ -108,16 +106,16 @@ func TestInfoLocalIPForRemote(t *testing.T) {
 		{name: "unknown remote prefers ipv6", info: info, want: net.ParseIP("2001:db8::2")},
 		{
 			name: "unknown remote follows default pcscf family",
-			info: Info{
+			info: PDNInfo{
 				LocalIPv4: net.IPv4(10, 0, 0, 2),
 				LocalIPv6: net.ParseIP("2001:db8::2"),
 				PCSCFIPs:  []net.IP{net.IPv4(198, 51, 100, 10)},
 			},
 			want: net.IPv4(10, 0, 0, 2),
 		},
-		{name: "ipv4 remote without local ipv4 returns nil", info: Info{LocalIPv6: net.ParseIP("2001:db8::2")}, remote: net.IPv4(198, 51, 100, 1)},
+		{name: "ipv4 remote without local ipv4 returns nil", info: PDNInfo{LocalIPv6: net.ParseIP("2001:db8::2")}, remote: net.IPv4(198, 51, 100, 1)},
 		{name: "invalid remote returns nil", info: info, remote: net.IP{1, 2, 3}},
-		{name: "invalid local address returns nil", info: Info{LocalIPv6: net.IP{1, 2, 3}}, remote: net.ParseIP("2001:db8::1")},
+		{name: "invalid local address returns nil", info: PDNInfo{LocalIPv6: net.IP{1, 2, 3}}, remote: net.ParseIP("2001:db8::1")},
 	}
 
 	for _, tt := range tests {
@@ -137,7 +135,7 @@ func TestInfoLocalIPForRemote(t *testing.T) {
 }
 
 func TestInfoRouteTo(t *testing.T) {
-	info := Info{
+	info := PDNInfo{
 		LocalIPv4: net.IPv4(10, 0, 0, 2),
 		LocalIPv6: net.ParseIP("2001:db8::2"),
 		PCSCFIPs:  []net.IP{net.ParseIP("2001:db8::1")},
@@ -186,14 +184,14 @@ func TestInfoRouteTo(t *testing.T) {
 func TestInfoRouteToPCSCF(t *testing.T) {
 	tests := []struct {
 		name       string
-		info       Info
+		info       PDNInfo
 		wantLocal  net.IP
 		wantRemote net.IP
 		wantOK     bool
 	}{
 		{
 			name: "skips unusable pcscf family",
-			info: Info{
+			info: PDNInfo{
 				LocalIPv6: net.ParseIP("2001:db8::2"),
 				PCSCFIPs: []net.IP{
 					net.IPv4(192, 0, 2, 1),
@@ -206,14 +204,14 @@ func TestInfoRouteToPCSCF(t *testing.T) {
 		},
 		{
 			name: "returns false without matching local address",
-			info: Info{
+			info: PDNInfo{
 				LocalIPv6: net.ParseIP("2001:db8::2"),
 				PCSCFIPs:  []net.IP{net.IPv4(192, 0, 2, 1)},
 			},
 		},
 		{
 			name: "dual stack prefers ipv6",
-			info: Info{
+			info: PDNInfo{
 				LocalIPv4: net.IPv4(192, 0, 2, 10),
 				LocalIPv6: net.ParseIP("2001:db8::10"),
 				PCSCFIPs: []net.IP{
@@ -227,7 +225,7 @@ func TestInfoRouteToPCSCF(t *testing.T) {
 		},
 		{
 			name: "skips malformed modem address",
-			info: Info{
+			info: PDNInfo{
 				LocalIPv4: net.IPv4(192, 0, 2, 10),
 				PCSCFIPs: []net.IP{
 					{1, 2, 3},
@@ -262,13 +260,13 @@ func TestInfoRouteToPCSCF(t *testing.T) {
 func TestInfoWithNextPCSCF(t *testing.T) {
 	tests := []struct {
 		name       string
-		info       Info
+		info       PDNInfo
 		wantOK     bool
 		wantRemote net.IP
 	}{
 		{
 			name: "rotates to next usable address",
-			info: Info{
+			info: PDNInfo{
 				LocalIPv4: net.IPv4(192, 0, 2, 10),
 				LocalIPv6: net.ParseIP("2001:db8::10"),
 				PCSCFIPs: []net.IP{
@@ -281,7 +279,7 @@ func TestInfoWithNextPCSCF(t *testing.T) {
 		},
 		{
 			name: "skips address without matching local family",
-			info: Info{
+			info: PDNInfo{
 				LocalIPv4: net.IPv4(192, 0, 2, 10),
 				PCSCFIPs: []net.IP{
 					net.IPv4(192, 0, 2, 20),
@@ -294,7 +292,7 @@ func TestInfoWithNextPCSCF(t *testing.T) {
 		},
 		{
 			name: "single usable address",
-			info: Info{
+			info: PDNInfo{
 				LocalIPv4: net.IPv4(192, 0, 2, 10),
 				PCSCFIPs:  []net.IP{net.IPv4(192, 0, 2, 20)},
 			},
@@ -302,7 +300,7 @@ func TestInfoWithNextPCSCF(t *testing.T) {
 		},
 		{
 			name: "dual stack exhausts ipv6 before ipv4",
-			info: Info{
+			info: PDNInfo{
 				LocalIPv4: net.IPv4(192, 0, 2, 10),
 				LocalIPv6: net.ParseIP("2001:db8::10"),
 				PCSCFIPs: []net.IP{
@@ -336,12 +334,12 @@ func TestInfoWithNextPCSCF(t *testing.T) {
 func TestInfoDefaultPCSCFIPSkipsUnusableAddress(t *testing.T) {
 	tests := []struct {
 		name string
-		info Info
+		info PDNInfo
 		want net.IP
 	}{
 		{
 			name: "skips unusable ipv4",
-			info: Info{
+			info: PDNInfo{
 				LocalIPv6: net.ParseIP("2001:db8::10"),
 				PCSCFIPs: []net.IP{
 					net.IPv4(192, 0, 2, 20),
@@ -364,12 +362,12 @@ func TestInfoDefaultPCSCFIPSkipsUnusableAddress(t *testing.T) {
 func TestInfoPCSCFFailoverSequence(t *testing.T) {
 	tests := []struct {
 		name string
-		info Info
+		info PDNInfo
 		want []net.IP
 	}{
 		{
 			name: "dual stack tries ipv6 then ipv4 without wrapping",
-			info: Info{
+			info: PDNInfo{
 				LocalIPv4: net.IPv4(192, 0, 2, 10),
 				LocalIPv6: net.ParseIP("2001:db8::10"),
 				PCSCFIPs: []net.IP{

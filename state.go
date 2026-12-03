@@ -85,21 +85,22 @@ type ClientState struct {
 }
 
 type clientState struct {
-	done         chan struct{}
-	mu           sync.Mutex
-	status       ClientStatus
-	lastErr      error
-	progress     ConnectionProgress
-	closed       bool
-	connecting   bool
-	reconnecting bool
-	active       *activeConn
-	closeWG      sync.WaitGroup
-	closeOnce    sync.Once
-	closeErr     error // Published by closeOnce to all concurrent Close callers.
-	swuBackoff   swuBackoffGate
-	swuPDNTypes  swuPDNTypeRestrictionGate
-	reconnectSeq atomic.Uint64
+	done          chan struct{}
+	mu            sync.Mutex
+	status        ClientStatus
+	lastErr       error
+	progress      ConnectionProgress
+	closed        bool
+	connecting    bool
+	closingAccess bool
+	reconnecting  bool
+	active        *activeConn
+	closeWG       sync.WaitGroup
+	closeOnce     sync.Once
+	closeErr      error // Published by closeOnce to all concurrent Close callers.
+	swuBackoff    swuBackoffGate
+	swuPDNTypes   swuPDNTypeRestrictionGate
+	reconnectSeq  atomic.Uint64
 }
 
 func (c *Client) State() ClientState {
@@ -192,7 +193,7 @@ func (s *clientState) reserveConnect(internal bool) error {
 	if s.active != nil {
 		return errors.New("already connected")
 	}
-	if s.connecting || (!internal && s.reconnecting) {
+	if s.connecting || s.closingAccess || (!internal && s.reconnecting) {
 		return errors.New("connection in progress")
 	}
 	s.connecting = true
@@ -239,7 +240,15 @@ func (s *clientState) detachActive(active *activeConn) bool {
 		return false
 	}
 	s.active = nil
+	// Hold the connect reservation while the detached access is closing.
+	s.closingAccess = true
 	return true
+}
+
+func (s *clientState) finishAccessClose() {
+	s.mu.Lock()
+	s.closingAccess = false
+	s.mu.Unlock()
 }
 
 func (s *clientState) isClosed() bool {
@@ -249,9 +258,10 @@ func (s *clientState) isClosed() bool {
 	return closed
 }
 
-func (s *clientState) startReconnect() bool {
+func (s *clientState) startReconnectAfterAccessClose() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.closingAccess = false
 	if s.closed || s.reconnecting {
 		return false
 	}
