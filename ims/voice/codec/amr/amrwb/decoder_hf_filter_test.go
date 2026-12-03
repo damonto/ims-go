@@ -1,6 +1,40 @@
 package amrwb
 
-import "testing"
+import (
+	"math/rand/v2"
+	"testing"
+
+	"github.com/damonto/ims-go/ims/voice/codec/amr/fxp"
+)
+
+func TestHighBandFilterPreservesSaturation(t *testing.T) {
+	random := rand.New(rand.NewPCG(6, 7))
+	for _, taps := range []*[hfFIRMemory + 1]int16{&fir6k7k, &fir7k} {
+		for _, amplitude := range []int32{firInputLimit(taps), 32768} {
+			for range 64 {
+				var signal [subframeSamples16k]int16
+				var memory [hfFIRMemory]int16
+				for i := range signal {
+					signal[i] = int16(random.Int32N(2*amplitude) - amplitude)
+				}
+				for i := range memory {
+					memory[i] = int16(random.Int32N(2*amplitude) - amplitude)
+				}
+				got := filterHighBand(signal, memory, taps, firInputLimit(taps))
+				input := append(memory[:], signal[:]...)
+				for i, sample := range got.signal {
+					var acc int32
+					for j, tap := range taps {
+						acc = fxp.LMac(acc, input[i+j], tap)
+					}
+					if want := fxp.Round(acc); sample != want {
+						t.Fatalf("amplitude %d, sample %d: got %d, want %d", amplitude, i, sample, want)
+					}
+				}
+			}
+		}
+	}
+}
 
 func TestBandPass6k7kImpulse(t *testing.T) {
 	var signal [subframeSamples16k]int16

@@ -565,15 +565,12 @@ func (s *codebookSearch) scaleImpulse(h []int16, pulseCount int) {
 
 func impulseSelfCorrelations(h []int16) [codeTrackCount][acelp4TrackPositions]int16 {
 	var out [codeTrackCount][acelp4TrackPositions]int16
-	for track := range codeTrackCount {
-		for slot := range acelp4TrackPositions {
-			pos := track + slot*codeTrackCount
-			acc := int32(0x8000)
-			for i := range subframeSamples - pos {
-				acc = fxp.LMac(acc, h[i], h[i])
-			}
-			out[track][slot] = fxp.ExtractH(acc)
-		}
+	acc := int32(0x8000)
+	// The correlation at each position is a prefix of the same products.
+	for i := range subframeSamples {
+		acc = fxp.LMac(acc, h[i], h[i])
+		pos := subframeSamples - 1 - i
+		out[pos%codeTrackCount][pos/codeTrackCount] = fxp.ExtractH(acc)
 	}
 	return out
 }
@@ -583,27 +580,25 @@ func impulseCrossCorrelations(
 	sign []int16,
 ) [codeTrackCount][acelp4TrackPositions * acelp4TrackPositions]int16 {
 	var out [codeTrackCount][acelp4TrackPositions * acelp4TrackPositions]int16
-	for trackX := range codeTrackCount {
-		trackY := (trackX + 1) & 3
-		for xSlot := range acelp4TrackPositions {
-			x := trackX + xSlot*codeTrackCount
-			for ySlot := range acelp4TrackPositions {
-				y := trackY + ySlot*codeTrackCount
-				start := x
-				start = max(start, y)
-
-				acc := int32(0x8000)
-				for i := start; i < subframeSamples; i++ {
-					acc = fxp.LMac(acc, h[i-x], h[i-y])
-				}
-				corr := fxp.ExtractH(acc)
-				if sign[x] < 0 {
-					corr = fxp.Mult(corr, invertedCodebookSign(sign[y]))
-				} else {
-					corr = fxp.Mult(corr, sign[y])
-				}
-				out[trackX][xSlot*acelp4TrackPositions+ySlot] = corr
+	// Adjacent tracks have odd lags. Pairs with the same lag differ only in
+	// overlap length, so accumulate their common prefix in reference order.
+	for lag := 1; lag < subframeSamples; lag += 2 {
+		x, y := subframeSamples-1-lag, subframeSamples-1
+		// Orient each pair from track x to its next track, including 3 to 0.
+		if lag%codeTrackCount != 1 {
+			x, y = y, x
+		}
+		acc := int32(0x8000)
+		for i := range subframeSamples - lag {
+			acc = fxp.LMac(acc, h[i], h[i+lag])
+			multiplier := sign[y]
+			if sign[x] < 0 {
+				multiplier = invertedCodebookSign(multiplier)
 			}
+			slot := x/codeTrackCount*acelp4TrackPositions + y/codeTrackCount
+			out[x%codeTrackCount][slot] = fxp.Mult(fxp.ExtractH(acc), multiplier)
+			x--
+			y--
 		}
 	}
 	return out

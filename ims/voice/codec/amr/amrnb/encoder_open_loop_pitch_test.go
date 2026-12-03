@@ -1,9 +1,36 @@
 package amrnb
 
 import (
+	"math/rand/v2"
 	"slices"
 	"testing"
+
+	"github.com/damonto/ims-go/ims/voice/codec/amr/fxp"
 )
+
+func TestPitchCorrelationsPreserveSaturation(t *testing.T) {
+	random := rand.New(rand.NewPCG(4, 75))
+	for _, amplitude := range []int32{1000, 16384, 32768} {
+		for _, frameLen := range []int{FrameSamples / 2, FrameSamples} {
+			var scaled [pitchMax + FrameSamples]int16
+			for range 32 {
+				for i := range scaled {
+					scaled[i] = int16(random.Int32N(2*amplitude) - amplitude)
+				}
+				got := computePitchCorrelations(scaled[:], pitchMin, pitchMax, frameLen)
+				for lag := pitchMin; lag <= pitchMax; lag++ {
+					var want int32
+					for i := pitchMax; i < pitchMax+frameLen; i++ {
+						want = fxp.LMac(want, scaled[i], scaled[i-lag])
+					}
+					if got[lag] != want {
+						t.Fatalf("amplitude %d, frame length %d, lag %d: got %d, want %d", amplitude, frameLen, lag, got[lag], want)
+					}
+				}
+			}
+		}
+	}
+}
 
 func TestOpenLoopPitch(t *testing.T) {
 	tests := []struct {

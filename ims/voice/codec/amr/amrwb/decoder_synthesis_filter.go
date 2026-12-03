@@ -33,14 +33,14 @@ func wbSynthesisFilter(a []int16, x []int16, memory []int16) (wbSynthesisResult,
 	var history [lpcOrder16k + subframeSamples16k]int16
 	copy(history[:order], memory)
 
-	shift := fxp.Sub16(fxp.NormS(a[0]), 2)
+	shift := fxp.NormS(a[0]) + 1
 	a0 := fxp.Shr16(a[0], 1)
 	for i := range x {
 		sum := fxp.LMult(x[i], a0)
 		for j := 1; j <= order; j++ {
 			sum = fxp.LMsu(sum, a[j], history[order+i-j])
 		}
-		sum = fxp.Shl32(sum, fxp.Add16(3, shift))
+		sum = fxp.Shl32(sum, shift)
 		sample := fxp.Round(sum)
 		history[order+i] = sample
 		out.signal[i] = sample
@@ -69,24 +69,26 @@ func synthesisFilter32(
 	copy(high[:], memoryHigh[:])
 	copy(low[:], memoryLow[:])
 
-	shift := fxp.Sub16(fxp.NormS(a[0]), 2)
+	shift := fxp.NormS(a[0]) + 1
 	a0 := fxp.Shr16(a[0], fxp.Add16(4, qNew))
+	coeffs := (*[lpcOrder]int16)(a[1:])
 	for i := range exc {
 		base := lpcOrder + i
+		lowHistory := (*[lpcOrder]int16)(low[i:])
+		highHistory := (*[lpcOrder]int16)(high[i:])
 		acc := int32(0)
-		for j := 1; j <= lpcOrder; j++ {
-			acc = fxp.LMsu(acc, low[base-j], a[j])
+		for j, coefficient := range coeffs {
+			acc = fxp.LMsu(acc, lowHistory[lpcOrder-1-j], coefficient)
 		}
 		acc = fxp.Shr32(acc, 12)
 		acc = fxp.LMac(acc, exc[i], a0)
-		for j := 1; j <= lpcOrder; j++ {
-			acc = fxp.LMsu(acc, high[base-j], a[j])
+		for j, coefficient := range coeffs {
+			acc = fxp.LMsu(acc, highHistory[lpcOrder-1-j], coefficient)
 		}
-		acc = fxp.Shl32(acc, fxp.Add16(3, shift))
-		hi := fxp.ExtractH(acc)
-		high[base] = hi
-		acc = fxp.Shr32(acc, 4)
-		low[base] = fxp.ExtractL(fxp.LMsu(acc, hi, 2048))
+		acc = fxp.Shl32(acc, shift)
+		high[base] = fxp.ExtractH(acc)
+		// Bits 4 through 15 hold the residue below the high word.
+		low[base] = int16((acc >> 4) & 0x0fff)
 	}
 	copy(out.high[:], high[lpcOrder:lpcOrder+len(exc)])
 	copy(out.low[:], low[lpcOrder:lpcOrder+len(exc)])

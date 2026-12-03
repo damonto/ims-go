@@ -651,9 +651,9 @@ func TestAMRPayloadCodecAppend(t *testing.T) {
 				t.Fatalf("AMRPayloadCodec.Marshal() error = %v", err)
 			}
 			want := append([]byte{0xaa, 0xbb}, wire...)
-			dst := make([]byte, 2, len(want))
-			copy(dst, want[:2])
-			got, err := codec.Append(dst, payload)
+			dst := bytes.Repeat([]byte{0xff}, len(want))
+			copy(dst[:2], want[:2])
+			got, err := codec.Append(dst[:2], payload)
 			if err != nil {
 				t.Fatalf("AMRPayloadCodec.Append() error = %v", err)
 			}
@@ -662,6 +662,15 @@ func TestAMRPayloadCodecAppend(t *testing.T) {
 			}
 			if &got[0] != &dst[0] {
 				t.Fatal("AMRPayloadCodec.Append() did not reuse destination capacity")
+			}
+
+			// Frame data may already follow the destination header area.
+			copy(dst[4:], payload.Frames[0].Data)
+			inPlace := payload
+			inPlace.Frames = []AMRFrame{{FrameType: 9, Quality: true, Data: dst[4:]}}
+			got, err = codec.Append(dst[:2], inPlace)
+			if err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("AMRPayloadCodec.Append() with reused frame data = %x, %v, want %x", got, err, want)
 			}
 		})
 	}
@@ -687,6 +696,69 @@ func TestAMRBandwidthEfficientPayloadPreservesSpeechBits(t *testing.T) {
 	}
 	if !bytes.Equal(got.Frames[0].Data, frame.Data) {
 		t.Fatalf("frame data = %x, want %x", got.Frames[0].Data, frame.Data)
+	}
+}
+
+func TestAMRPayloadUnmarshalIntoReusesBuffers(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		octetAlign bool
+	}{
+		{name: "octet aligned", octetAlign: true},
+		{name: "bandwidth efficient"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			codec := AMRPayloadCodec{Media: NegotiatedMedia{AudioFormat: AudioFormat{
+				Codec: CodecAMRWB, OctetAlign: tt.octetAlign,
+			}}}
+			speech := AMRFrame{FrameType: 8, Quality: true, Data: bytes.Repeat([]byte{0x98}, 60)}
+			sid := AMRFrame{FrameType: 9, Data: []byte{1, 2, 3, 4, 5}}
+			want := AMRPayload{CMR: 3, Frames: []AMRFrame{speech, sid, {FrameType: 15}, speech}}
+			wire, err := codec.Marshal(want)
+			if err != nil {
+				t.Fatal(err)
+			}
+			shortWire, err := codec.Marshal(AMRPayload{CMR: 9, Frames: []AMRFrame{sid}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var frames [4]AMRFrame
+			var data [4][60]byte
+			for i := range frames {
+				frames[i].Data = data[i][:0]
+			}
+			dst := AMRPayload{Frames: frames[:0]}
+			allocs := testing.AllocsPerRun(1, func() {
+				for _, packet := range [][]byte{wire, shortWire, wire} {
+					if err := codec.UnmarshalInto(&dst, packet); err != nil {
+						t.Fatal(err)
+					}
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("decoding with reusable buffers allocated %g times, want 0", allocs)
+			}
+			check := func() {
+				t.Helper()
+				if dst.CMR != want.CMR || len(dst.Frames) != len(want.Frames) || &dst.Frames[0] != &frames[0] {
+					t.Fatalf("decoded payload = %+v, want %+v in the supplied frame buffer", dst, want)
+				}
+				for i, frame := range dst.Frames {
+					wantFrame := want.Frames[i]
+					if frame.FrameType != wantFrame.FrameType || frame.Quality != wantFrame.Quality ||
+						!bytes.Equal(frame.Data, wantFrame.Data) || cap(frame.Data) != len(data[i]) || &frame.Data[:1][0] != &data[i][0] {
+						t.Fatalf("frame %d = %+v, want %+v in the supplied data buffer", i, frame, wantFrame)
+					}
+				}
+			}
+			check()
+			for n := range len(wire) {
+				if err := codec.UnmarshalInto(&dst, wire[:n]); err == nil {
+					t.Fatalf("accepted truncated packet of %d bytes", n)
+				}
+				check()
+			}
+		})
 	}
 }
 

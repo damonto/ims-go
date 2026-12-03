@@ -287,13 +287,28 @@ func hpMax(corr []int32, scaled []int16, frameLen int, lagMaxValue int, lagMinVa
 
 func computePitchCorrelations(scaled []int16, pitMin int, pitMax int, frameLen int) [pitchMax + 1]int32 {
 	var corr [pitchMax + 1]int32
-	current := pitchMax
+	current := scaled[pitchMax : pitchMax+frameLen]
+	var energy int64
+	for _, sample := range scaled[pitchMax-pitMax : pitchMax+frameLen] {
+		energy += int64(sample) * int64(sample)
+	}
+	// By Cauchy-Schwarz, the absolute sum of products in any prefix is
+	// bounded by the energy of the whole buffer. Leave room for doubling.
+	unsaturated := energy <= int64(fxp.Max32)/2
 	for lag := pitMin; lag <= pitMax; lag++ {
+		past := scaled[pitchMax-lag : pitchMax-lag+frameLen]
 		acc := int32(0)
-		for i := range frameLen {
-			acc = fxp.Add32(acc, fxp.LMult(scaled[current+i], scaled[current+i-lag]))
+		if unsaturated {
+			for i, sample := range current {
+				acc += int32(sample) * int32(past[i])
+			}
+			corr[lag] = acc << 1
+		} else {
+			for i, sample := range current {
+				acc = fxp.LMac(acc, sample, past[i])
+			}
+			corr[lag] = acc
 		}
-		corr[lag] = acc
 	}
 	return corr
 }

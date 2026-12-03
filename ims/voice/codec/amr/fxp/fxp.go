@@ -156,11 +156,11 @@ func DivS(var1, var2 int16) int16 {
 
 // LMult returns 2*a*b with 32-bit AMR saturation.
 func LMult(a, b int16) int32 {
-	product := int64(a) * int64(b)
+	product := int32(a) * int32(b)
 	if product == 0x40000000 {
 		return Max32
 	}
-	return int32(product << 1)
+	return product << 1
 }
 
 // LMac returns acc + 2*a*b with 32-bit AMR saturation after each operation.
@@ -359,5 +359,12 @@ func Saturate16(v int32) int16 {
 
 // Saturate32 clamps v to signed 32-bit range.
 func Saturate32(v int64) int32 {
-	return int32(min(max(v, int64(Min32)), int64(Max32)))
+	narrowed := int32(v)
+	if int64(narrowed) == v {
+		return narrowed
+	}
+	if v < 0 {
+		return Min32
+	}
+	return Max32
 }

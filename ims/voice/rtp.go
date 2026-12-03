@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
+	"slices"
 	"strings"
 	"time"
 )
@@ -308,59 +310,93 @@ func (c AMRPayloadCodec) Append(dst []byte, p AMRPayload) ([]byte, error) {
 	return appendAMRBandwidthEfficient(dst, mediaCodec, p)
 }
 
-// Unmarshal parses one AMR RTP payload.
+// Unmarshal parses one AMR RTP payload and returns independently owned frame data.
 func (c AMRPayloadCodec) Unmarshal(data []byte) (AMRPayload, error) {
-	mediaCodec := normalizedAMRCodec(c.Media.Codec)
-	if mediaCodec != CodecAMR && mediaCodec != CodecAMRWB {
-		return AMRPayload{}, fmt.Errorf("unmarshaling AMR payload: media codec is %s", c.Media.Codec)
-	}
-	if c.Media.OctetAlign {
-		return unmarshalAMROctetAligned(mediaCodec, data)
-	}
-	return unmarshalAMRBandwidthEfficient(mediaCodec, data)
+	var payload AMRPayload
+	err := c.UnmarshalInto(&payload, data)
+	return payload, err
 }
 
-func unmarshalAMROctetAligned(codec AudioCodec, payload []byte) (AMRPayload, error) {
-	if len(payload) < 2 {
-		return AMRPayload{}, errors.New("unmarshaling AMR octet-aligned payload: payload is too short")
+// UnmarshalInto parses one AMR RTP payload into dst. It reuses dst.Frames up to
+// its capacity and each slot's Data buffer when it fits. The Data buffers must
+// be disjoint from one another and from data. A successful call may overwrite
+// slices retained from a prior call. On error, dst and its buffers are unchanged.
+func (c AMRPayloadCodec) UnmarshalInto(dst *AMRPayload, data []byte) error {
+	if dst == nil {
+		return errors.New("unmarshaling AMR payload: nil destination")
 	}
-	result := AMRPayload{CMR: int(payload[0] >> amrCMRShift)}
+	mediaCodec := normalizedAMRCodec(c.Media.Codec)
+	if mediaCodec != CodecAMR && mediaCodec != CodecAMRWB {
+		return fmt.Errorf("unmarshaling AMR payload: media codec is %s", c.Media.Codec)
+	}
+	if c.Media.OctetAlign {
+		return unmarshalAMROctetAligned(dst, mediaCodec, data)
+	}
+	return unmarshalAMRBandwidthEfficient(dst, mediaCodec, data)
+}
+
+func unmarshalAMROctetAligned(dst *AMRPayload, codec AudioCodec, payload []byte) error {
+	if len(payload) < 2 {
+		return errors.New("unmarshaling AMR octet-aligned payload: payload is too short")
+	}
+	// The table of contents comes before all speech data. Validate the
+	// complete packet before resizing or overwriting caller-owned buffers.
 	offset := 1
+	var speechBytes uint64
 	for {
 		if offset >= len(payload) {
-			return AMRPayload{}, errors.New("unmarshaling AMR octet-aligned payload: table of contents is truncated")
+			return errors.New("unmarshaling AMR octet-aligned payload: table of contents is truncated")
 		}
 		var toc AMRToCEntry
 		if err := toc.UnmarshalBinary(payload[offset : offset+1]); err != nil {
-			return AMRPayload{}, err
+			return err
 		}
 		offset++
 		frameBytes, err := amrFrameBytes(codec, toc.FrameType)
 		if err != nil {
-			return AMRPayload{}, fmt.Errorf("unmarshaling AMR octet-aligned payload: %w", err)
+			return fmt.Errorf("unmarshaling AMR octet-aligned payload: %w", err)
 		}
-		result.Frames = append(result.Frames, AMRFrame{
-			FrameType: toc.FrameType,
-			Quality:   toc.Quality,
-			Data:      make([]byte, frameBytes),
-		})
+		speechBytes += uint64(frameBytes)
 		if !toc.Follow {
 			break
 		}
 	}
-	for i := range result.Frames {
-		end := offset + len(result.Frames[i].Data)
-		if end > len(payload) {
-			return AMRPayload{}, errors.New("unmarshaling AMR octet-aligned payload: speech data is truncated")
-		}
-		copy(result.Frames[i].Data, payload[offset:end])
+	if speechBytes > uint64(len(payload)-offset) {
+		return errors.New("unmarshaling AMR octet-aligned payload: speech data is truncated")
+	}
+	frames := resizeAMRFrames(dst.Frames, offset-1)
+	for i := range frames {
+		toc := amrToCFromOctet(payload[i+1])
+		size, _ := amrFrameBytes(codec, toc.FrameType)
+		end := offset + size
+		copy(prepareAMRFrame(&frames[i], toc, size), payload[offset:end])
 		offset = end
 	}
-	return result, nil
+	*dst = AMRPayload{CMR: int(payload[0] >> amrCMRShift), Frames: frames}
+	return nil
+}
+
+func resizeAMRFrames(frames []AMRFrame, count int) []AMRFrame {
+	// Retain data buffers for frames past the last packet's length.
+	frames = frames[:cap(frames)]
+	if count > len(frames) {
+		frames = slices.Grow(frames, count-len(frames))
+	}
+	return frames[:count]
+}
+
+func prepareAMRFrame(frame *AMRFrame, toc AMRToCEntry, size int) []byte {
+	frame.FrameType, frame.Quality = toc.FrameType, toc.Quality
+	if frame.Data == nil || cap(frame.Data) < size {
+		frame.Data = make([]byte, size)
+	} else {
+		frame.Data = frame.Data[:size]
+	}
+	return frame.Data
 }
 
 func appendAMROctetAligned(dst []byte, codec AudioCodec, payload AMRPayload) ([]byte, error) {
-	cmr, err := validateAMRPayloadFrames(codec, payload, "marshaling AMR octet-aligned payload")
+	cmr, _, err := validateAMRPayloadFrames(codec, payload, "marshaling AMR octet-aligned payload")
 	if err != nil {
 		return nil, err
 	}
@@ -379,90 +415,98 @@ func appendAMROctetAligned(dst []byte, codec AudioCodec, payload AMRPayload) ([]
 	return dst, nil
 }
 
-func unmarshalAMRBandwidthEfficient(codec AudioCodec, payload []byte) (AMRPayload, error) {
+func unmarshalAMRBandwidthEfficient(dst *AMRPayload, codec AudioCodec, payload []byte) error {
 	reader := bitReader{data: payload}
 	cmr, ok := reader.readBits(amrCMRBits)
 	if !ok {
-		return AMRPayload{}, errors.New("unmarshaling AMR bandwidth-efficient payload: cmr is truncated")
+		return errors.New("unmarshaling AMR bandwidth-efficient payload: cmr is truncated")
 	}
-	result := AMRPayload{CMR: int(cmr)}
+	tocReader := reader
+	var frameCount int
+	var speechBits uint64
 	for {
 		bits, ok := reader.readBits(amrToCBits)
 		if !ok {
-			return AMRPayload{}, errors.New("unmarshaling AMR bandwidth-efficient payload: table of contents is truncated")
+			return errors.New("unmarshaling AMR bandwidth-efficient payload: table of contents is truncated")
 		}
-		toc := amrToCFromOctet(byte(bits) << amrToCPaddingBits)
+		toc := amrToCFromOctet(bits << amrToCPaddingBits)
 		frameBits, err := amrFrameBitLen(codec, toc.FrameType)
 		if err != nil {
-			return AMRPayload{}, fmt.Errorf("unmarshaling AMR bandwidth-efficient payload: %w", err)
+			return fmt.Errorf("unmarshaling AMR bandwidth-efficient payload: %w", err)
 		}
-		result.Frames = append(result.Frames, AMRFrame{
-			FrameType: toc.FrameType,
-			Quality:   toc.Quality,
-			Data:      make([]byte, bytesForBits(frameBits)),
-		})
+		frameCount++
+		speechBits += uint64(frameBits)
 		if !toc.Follow {
 			break
 		}
 	}
-	for i := range result.Frames {
-		frameBits, err := amrFrameBitLen(codec, result.Frames[i].FrameType)
-		if err != nil {
-			return AMRPayload{}, fmt.Errorf("unmarshaling AMR bandwidth-efficient payload: frame %d: %w", i, err)
-		}
-		if !reader.readBytes(result.Frames[i].Data, frameBits) {
-			return AMRPayload{}, errors.New("unmarshaling AMR bandwidth-efficient payload: speech data is truncated")
-		}
+	if speechBits > reader.remainingBits() {
+		return errors.New("unmarshaling AMR bandwidth-efficient payload: speech data is truncated")
 	}
-	return result, nil
+	// Replay only the validated table so malformed input cannot overwrite dst.
+	frames := resizeAMRFrames(dst.Frames, frameCount)
+	for i := range frames {
+		toc := amrToCFromOctet(tocReader.readOctetBits(amrToCBits) << amrToCPaddingBits)
+		frameBits, _ := amrFrameBitLen(codec, toc.FrameType)
+		reader.readBytes(prepareAMRFrame(&frames[i], toc, bytesForBits(frameBits)), frameBits)
+	}
+	*dst = AMRPayload{CMR: int(cmr), Frames: frames}
+	return nil
 }
 
 func appendAMRBandwidthEfficient(dst []byte, codec AudioCodec, payload AMRPayload) ([]byte, error) {
-	cmr, err := validateAMRPayloadFrames(codec, payload, "marshaling AMR bandwidth-efficient payload")
+	const context = "marshaling AMR bandwidth-efficient payload"
+	cmr, speechBits, err := validateAMRPayloadFrames(codec, payload, context)
 	if err != nil {
 		return nil, err
 	}
-	writer := bitWriter{data: dst, pos: len(dst) * bitsPerByte}
-	writer.writeBits(uint64(cmr), amrCMRBits)
+	bitLen := amrCMRBits + uint64(len(payload.Frames))*amrToCBits + speechBits
+	byteLen := (bitLen + bitsPerByte - 1) / bitsPerByte
+	if byteLen > uint64(math.MaxInt-len(dst)) {
+		return nil, fmt.Errorf("%s: output length overflows int", context)
+	}
+	out := slices.Grow(dst, int(byteLen))[:len(dst)+int(byteLen)]
+	writer := bitWriter{data: out[len(dst):]}
+	writer.writeBits(byte(cmr), amrCMRBits)
 	for i, frame := range payload.Frames {
 		toc := AMRToCEntry{
 			Follow:    i < len(payload.Frames)-1,
 			FrameType: frame.FrameType,
 			Quality:   frame.Quality,
 		}
-		writer.writeBits(uint64(toc.octet()>>amrToCPaddingBits), amrToCBits)
+		writer.writeBits(toc.octet()>>amrToCPaddingBits, amrToCBits)
 	}
-	for i, frame := range payload.Frames {
-		frameBits, err := amrFrameBitLen(codec, frame.FrameType)
-		if err != nil {
-			return nil, fmt.Errorf("marshaling AMR bandwidth-efficient payload: frame %d: %w", i, err)
-		}
+	for _, frame := range payload.Frames {
+		frameBits, _ := amrFrameBitLen(codec, frame.FrameType)
 		writer.writeBytes(frame.Data, frameBits)
 	}
-	return writer.data, nil
+	return out, nil
 }
 
-func validateAMRPayloadFrames(codec AudioCodec, payload AMRPayload, context string) (int, error) {
+func validateAMRPayloadFrames(codec AudioCodec, payload AMRPayload, context string) (int, uint64, error) {
 	if len(payload.Frames) == 0 {
-		return 0, fmt.Errorf("%s: at least one frame is required", context)
+		return 0, 0, fmt.Errorf("%s: at least one frame is required", context)
 	}
 	cmr := payload.CMR
 	if cmr < 0 {
 		cmr = AMRNoModeRequest
 	}
 	if cmr > amrCMRMax {
-		return 0, fmt.Errorf("%s: cmr %d is outside 0..%d", context, cmr, amrCMRMax)
+		return 0, 0, fmt.Errorf("%s: cmr %d is outside 0..%d", context, cmr, amrCMRMax)
 	}
+	var speechBits uint64
 	for _, frame := range payload.Frames {
-		frameBytes, err := amrFrameBytes(codec, frame.FrameType)
+		frameBits, err := amrFrameBitLen(codec, frame.FrameType)
 		if err != nil {
-			return 0, fmt.Errorf("%s: %w", context, err)
+			return 0, 0, fmt.Errorf("%s: %w", context, err)
 		}
+		frameBytes := bytesForBits(frameBits)
 		if len(frame.Data) != frameBytes {
-			return 0, fmt.Errorf("%s: frame type %d has %d bytes, want %d", context, frame.FrameType, len(frame.Data), frameBytes)
+			return 0, 0, fmt.Errorf("%s: frame type %d has %d bytes, want %d", context, frame.FrameType, len(frame.Data), frameBytes)
 		}
+		speechBits += uint64(frameBits)
 	}
-	return cmr, nil
+	return cmr, speechBits, nil
 }
 
 // AppendBinary appends one AMR RTP ToC byte to dst.
@@ -581,14 +625,17 @@ func evsFrameBitLen(frameType int) (int, error) {
 }
 
 func normalizedAMRCodec(codec AudioCodec) AudioCodec {
-	switch strings.ToUpper(strings.TrimSpace(string(codec))) {
-	case "AMR":
-		return CodecAMR
-	case "AMR-WB", "AMRWB":
-		return CodecAMRWB
-	default:
+	if codec == CodecAMR || codec == CodecAMRWB {
 		return codec
 	}
+	name := strings.TrimSpace(string(codec))
+	if strings.EqualFold(name, "AMR") {
+		return CodecAMR
+	}
+	if strings.EqualFold(name, "AMR-WB") || strings.EqualFold(name, "AMRWB") {
+		return CodecAMRWB
+	}
+	return codec
 }
 
 func bytesForBits(bits int) int {
@@ -597,63 +644,87 @@ func bytesForBits(bits int) int {
 
 type bitReader struct {
 	data []byte
-	pos  int
+	pos  uint64
 }
 
-func (r *bitReader) readBits(n int) (uint64, bool) {
-	if n < 0 || r.pos+n > len(r.data)*bitsPerByte {
+func (r *bitReader) remainingBits() uint64 {
+	return uint64(len(r.data))*bitsPerByte - r.pos
+}
+
+// readBits reads 1 to 8 bits in MSB-first order.
+func (r *bitReader) readBits(n int) (byte, bool) {
+	if n < 1 || n > bitsPerByte || uint64(n) > r.remainingBits() {
 		return 0, false
 	}
-	var value uint64
-	for range n {
-		byteIndex := r.pos / bitsPerByte
-		bitIndex := bitsPerByte - 1 - r.pos%bitsPerByte
-		value = value<<1 | uint64((r.data[byteIndex]>>bitIndex)&1)
-		r.pos++
-	}
-	return value, true
+	return r.readOctetBits(n), true
 }
 
-func (r *bitReader) readBytes(dst []byte, bits int) bool {
-	for i := range dst {
-		dst[i] = 0
+// readOctetBits reads up to one octet after the bit count has been validated.
+func (r *bitReader) readOctetBits(n int) byte {
+	offset, shift := int(r.pos/bitsPerByte), int(r.pos%bitsPerByte)
+	value := r.data[offset] << shift
+	if shift+n > bitsPerByte {
+		value |= r.data[offset+1] >> (bitsPerByte - shift)
 	}
-	for i := range bits {
-		bit, ok := r.readBits(1)
-		if !ok {
-			return false
-		}
-		if bit != 0 {
-			dst[i/bitsPerByte] |= 1 << (bitsPerByte - 1 - i%bitsPerByte)
+	r.pos += uint64(n)
+	return value >> (bitsPerByte - n)
+}
+
+// readBytes reads speech data after its length has been validated.
+func (r *bitReader) readBytes(dst []byte, bits int) {
+	count := bits / bitsPerByte
+	offset, shift := int(r.pos/bitsPerByte), int(r.pos%bitsPerByte)
+	if shift == 0 {
+		copy(dst[:count], r.data[offset:offset+count])
+	} else if count != 0 {
+		src := r.data[offset : offset+count+1]
+		for i := range dst[:count] {
+			dst[i] = src[i]<<shift | src[i+1]>>(bitsPerByte-shift)
 		}
 	}
-	return true
+	r.pos += uint64(count) * bitsPerByte
+	if tail := bits % bitsPerByte; tail != 0 {
+		dst[count] = r.readOctetBits(tail) << (bitsPerByte - tail)
+	}
 }
 
 type bitWriter struct {
 	data []byte
-	pos  int
+	pos  uint64
 }
 
-func (w *bitWriter) writeBits(value uint64, n int) {
-	for i := n - 1; i >= 0; i-- {
-		w.writeBit((value>>i)&1 != 0)
+func (w *bitWriter) writeBits(value byte, n int) {
+	offset, shift := int(w.pos/bitsPerByte), int(w.pos%bitsPerByte)
+	value <<= bitsPerByte - n
+	if shift == 0 {
+		w.data[offset] = value
+	} else {
+		w.data[offset] |= value >> shift
 	}
+	if shift+n > bitsPerByte {
+		w.data[offset+1] = value << (bitsPerByte - shift)
+	}
+	w.pos += uint64(n)
 }
 
 func (w *bitWriter) writeBytes(src []byte, bits int) {
-	for i := range bits {
-		bit := src[i/bitsPerByte]&(1<<(bitsPerByte-1-i%bitsPerByte)) != 0
-		w.writeBit(bit)
+	count := bits / bitsPerByte
+	if count != 0 {
+		offset, shift := int(w.pos/bitsPerByte), int(w.pos%bitsPerByte)
+		if shift == 0 {
+			copy(w.data[offset:offset+count], src[:count])
+		} else {
+			dst := w.data[offset : offset+count+1]
+			carry := dst[0]
+			for i, octet := range src[:count] {
+				dst[i] = carry | octet>>shift
+				carry = octet << (bitsPerByte - shift)
+			}
+			dst[count] = carry
+		}
+		w.pos += uint64(count) * bitsPerByte
 	}
-}
-
-func (w *bitWriter) writeBit(value bool) {
-	if w.pos/bitsPerByte == len(w.data) {
-		w.data = append(w.data, 0)
+	if tail := bits % bitsPerByte; tail != 0 {
+		w.writeBits(src[count]>>(bitsPerByte-tail), tail)
 	}
-	if value {
-		w.data[w.pos/bitsPerByte] |= 1 << (bitsPerByte - 1 - w.pos%bitsPerByte)
-	}
-	w.pos++
 }

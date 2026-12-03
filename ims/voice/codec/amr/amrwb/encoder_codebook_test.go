@@ -1,6 +1,55 @@
 package amrwb
 
-import "testing"
+import (
+	"math/rand/v2"
+	"testing"
+
+	"github.com/damonto/ims-go/ims/voice/codec/amr/fxp"
+)
+
+func TestImpulseCorrelationPrefixes(t *testing.T) {
+	random := rand.New(rand.NewPCG(12, 65))
+	var h, signs [subframeSamples]int16
+	for _, amplitude := range []int32{4096, 32768} {
+		for range 64 {
+			for i := range h {
+				h[i] = int16(random.Int32N(2*amplitude) - amplitude)
+				signs[i] = fxp.Max16
+				if random.Uint32()&1 != 0 {
+					signs[i] = fxp.Min16
+				}
+			}
+			self := impulseSelfCorrelations(h[:])
+			cross := impulseCrossCorrelations(h[:], signs[:])
+			for x := range h {
+				track, slot := x%codeTrackCount, x/codeTrackCount
+				want := referenceImpulseCorrelation(h[:], x, x)
+				if self[track][slot] != want {
+					t.Fatalf("amplitude %d, position %d: self correlation %d, want %d", amplitude, x, self[track][slot], want)
+				}
+				for y := (track + 1) % codeTrackCount; y < len(h); y += codeTrackCount {
+					want := referenceImpulseCorrelation(h[:], x, y)
+					sign := signs[y]
+					if signs[x] < 0 {
+						sign = invertedCodebookSign(sign)
+					}
+					want = fxp.Mult(want, sign)
+					if got := cross[track][slot*acelp4TrackPositions+y/codeTrackCount]; got != want {
+						t.Fatalf("amplitude %d, positions %d/%d: cross correlation %d, want %d", amplitude, x, y, got, want)
+					}
+				}
+			}
+		}
+	}
+}
+
+func referenceImpulseCorrelation(impulse []int16, x, y int) int16 {
+	acc := int32(0x8000)
+	for i := max(x, y); i < len(impulse); i++ {
+		acc = fxp.LMac(acc, impulse[i-x], impulse[i-y])
+	}
+	return fxp.ExtractH(acc)
+}
 
 func TestCorrelateImpulseTargetProducesTrackCorrelations(t *testing.T) {
 	h := make([]int16, subframeSamples)

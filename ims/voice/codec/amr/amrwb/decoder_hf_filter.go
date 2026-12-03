@@ -24,38 +24,64 @@ var fir7k = [...]int16{
 	-21,
 }
 
+var (
+	fir6k7kInputLimit = firInputLimit(&fir6k7k)
+	fir7kInputLimit   = firInputLimit(&fir7k)
+)
+
 type hfFilterResult struct {
 	signal [subframeSamples16k]int16
 	memory [hfFIRMemory]int16
 }
 
 func bandPass6k7k(signal [subframeSamples16k]int16, memory [hfFIRMemory]int16) hfFilterResult {
-	var out hfFilterResult
-	var x [hfFIRMemory + subframeSamples16k]int16
-	copy(x[:], memory[:])
 	for i := range signal {
-		x[hfFIRMemory+i] = signal[i] >> 2
+		signal[i] >>= 2
 	}
-	for i := range signal {
-		var acc int32
-		for j := 0; j <= hfFIRMemory; j++ {
-			acc = fxp.LMac(acc, x[i+j], fir6k7k[j])
-		}
-		out.signal[i] = fxp.Round(acc)
-	}
-	copy(out.memory[:], x[subframeSamples16k:subframeSamples16k+hfFIRMemory])
-	return out
+	return filterHighBand(signal, memory, &fir6k7k, fir6k7kInputLimit)
 }
 
 func lowPass7k(signal [subframeSamples16k]int16, memory [hfFIRMemory]int16) hfFilterResult {
+	return filterHighBand(signal, memory, &fir7k, fir7kInputLimit)
+}
+
+func firInputLimit(taps *[hfFIRMemory + 1]int16) int32 {
+	var magnitude int32
+	for _, tap := range taps {
+		magnitude += absSample(tap)
+	}
+	// Every partial sum of doubled products fits if the input stays within
+	// this limit, regardless of the order or signs of the products.
+	return fxp.Max32 / (2 * magnitude)
+}
+
+func absSample(sample int16) int32 {
+	value := int32(sample)
+	return max(value, -value)
+}
+
+func filterHighBand(signal [subframeSamples16k]int16, memory [hfFIRMemory]int16, taps *[hfFIRMemory + 1]int16, inputLimit int32) hfFilterResult {
 	var out hfFilterResult
 	var x [hfFIRMemory + subframeSamples16k]int16
 	copy(x[:], memory[:])
 	copy(x[hfFIRMemory:], signal[:])
-	for i := range signal {
+	var magnitude int32
+	for _, sample := range x {
+		magnitude = max(magnitude, absSample(sample))
+	}
+	unsaturated := magnitude <= inputLimit
+	for i := range out.signal {
+		window := (*[hfFIRMemory + 1]int16)(x[i:])
 		var acc int32
-		for j := 0; j <= hfFIRMemory; j++ {
-			acc = fxp.LMac(acc, x[i+j], fir7k[j])
+		if unsaturated {
+			for j, tap := range taps {
+				acc += int32(window[j]) * int32(tap)
+			}
+			acc <<= 1
+		} else {
+			for j, tap := range taps {
+				acc = fxp.LMac(acc, window[j], tap)
+			}
 		}
 		out.signal[i] = fxp.Round(acc)
 	}
