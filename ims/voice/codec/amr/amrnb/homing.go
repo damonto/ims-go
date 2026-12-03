@@ -1,5 +1,7 @@
 package amrnb
 
+import "slices"
+
 const encoderHomingFrameSample int16 = 0x0008
 
 var decoderHomingParams = [...][]int16{
@@ -75,18 +77,7 @@ func encoderHomingFrame(pcm []int16) bool {
 	return true
 }
 
-func decoderHomingFrame(serial []byte, mode Mode) bool {
-	return decoderHomingFrameN(serial, mode, len(decoderHomingParams[mode]))
-}
-
-func decoderHomingFrameFirst(serial []byte, mode Mode) bool {
-	if mode < Mode475 || mode > Mode1220 {
-		return false
-	}
-	return decoderHomingFrameN(serial, mode, decoderHomingFirstSubframeParams[mode])
-}
-
-func decoderHomingFrameN(serial []byte, mode Mode, count int) bool {
+func (d *Decoder) isHomingFrame(serial []byte, mode Mode, firstSubframe bool) bool {
 	if mode < Mode475 || mode > Mode1220 {
 		return false
 	}
@@ -94,21 +85,15 @@ func decoderHomingFrameN(serial []byte, mode Mode, count int) bool {
 	if err != nil || len(serial) < total {
 		return false
 	}
-	if len(serial) > total {
-		serial = serial[:total]
-	}
-	params := Params{Mode: mode}
-	if err := params.UnmarshalBinary(serial); err != nil {
+	// Keep the original serial parameters separate from the synthesis
+	// parameters, which loss concealment can replace.
+	params := Params{Mode: mode, Values: d.homingParams[:0]}
+	if err := params.UnmarshalBinary(serial[:total]); err != nil {
 		return false
 	}
 	want := decoderHomingParams[mode]
-	if count > len(params.Values) || count > len(want) {
-		return false
+	if firstSubframe {
+		want = want[:decoderHomingFirstSubframeParams[mode]]
 	}
-	for i := range count {
-		if params.Values[i] != want[i] {
-			return false
-		}
-	}
-	return true
+	return len(params.Values) >= len(want) && slices.Equal(params.Values[:len(want)], want)
 }

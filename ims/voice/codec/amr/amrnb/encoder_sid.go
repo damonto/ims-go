@@ -25,7 +25,6 @@ func (e *Encoder) encodeSID(dst []byte, pcm []int16, sidMode Mode, update bool) 
 	if err != nil {
 		return nil, err
 	}
-	e.serial = serial
 	return (Speech{Mode: ModeDTX, Serial: serial}).Pack(dst)
 }
 
@@ -53,21 +52,11 @@ func (e *Encoder) buildSIDParams(compute bool) ([]int16, error) {
 		}
 	}
 
-	count, err := ParameterCount(ModeDTX)
-	if err != nil {
-		return nil, err
-	}
-	if cap(e.params) < count {
-		e.params = make([]int16, count)
-	} else {
-		e.params = e.params[:count]
-		clear(e.params)
-	}
-
-	e.params[0] = e.dtxState.initLSFVQIndex
-	copy(e.params[1:4], e.dtxState.lspIndex[:])
-	e.params[4] = e.dtxState.logEnergyIndex
-	return e.params, nil
+	params := e.params[:len(parameterBits[ModeDTX])]
+	params[0] = e.dtxState.initLSFVQIndex
+	copy(params[1:4], e.dtxState.lspIndex[:])
+	params[4] = e.dtxState.logEnergyIndex
+	return params, nil
 }
 
 func (e *Encoder) computeSIDParams() error {
@@ -155,10 +144,6 @@ func sidParamsToSerial(dst []byte, params []int16, sidMode Mode, update bool) ([
 	if sidMode < Mode475 || sidMode > Mode1220 {
 		return nil, fmt.Errorf("AMR-NB SID mode %d is not a speech mode", sidMode)
 	}
-	paramSerial, err := (Params{Mode: ModeDTX, Values: params}).Pack(nil)
-	if err != nil {
-		return nil, err
-	}
 	bits, err := FrameBitLen(ModeDTX)
 	if err != nil {
 		return nil, err
@@ -167,9 +152,12 @@ func sidParamsToSerial(dst []byte, params []int16, sidMode Mode, update bool) ([
 		dst = make([]byte, bits)
 	} else {
 		dst = dst[:bits]
-		clear(dst)
 	}
-	copy(dst, paramSerial)
+	paramSerial, err := (Params{Mode: ModeDTX, Values: params}).Pack(dst)
+	if err != nil {
+		return nil, err
+	}
+	clear(dst[len(paramSerial):])
 	if update {
 		dst[amrSIDRxTypeBitOffset] = 1
 		for i := range numAMRSIDRxModeBits {

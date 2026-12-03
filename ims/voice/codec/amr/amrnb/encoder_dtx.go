@@ -113,8 +113,6 @@ func (e *Encoder) encodeDTX(dst []byte, pcm []int16) ([]byte, error) {
 			return nil, err
 		}
 		e.lastMode = ModeNoData
-		e.serial = e.serial[:0]
-		e.params = e.params[:0]
 		return dst[:0], nil
 	}
 }
@@ -133,7 +131,6 @@ func (e *Encoder) encodeDTXSIDFrame(dst []byte, pcm []int16, update bool, comput
 	if err != nil {
 		return nil, err
 	}
-	e.serial = serial
 	data, err := (Speech{Mode: ModeDTX, Serial: serial}).Pack(dst)
 	if err != nil {
 		return nil, err
@@ -231,14 +228,14 @@ func (e *Encoder) vadInput(pcm []int16) [FrameSamples]int16 {
 }
 
 func (e *Encoder) encodeSpeech(dst []byte, pcm []int16) ([]byte, error) {
-	if err := e.encodeParams(pcm); err != nil {
-		return nil, err
-	}
-	serial, err := (Params{Mode: e.mode, Values: e.params}).Pack(e.serial[:0])
+	params, err := e.encodeParams(pcm)
 	if err != nil {
 		return nil, err
 	}
-	e.serial = serial
+	serial, err := (Params{Mode: e.mode, Values: params}).Pack(e.serial[:0])
+	if err != nil {
+		return nil, err
+	}
 	return (Speech{Mode: e.mode, Serial: serial}).Pack(dst)
 }
 

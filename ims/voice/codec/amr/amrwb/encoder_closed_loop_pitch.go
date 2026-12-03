@@ -41,7 +41,8 @@ func pitchFR4(in pitchSearchInput) (pitchLag, error) {
 
 	tMin := t0Min - closedLoopInterpolationLen
 	tMax := t0Max + closedLoopInterpolationLen
-	corr, err := normalizedPitchCorrelation(in, tMin, tMax)
+	var scratch [pitchMax + 2*closedLoopInterpolationLen + 1]int16
+	corr, err := normalizedPitchCorrelation(in, tMin, tMax, scratch[:0])
 	if err != nil {
 		return pitchLag{}, fmt.Errorf("search closed-loop pitch: %w", err)
 	}
@@ -91,7 +92,7 @@ func pitchFR4(in pitchSearchInput) (pitchLag, error) {
 	return pitchLag{samples: t0, fraction: fraction}, nil
 }
 
-func normalizedPitchCorrelation(in pitchSearchInput, tMin, tMax int16) ([]int16, error) {
+func normalizedPitchCorrelation(in pitchSearchInput, tMin, tMax int16, corr []int16) ([]int16, error) {
 	if len(in.target) < subframeSamples || len(in.impulse) < subframeSamples {
 		return nil, errors.New("calculate normalized pitch correlation: buffers are too short")
 	}
@@ -117,7 +118,12 @@ func normalizedPitchCorrelation(in pitchSearchInput, tMin, tMax int16) ([]int16,
 		return nil, fmt.Errorf("calculate normalized pitch correlation: %w", err)
 	}
 
-	corr := make([]int16, int(tMax)-int(tMin)+1)
+	count := int(tMax) - int(tMin) + 1
+	if cap(corr) < count {
+		corr = make([]int16, count)
+	} else {
+		corr = corr[:count]
+	}
 	for lag := tMin; lag <= tMax; lag++ {
 		cross := int32(1)
 		energyY := int32(1)

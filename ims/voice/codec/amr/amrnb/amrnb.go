@@ -75,8 +75,8 @@ type Encoder struct {
 	vad        encoderVADState
 	vad2       encoderVAD2State
 	vadOption  VADOption
-	serial     []byte
-	params     []int16
+	serial     [MaxSerialBits]byte
+	params     [MaxParameters]int16
 	lastMode   Mode
 	dtxState   encoderDTXState
 }
@@ -118,7 +118,8 @@ func (e *Encoder) DTX() bool { return e.dtx }
 
 // Encode encodes one 20 ms PCM frame into an AMR-NB frame.
 //
-// The returned Frame.Data aliases dst when dst has enough capacity.
+// With enough dst capacity, the returned Frame.Data aliases dst and a
+// successful call on an encoder created by NewEncoder uses no heap allocations.
 func (e *Encoder) Encode(dst []byte, pcm []int16) (Frame, error) {
 	if len(pcm) != FrameSamples {
 		return Frame{}, fmt.Errorf("encoding AMR-NB frame: pcm sample count %d, want %d", len(pcm), FrameSamples)
@@ -180,30 +181,22 @@ func (e *Encoder) Reset() {
 	clear(e.oldWsp[:])
 	clear(e.oldExc[:])
 	e.sharp = sharpMin
-	e.serial = e.serial[:0]
-	e.params = e.params[:0]
 	e.lastMode = e.mode
 	e.dtxState.reset()
 }
 
-func (e *Encoder) encodeParams(pcm []int16) error {
+func (e *Encoder) encodeParams(pcm []int16) ([]int16, error) {
 	count, err := ParameterCount(e.mode)
 	if err != nil {
-		return err
-	}
-	if cap(e.params) < count {
-		e.params = make([]int16, count)
-	} else {
-		e.params = e.params[:count]
-		clear(e.params)
+		return nil, err
 	}
 
 	analysis, err := e.analyzeFrame(pcm)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if analysis.written != count {
-		return fmt.Errorf(
+		return nil, fmt.Errorf(
 			"encoding AMR-NB parameters: mode %d wrote %d parameters, want %d",
 			e.mode,
 			analysis.written,
@@ -216,8 +209,9 @@ func (e *Encoder) encodeParams(pcm []int16) error {
 		}
 		e.dtxState.buffer(analysis.lspNew[:], analysis.speech[:])
 	}
-	copy(e.params, analysis.params[:count])
-	return nil
+	params := e.params[:count]
+	copy(params, analysis.params[:count])
+	return params, nil
 }
 
 // Decoder owns the AMR-NB decoder state.
@@ -230,8 +224,9 @@ type Decoder struct {
 	core         decoderCoreState
 	postFilter   postFilterState
 	postProcess  postProcessState
-	serial       []byte
-	params       []int16
+	serial       [MaxSerialBits]byte
+	params       [MaxParameters]int16
+	homingParams [MaxParameters]int16
 }
 
 // NewDecoder returns a stateful decoder.
@@ -243,13 +238,14 @@ func NewDecoder() *Decoder {
 
 // Decode validates and decodes one AMR-NB speech, SID, or lost frame.
 //
-// The returned PCM slice aliases dst when dst has enough capacity.
+// With enough dst capacity, the returned PCM aliases dst and a successful
+// call on a decoder created by NewDecoder uses no heap allocations.
 func (d *Decoder) Decode(dst []int16, frame Frame) ([]int16, error) {
 	mode := frame.Mode
 	if !validWireFrameType(mode) {
 		return nil, fmt.Errorf("decoding AMR-NB frame: invalid mode %d", mode)
 	}
-	decoded, err := prepareDecoderFrame(d.serial, d.params, d.prevMode, frame)
+	decoded, err := prepareDecoderFrame(d.serial[:0], d.params[:0], d.prevMode, frame)
 	if err != nil {
 		return nil, err
 	}
@@ -266,33 +262,24 @@ func (d *Decoder) DecodeRX(dst []int16, mode Mode, serial []byte, rxType RXFrame
 	} else if !ValidMode(mode) {
 		return nil, fmt.Errorf("decoding AMR-NB frame: invalid mode %d", mode)
 	}
-	params, err := decoderFrameParams(d.params, mode, rxType, serial)
+	params, err := decoderFrameParams(d.params[:0], mode, rxType, serial)
 	if err != nil {
 		return nil, err
 	}
-	if cap(d.serial) < len(serial) {
-		d.serial = make([]byte, len(serial))
-	} else {
-		d.serial = d.serial[:len(serial)]
-	}
-	copy(d.serial, serial)
-	d.params = params
 	return d.decodeFrame(dst, decoderFrame{
 		mode:   mode,
 		rxType: rxType,
-		serial: d.serial,
+		serial: serial,
 		params: params,
 	})
 }
 
 func (d *Decoder) decodeFrame(dst []int16, frame decoderFrame) ([]int16, error) {
-	d.serial = frame.serial
-	d.params = frame.params
 	d.prevMode = frame.mode
 
 	resetFlag := false
 	if d.resetFlagOld {
-		resetFlag = decoderHomingFrameFirst(frame.serial, frame.mode)
+		resetFlag = d.isHomingFrame(frame.serial, frame.mode, true)
 	}
 	var out []int16
 	if resetFlag && d.resetFlagOld {
@@ -311,7 +298,7 @@ func (d *Decoder) decodeFrame(dst []int16, frame decoderFrame) ([]int16, error) 
 		}
 	}
 	if !d.resetFlagOld {
-		resetFlag = decoderHomingFrame(frame.serial, frame.mode)
+		resetFlag = d.isHomingFrame(frame.serial, frame.mode, false)
 	}
 	if resetFlag {
 		d.Reset()
@@ -321,8 +308,7 @@ func (d *Decoder) decodeFrame(dst []int16, frame decoderFrame) ([]int16, error) 
 }
 
 func (d *Decoder) decodePreparedFrame(dst []int16, frame decoderFrame) ([]int16, error) {
-	var err error
-	d.params, err = d.core.beginFrame(frame.mode, frame.rxType, d.params)
+	params, err := d.core.beginFrame(frame.mode, frame.rxType, frame.params)
 	if err != nil {
 		return nil, err
 	}
@@ -331,7 +317,7 @@ func (d *Decoder) decodePreparedFrame(dst []int16, frame decoderFrame) ([]int16,
 	}
 	dst = dst[:0]
 	if d.core.lastDTXState != dtxStateSpeech {
-		if err := d.core.dtx.updateSID(&d.core.lsfState, &d.core.predState, frame.mode, d.params); err != nil {
+		if err := d.core.dtx.updateSID(&d.core.lsfState, &d.core.predState, frame.mode, params); err != nil {
 			return nil, err
 		}
 		decoded := d.core.synthesizeComfortNoise(dst)
@@ -349,7 +335,7 @@ func (d *Decoder) decodePreparedFrame(dst []int16, frame decoderFrame) ([]int16,
 	if !ok {
 		return nil, fmt.Errorf("decoding AMR-NB frame: RX type %d is not valid for speech synthesis", frame.rxType)
 	}
-	decoded, err := d.core.decodeSpeechFrame(frame.mode, d.params, dst, options)
+	decoded, err := d.core.decodeSpeechFrame(frame.mode, params, dst, options)
 	if err != nil {
 		return nil, err
 	}

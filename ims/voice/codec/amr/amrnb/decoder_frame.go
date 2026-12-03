@@ -117,7 +117,12 @@ func prepareDecoderFrame(
 	frame Frame,
 ) (decoderFrame, error) {
 	if frame.Mode == ModeNoData {
-		return decoderFrame{mode: prevMode, rxType: RXNoData}, nil
+		// Concealment can use the parameter buffer to synthesize a frame.
+		return decoderFrame{
+			mode:   prevMode,
+			rxType: RXNoData,
+			params: dstParams[:0],
+		}, nil
 	}
 	if !validWireFrameType(frame.Mode) {
 		return decoderFrame{}, fmt.Errorf("AMR-NB frame type %d is not supported", frame.Mode)
@@ -209,6 +214,7 @@ func decoderFrameParams(dst []int16, mode Mode, rxType RXFrameType, serial []byt
 	// 3GPP COD files carry every frame in a fixed 244-bit ETS buffer. Compact
 	// callers may pass only the mode parameters; SID frames additionally carry
 	// four control bits that are not consumed by Params.
+	var padded [MaxSerialBits]byte
 	switch len(serial) {
 	case total:
 	case MaxSerialBits:
@@ -222,7 +228,7 @@ func decoderFrameParams(dst []int16, mode Mode, rxType RXFrameType, serial []byt
 				MaxSerialBits,
 			)
 		}
-		serial = make([]byte, total)
+		serial = padded[:total]
 	case frameBits[ModeDTX]:
 		if rxType != RXSIDFirst && rxType != RXSIDUpdate && rxType != RXSIDBad {
 			return nil, fmt.Errorf(
@@ -238,9 +244,8 @@ func decoderFrameParams(dst []int16, mode Mode, rxType RXFrameType, serial []byt
 		} else {
 			// OpenCORE runs SID_FIRST through the previous speech-mode Bits2prm
 			// path, with the unavailable ETS tail behaving as zero-filled bits.
-			padded := make([]byte, total)
-			copy(padded, serial)
-			serial = padded
+			copy(padded[:], serial)
+			serial = padded[:total]
 		}
 	default:
 		return nil, fmt.Errorf(

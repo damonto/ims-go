@@ -12,14 +12,15 @@ func TestEncodeParamsMode1220ProducesPackableSpeech(t *testing.T) {
 		pcm[i] = int16((i%59)*86 - 1700)
 	}
 
-	if err := encoder.encodeParams(pcm); err != nil {
+	params, err := encoder.encodeParams(pcm)
+	if err != nil {
 		t.Fatalf("encodeParams(MR122) error = %v", err)
 	}
 
-	if len(encoder.params) != MaxParameters {
-		t.Fatalf("parameter count = %d, want %d", len(encoder.params), MaxParameters)
+	if len(params) != MaxParameters {
+		t.Fatalf("parameter count = %d, want %d", len(params), MaxParameters)
 	}
-	serial, err := (Params{Mode: Mode1220, Values: encoder.params}).Pack(nil)
+	serial, err := (Params{Mode: Mode1220, Values: params}).Pack(nil)
 	if err != nil {
 		t.Fatalf("Params.Pack() error = %v", err)
 	}
@@ -58,10 +59,11 @@ func TestEncodeParamsJointGainModesProducePackableSpeech(t *testing.T) {
 				pcm[i] = int16((i%61)*78 - 1500)
 			}
 
-			if err := encoder.encodeParams(pcm); err != nil {
+			params, err := encoder.encodeParams(pcm)
+			if err != nil {
 				t.Fatalf("encodeParams() error = %v", err)
 			}
-			serial, err := (Params{Mode: tt.mode, Values: encoder.params}).Pack(nil)
+			serial, err := (Params{Mode: tt.mode, Values: params}).Pack(nil)
 			if err != nil {
 				t.Fatalf("Params.Pack() error = %v", err)
 			}

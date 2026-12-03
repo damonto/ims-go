@@ -72,7 +72,7 @@ func TestNormalizedPitchCorrelationRejectsShortExcitation(t *testing.T) {
 	xn := make([]int16, subframeSamples)
 	h := make([]int16, subframeSamples)
 
-	if _, err := normalizedPitchCorrelation(pitchSearchInput{target: xn, impulse: h}, 34, 34); err == nil {
+	if _, err := normalizedPitchCorrelation(pitchSearchInput{target: xn, impulse: h}, 34, 34, nil); err == nil {
 		t.Fatal("normalizedPitchCorrelation(short) error = nil")
 	}
 }

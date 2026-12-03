@@ -26,7 +26,13 @@ func autocorrelation(x []int16, window []int16) (autocorrelationResult, error) {
 		)
 	}
 
-	y := make([]int16, len(window))
+	var scratch [len(window20040)]int16
+	y := scratch[:]
+	if len(window) <= len(scratch) {
+		y = y[:len(window)]
+	} else {
+		y = make([]int16, len(window))
+	}
 	for i := range window {
 		y[i] = fxp.MultRound(x[i], window[i])
 	}

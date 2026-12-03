@@ -265,7 +265,15 @@ func validateOrder(order []int, bits int) error {
 	if len(order) < bits {
 		return fmt.Errorf("bit order length %d, want at least %d", len(order), bits)
 	}
-	seen := make([]bool, bits)
+	// The largest AMR-WB frame has 477 bits. Keep larger tables supported
+	// for callers of the generic bitstream API.
+	var seenBits [512]bool
+	seen := seenBits[:]
+	if bits <= len(seen) {
+		seen = seen[:bits]
+	} else {
+		seen = make([]bool, bits)
+	}
 	for i, index := range order[:bits] {
 		if index < 0 || index >= bits {
 			return fmt.Errorf("bit order %d maps to %d outside 0..%d", i, index, bits-1)

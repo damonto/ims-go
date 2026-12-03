@@ -84,7 +84,14 @@ func (s *encoderPreprocessState) decimate16kTo12k8(dst []int16, src []int16) []i
 	}
 
 	historyLen := len(s.decimMem)
-	signal := make([]int16, historyLen+len(src))
+	signalLen := historyLen + len(src)
+	var scratch [FrameSamples + 2*decimDelay16k]int16
+	signal := scratch[:]
+	if signalLen <= len(signal) {
+		signal = signal[:signalLen]
+	} else {
+		signal = make([]int16, signalLen)
+	}
 	copy(signal, s.decimMem[:])
 	copy(signal[historyLen:], src)
 	downsample(signal, dst)

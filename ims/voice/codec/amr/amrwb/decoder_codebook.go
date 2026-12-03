@@ -124,22 +124,32 @@ func decodeAcelp4PIn64(index []int16, nbits int16) ([subframeSamples]int16, erro
 	return code, nil
 }
 
+var (
+	acelpWidths20 = [...]int{5, 5, 5, 5}
+	acelpWidths36 = [...]int{9, 9, 9, 9}
+	acelpWidths44 = [...]int{13, 13, 9, 9}
+	acelpWidths52 = [...]int{13, 13, 13, 13}
+	acelpWidths64 = [...]int{2, 2, 2, 2, 14, 14, 14, 14}
+	acelpWidths72 = [...]int{10, 10, 2, 2, 10, 10, 14, 14}
+	acelpWidths88 = [...]int{11, 11, 11, 11, 11, 11, 11, 11}
+)
+
 func acelpIndexWidths(nbits int16) ([]int, error) {
 	switch nbits {
 	case 20:
-		return []int{5, 5, 5, 5}, nil
+		return acelpWidths20[:], nil
 	case 36:
-		return []int{9, 9, 9, 9}, nil
+		return acelpWidths36[:], nil
 	case 44:
-		return []int{13, 13, 9, 9}, nil
+		return acelpWidths44[:], nil
 	case 52:
-		return []int{13, 13, 13, 13}, nil
+		return acelpWidths52[:], nil
 	case 64:
-		return []int{2, 2, 2, 2, 14, 14, 14, 14}, nil
+		return acelpWidths64[:], nil
 	case 72:
-		return []int{10, 10, 2, 2, 10, 10, 14, 14}, nil
+		return acelpWidths72[:], nil
 	case 88:
-		return []int{11, 11, 11, 11, 11, 11, 11, 11}, nil
+		return acelpWidths88[:], nil
 	default:
 		return nil, fmt.Errorf("decode 4-track ACELP codebook: unsupported width %d", nbits)
 	}

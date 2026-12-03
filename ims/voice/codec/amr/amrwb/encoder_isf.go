@@ -118,7 +118,7 @@ func (s *encoderISFQuantState) quantize46(isfIn []int16) (quantizedISF, error) {
 		isf[i] = fxp.Sub16(isf[i], fxp.Mult(isfMu, s.pastISFQ[i]))
 	}
 
-	survivors := vqStage1(isf[:9], dico1Isf[:], 9, 4)
+	survivors := vqStage1(isf[:9], dico1Isf[:], 9)
 	bestDistance := fxp.Max32
 	var tmp [5]int16
 	for _, survivor := range survivors {
@@ -141,7 +141,7 @@ func (s *encoderISFQuantState) quantize46(isfIn []int16) (quantizedISF, error) {
 	}
 	copy(out.indices[2:5], tmp[:3])
 
-	survivors = vqStage1(isf[9:], dico2Isf[:], 7, 4)
+	survivors = vqStage1(isf[9:], dico2Isf[:], 7)
 	bestDistance = fxp.Max32
 	for _, survivor := range survivors {
 		for i := range 7 {
@@ -183,7 +183,7 @@ func (s *encoderISFQuantState) quantize36(isfIn []int16) (quantizedISF, error) {
 		isf[i] = fxp.Sub16(isf[i], fxp.Mult(isfMu, s.pastISFQ[i]))
 	}
 
-	survivors := vqStage1(isf[:9], dico1Isf[:], 9, 4)
+	survivors := vqStage1(isf[:9], dico1Isf[:], 9)
 	bestDistance := fxp.Max32
 	var tmp [5]int16
 	for _, survivor := range survivors {
@@ -204,7 +204,7 @@ func (s *encoderISFQuantState) quantize36(isfIn []int16) (quantizedISF, error) {
 	out.indices[2] = tmp[0]
 	out.indices[3] = tmp[1]
 
-	survivors = vqStage1(isf[9:], dico2Isf[:], 7, 4)
+	survivors = vqStage1(isf[9:], dico2Isf[:], 7)
 	bestDistance = fxp.Max32
 	for _, survivor := range survivors {
 		for i := range 7 {
@@ -246,10 +246,7 @@ func subVQ(x []int16, codebook []int16, width int) (int16, int32) {
 	return int16(bestIndex), bestDistance
 }
 
-func vqStage1(x []int16, codebook []int16, width int, survivorCount int) []int16 {
-
-	survivorCount = min(survivorCount, 4)
-
+func vqStage1(x []int16, codebook []int16, width int) [4]int16 {
 	distances := [4]int32{fxp.Max32, fxp.Max32, fxp.Max32, fxp.Max32}
 	indices := [4]int16{0, 1, 2, 3}
 	size := len(codebook) / width
@@ -259,11 +256,11 @@ func vqStage1(x []int16, codebook []int16, width int, survivorCount int) []int16
 			diff := int32(x[j]) - int32(codebook[i*width+j])
 			distance += (diff * diff) << 1
 		}
-		for k := range survivorCount {
+		for k := range len(indices) {
 			if distance >= distances[k] {
 				continue
 			}
-			for l := survivorCount - 1; l > k; l-- {
+			for l := len(indices) - 1; l > k; l-- {
 				distances[l] = distances[l-1]
 				indices[l] = indices[l-1]
 			}
@@ -272,7 +269,7 @@ func vqStage1(x []int16, codebook []int16, width int, survivorCount int) []int16
 			break
 		}
 	}
-	return indices[:survivorCount]
+	return indices
 }
 
 var ispToISFSlope = [...]int16{

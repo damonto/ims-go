@@ -88,7 +88,6 @@ func (e *Encoder) encodeDTX(dst []byte, active bool) ([]byte, error) {
 		}
 		e.resetDTXEncoderCore()
 		e.lastMode = ModeNoData
-		e.serial = e.serial[:0]
 		return dst[:0], nil
 	}
 }
@@ -108,18 +107,11 @@ func (e *Encoder) encodeSID(dst []byte, update bool) ([]byte, error) {
 	if update {
 		serial[amrWBSIDRxTypeBitOffset] = 1
 	}
-	e.serial = serial
 	e.resetDTXEncoderCore()
 	return (Speech{Mode: ModeSID, Serial: serial}).Pack(dst)
 }
 
 func (e *Encoder) sidParams() ([]int16, error) {
-	if cap(e.params) < 7 {
-		e.params = make([]int16, 7)
-	} else {
-		e.params = e.params[:7]
-		clear(e.params)
-	}
 	lpc, err := e.lpc.analyze(e.oldSpeech[:], e.speech12k8[:])
 	if err != nil {
 		return nil, fmt.Errorf("prepare AMR-WB SID parameters: %w", err)
@@ -145,13 +137,14 @@ func (e *Encoder) sidParams() ([]int16, error) {
 	if err != nil {
 		return nil, fmt.Errorf("prepare AMR-WB SID parameters: %w", err)
 	}
-	copy(e.params[:5], indices[:])
-	e.params[5] = e.dtxState.logEnergyIndex()
-	e.params[6] = e.dtxState.ditheringControl()
+	params := e.params[:len(parameterBits[ModeSID])]
+	copy(params[:5], indices[:])
+	params[5] = e.dtxState.logEnergyIndex()
+	params[6] = e.dtxState.ditheringControl()
 	if err := updateEncoderOldSpeech(e.oldSpeech[:], e.speech12k8[:]); err != nil {
 		return nil, fmt.Errorf("prepare AMR-WB SID parameters: %w", err)
 	}
-	return e.params, nil
+	return params, nil
 }
 
 func (e *Encoder) applySIDHighBandState(params []int16) error {

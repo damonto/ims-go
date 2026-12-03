@@ -53,6 +53,7 @@ func TestDecodeRXErrorPreservesDecoderBuffers(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			dec := NewDecoder()
 			beforeMode := dec.modeOld
+			beforeSerial, beforeParams := dec.serial, dec.params
 
 			if _, err := dec.DecodeRX(nil, Mode2385, tt.serial, RXSpeechGood); err == nil {
 				t.Fatal("DecodeRX() error = nil")
@@ -60,8 +61,8 @@ func TestDecodeRXErrorPreservesDecoderBuffers(t *testing.T) {
 			if dec.modeOld != beforeMode {
 				t.Fatalf("modeOld = %d, want unchanged %d", dec.modeOld, beforeMode)
 			}
-			if len(dec.serial) != 0 || len(dec.params) != 0 {
-				t.Fatalf("decoder buffers = serial %d params %d, want 0/0", len(dec.serial), len(dec.params))
+			if dec.serial != beforeSerial || dec.params != beforeParams {
+				t.Fatal("invalid input changed decoder scratch buffers")
 			}
 		})
 	}
@@ -83,7 +84,7 @@ func TestDecodeInitialHomingFrame(t *testing.T) {
 	if len(pcm) != FrameSamples {
 		t.Fatalf("pcm length = %d, want %d", len(pcm), FrameSamples)
 	}
-	if len(dec.params) == 0 {
+	if allZeroSamples(dec.params[:]) {
 		t.Fatal("decoder params were not prepared")
 	}
 	for i, sample := range pcm {
@@ -206,8 +207,7 @@ func TestDecodeHomingStateTransitionsBeforeCorePort(t *testing.T) {
 	}
 
 	dec.Reset()
-	if !dec.resetFlagOld || dec.modeOld != Mode660 || len(dec.serial) != 0 || len(dec.params) != 0 {
-		t.Fatalf("Reset state = mode %d reset %v serial %d params %d, want Mode660/true/0/0",
-			dec.modeOld, dec.resetFlagOld, len(dec.serial), len(dec.params))
+	if !dec.resetFlagOld || dec.modeOld != Mode660 {
+		t.Fatalf("Reset state = mode %d reset %v, want Mode660/true", dec.modeOld, dec.resetFlagOld)
 	}
 }

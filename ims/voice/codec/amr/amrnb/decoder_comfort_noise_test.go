@@ -108,9 +108,6 @@ func TestDecodeNoDataBuildsCNParamsInSpeechState(t *testing.T) {
 	}
 
 	want := []int16{168, 59, 81, 106, 6, 1, 70, 10, 17, 3, 7, 21, 2, 250, 0, 104, 3}
-	if len(dec.params) != len(want) {
-		t.Fatalf("params = %d, want %d", len(dec.params), len(want))
-	}
 	for i := range want {
 		if dec.params[i] != want[i] {
 			t.Fatalf("params[%d] = %d, want %d", i, dec.params[i], want[i])
