@@ -505,7 +505,7 @@ func (s *Endpoint) writeSessionIntervalTooSmall(ctx context.Context, req session
 
 func (s *Endpoint) writeRinging(ctx context.Context, req session.Request, call *Call) error {
 	resp := sip.NewResponse(sipStatusRinging, "Ringing")
-	resp.Headers = sip.ResponseHeaders(req.Message, sipStatusRinging)
+	resp.Headers = sip.DialogResponseHeaders(req.Message, sipStatusRinging)
 	s.addAccessNetworkInfo(&resp)
 	resp.Headers.Add("Contact", contactValue(s.reg.State()))
 	resp.Headers.Add("Allow", sip.DefaultClientAllow)
@@ -527,7 +527,7 @@ func (s *Endpoint) writeRinging(ctx context.Context, req session.Request, call *
 
 func (s *Endpoint) writeProgress(ctx context.Context, req session.Request, call *Call, body []byte, reliable bool) error {
 	resp := sip.NewResponse(sipStatusSessionProgress, "Session Progress")
-	resp.Headers = sip.ResponseHeaders(req.Message, sipStatusSessionProgress)
+	resp.Headers = sip.DialogResponseHeaders(req.Message, sipStatusSessionProgress)
 	s.addAccessNetworkInfo(&resp)
 	resp.Headers = sip.UpsertHeader(resp.Headers, "To", sip.WithTag(req.Message.Header("To"), call.localURI, call.localTag))
 	resp.Headers.Add("Contact", contactValue(s.reg.State()))

@@ -361,11 +361,8 @@ func (s *Endpoint) newIncomingSession(msg sip.Message, payload Message) *Session
 
 func (s *Endpoint) buildIncomingInviteOK(msg sip.Message, localURI, localTag string, answerSDP []byte) sip.Message {
 	ok := sip.NewResponse(sipStatusOK, "OK")
-	ok.Headers = sip.ResponseHeaders(msg, sipStatusOK)
+	ok.Headers = sip.DialogResponseHeaders(msg, sipStatusOK)
 	ok.Headers = sip.UpsertHeader(ok.Headers, "To", sip.WithTag(msg.Header("To"), localURI, localTag))
-	for _, recordRoute := range msg.HeadersByName("Record-Route") {
-		ok.Headers.Add("Record-Route", recordRoute)
-	}
 	ok.Headers.Add("Contact", contactValue(s.reg.State(), s.cfg.NetworkInitiatedSupported))
 	ok.Headers.Add("Recv-Info", infoPackage)
 	ok.Headers.Add("Accept", acceptHeader)

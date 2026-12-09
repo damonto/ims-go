@@ -3143,6 +3143,8 @@ func TestIncomingInviteRequiredReliableProvisional(t *testing.T) {
 			invite.Headers.Set("Call-ID", "required-100rel-"+tt.name)
 			invite.Headers.Del("Supported")
 			invite.Headers.Add("Require", reliableProvisionalOption)
+			invite.Headers.Add("Record-Route", "<sip:first.example.com;lr>, <sip:second.example.com;lr>")
+			invite.Headers.Add("Record-Route", "<sip:third.example.com;lr;uri-param=value>;header-param=value")
 
 			handled, err := svc.HandleRequest(t.Context(), session.Request{Message: invite, Transport: transport})
 			if err != nil {
@@ -3154,6 +3156,13 @@ func TestIncomingInviteRequiredReliableProvisional(t *testing.T) {
 			responses := transport.messagesByStatus(tt.wantStatus, "INVITE")
 			if len(responses) != 1 {
 				t.Fatalf("%d count = %d, want 1", tt.wantStatus, len(responses))
+			}
+			var wantRoutes []string
+			if tt.wantStatus == sipStatusSessionProgress {
+				wantRoutes = invite.HeadersByName("Record-Route")
+			}
+			if got := responses[0].HeadersByName("Record-Route"); !slices.Equal(got, wantRoutes) {
+				t.Errorf("%d Record-Route = %q, want %q", tt.wantStatus, got, wantRoutes)
 			}
 			if got := responses[0].Header("Require"); got != tt.wantRequire {
 				t.Fatalf("Require = %q, want %q", got, tt.wantRequire)
@@ -5944,15 +5953,9 @@ func TestIncomingDelayedOfferAnswersInFinalOK(t *testing.T) {
 			}()
 
 			invite := reliableDelayedInvite()
-			var ringing, inviteOK sip.Message
-			transport.onWrite = func(msg sip.Message) {
-				if msg.StatusCode() == 180 && sip.CSeqMethod(msg.Header("CSeq")) == "INVITE" {
-					ringing = msg
-				}
-				if msg.StatusCode() == 200 && sip.CSeqMethod(msg.Header("CSeq")) == "INVITE" {
-					inviteOK = msg
-				}
-			}
+			invite.Headers.Add("Record-Route", "<sip:first.example.com;lr>, <sip:second.example.com;lr>")
+			invite.Headers.Add("Record-Route", "<sip:third.example.com;lr;uri-param=value>;header-param=value")
+			wantRoutes := invite.HeadersByName("Record-Route")
 			transport.queue(invite)
 
 			var got IncomingCall
@@ -5961,14 +5964,23 @@ func TestIncomingDelayedOfferAnswersInFinalOK(t *testing.T) {
 			case <-time.After(time.Second):
 				t.Fatal("incoming call event timed out")
 			}
-			if !waitForCallTest(func() bool { return ringing.StartLine != "" }) {
+			ringing := transport.messagesByStatus(sipStatusRinging, "INVITE")
+			if len(ringing) == 0 {
 				t.Fatal("180 Ringing was not sent")
+			}
+			if got := ringing[0].HeadersByName("Record-Route"); !slices.Equal(got, wantRoutes) {
+				t.Errorf("180 Record-Route = %q, want %q", got, wantRoutes)
 			}
 			if err := got.Call.Answer(t.Context(), MediaOffer{}); err != nil {
 				t.Fatalf("Answer() error = %v", err)
 			}
-			if !waitForCallTest(func() bool { return inviteOK.StartLine != "" }) {
+			finalResponses := transport.messagesByStatus(sipStatusOK, "INVITE")
+			if len(finalResponses) == 0 {
 				t.Fatal("200 OK for INVITE was not sent")
+			}
+			inviteOK := finalResponses[0]
+			if got := inviteOK.HeadersByName("Record-Route"); !slices.Equal(got, wantRoutes) {
+				t.Errorf("200 Record-Route = %q, want %q", got, wantRoutes)
 			}
 			if body, ok := sdpBody(inviteOK); !ok || !strings.Contains(string(body), "m=audio ") {
 				t.Fatalf("200 OK INVITE SDP present = %v body=%q, want audio offer", ok, string(body))

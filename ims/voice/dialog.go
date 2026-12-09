@@ -209,7 +209,7 @@ func (c *Call) writeInviteOK(ctx context.Context, body []byte) error {
 
 func (c *Call) buildInviteOK(msg sip.Message, body []byte) (sip.Message, error) {
 	ok := sip.NewResponse(sipStatusOK, "OK")
-	ok.Headers = sip.ResponseHeaders(msg, sipStatusOK)
+	ok.Headers = sip.DialogResponseHeaders(msg, sipStatusOK)
 	c.endpoint.addAccessNetworkInfo(&ok)
 	ok.Headers = sip.UpsertHeader(ok.Headers, "To", sip.WithTag(msg.Header("To"), c.localURI, c.localTag))
 	ok.Headers.Add("Session-ID", c.sessionID)

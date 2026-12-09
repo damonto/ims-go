@@ -377,6 +377,18 @@ func ResponseHeaders(req Message, code int) Headers {
 	return headers
 }
 
+// DialogResponseHeaders builds the common headers for a response that
+// establishes or confirms a dialog. It preserves the request's Record-Route
+// values and their order as required by RFC 3261 section 12.1.1.
+// The caller supplies the Contact header.
+func DialogResponseHeaders(req Message, code int) Headers {
+	headers := ResponseHeaders(req, code)
+	for _, route := range req.HeadersByName("Record-Route") {
+		headers.Add("Record-Route", route)
+	}
+	return headers
+}
+
 func ResponseTag(req Message) string {
 	hash := fnv.New64a()
 	_, _ = hash.Write([]byte(req.Method()))
