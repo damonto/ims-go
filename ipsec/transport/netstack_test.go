@@ -126,6 +126,72 @@ func closeAfterTest(t *testing.T, closer io.Closer) {
 	})
 }
 
+type singleConnListener struct {
+	conn net.Conn
+	addr net.Addr
+}
+
+func (l *singleConnListener) Accept() (net.Conn, error) {
+	if l.conn == nil {
+		return nil, net.ErrClosed
+	}
+	conn := l.conn
+	l.conn = nil
+	return conn, nil
+}
+
+func (l *singleConnListener) Close() error {
+	conn, err := l.Accept()
+	if err != nil {
+		return nil
+	}
+	return conn.Close()
+}
+
+func (l *singleConnListener) Addr() net.Addr { return l.addr }
+
+type remoteAddrConn struct {
+	net.Conn
+	remoteAddr func() net.Addr
+}
+
+func (c *remoteAddrConn) RemoteAddr() net.Addr { return c.remoteAddr() }
+
+func TestNetstackTCPListenerReadsRemoteAddrOutsideLock(t *testing.T) {
+	n := &Netstack{}
+	remote := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 5060}
+	conn, peer := net.Pipe()
+	closeAfterTest(t, conn)
+	closeAfterTest(t, peer)
+	accepted := &remoteAddrConn{
+		Conn: conn,
+		remoteAddr: func() net.Addr {
+			if n.mu.TryLock() {
+				n.mu.Unlock()
+			} else {
+				t.Error("RemoteAddr called while netstack.mu is held")
+			}
+			return remote
+		},
+	}
+	transport := &NetstackTCPConn{remote: remote, accept: make(chan net.Conn, 1)}
+	listener := &netstackTCPListener{
+		netstack:   n,
+		listener:   &singleConnListener{conn: accepted, addr: conn.LocalAddr()},
+		transports: map[*NetstackTCPConn]struct{}{transport: {}},
+		exited:     make(chan struct{}),
+	}
+	listener.acceptLoop()
+	select {
+	case got := <-transport.accept:
+		if got != accepted {
+			t.Errorf("accepted connection = %v, want %v", got, accepted)
+		}
+	default:
+		t.Fatal("accepted connection was not dispatched")
+	}
+}
+
 func TestNetstackLoopback(t *testing.T) {
 	tests := []struct {
 		name string

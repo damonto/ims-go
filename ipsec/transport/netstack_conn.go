@@ -229,10 +229,13 @@ func (l *netstackTCPListener) acceptLoop() {
 			return
 		}
 
+		// RemoteAddr takes the TCP endpoint lock. TCP writes can hold that
+		// lock while acquiring netstack.mu.
+		remote := conn.RemoteAddr()
 		l.netstack.mu.Lock()
 		var target *NetstackTCPConn
 		for transport := range l.transports {
-			if sameTCPAddr(conn.RemoteAddr(), transport.remote) {
+			if sameTCPAddr(remote, transport.remote) {
 				target = transport
 				break
 			}
