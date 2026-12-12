@@ -15,6 +15,7 @@ import (
 	usimcard "github.com/damonto/wwan-go/sim/card"
 )
 
+// Card provides subscriber identity and SIM-backed authentication.
 type Card interface {
 	ICCID() string
 	IMSI() string
@@ -29,7 +30,12 @@ type Card interface {
 	EAPAKA(ctx context.Context, rand, autn []byte) (usim.AKAResult, error)
 }
 
+// Client owns one IMS connection and its services. Use New to construct it.
+// State and progress can be read while Connect or Close is running.
+// A Client must not be copied.
 type Client struct {
+	// The first successful SIM setup publishes cfg and card together under
+	// state.mu. Connection setup and services use them unchanged thereafter.
 	cfg             Config
 	card            Card
 	reader          usimcard.Reader
@@ -62,7 +68,6 @@ func New(reader usimcard.Reader, cfg *Config) (*Client, error) {
 	}
 	raw = raw.trimmed()
 	if err := raw.validate(); err != nil {
-		raw.Terminal = raw.Terminal.trimmed()
 		return nil, errors.Join(fmt.Errorf("creating client: %w", err), wrapCloseError(closeActionReader, reader.Close()))
 	}
 	if raw.Terminal.ID == "" {
@@ -79,8 +84,9 @@ func newClient(cfg Config) *Client {
 		logger:          cfg.Logger.With("component", "ims-go"),
 		interfaceByName: net.InterfaceByName,
 		state: clientState{
-			done:   make(chan struct{}),
-			status: StatusIdle,
+			terminalID: cfg.Terminal.ID,
+			done:       make(chan struct{}),
+			status:     StatusIdle,
 		},
 		events:       newEventHub(),
 		smsReports:   make(map[byte][]smsReportLink),
@@ -92,14 +98,17 @@ func newClient(cfg Config) *Client {
 	return client
 }
 
+// SMS returns the client's SMS service, which survives reconnects.
 func (c *Client) SMS() *SMSClient {
 	return &c.sms
 }
 
+// USSD returns the client's USSD service, which survives reconnects.
 func (c *Client) USSD() *USSDClient {
 	return &c.ussd
 }
 
+// Voice returns the client's voice service, which survives reconnects.
 func (c *Client) Voice() *VoiceClient {
 	return &c.voice
 }

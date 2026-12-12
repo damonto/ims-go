@@ -13,6 +13,7 @@ import (
 	"net/textproto"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -378,6 +379,8 @@ func TestNotifyMemoryAvailableSendsRPSMMA(t *testing.T) {
 			}
 			svc.memoryAvailableRetryTimeout = 10 * time.Millisecond
 			var references []byte
+			var reports sync.WaitGroup
+			defer reports.Wait()
 
 			transport.onWrite = func(data []byte) {
 				req := mustParseMessage(t, data)
@@ -402,13 +405,13 @@ func TestNotifyMemoryAvailableSendsRPSMMA(t *testing.T) {
 				if err != nil {
 					t.Fatalf("report MarshalBinary() error = %v", err)
 				}
-				go func() {
+				reports.Go(func() {
 					msg := newInboundRequest("smma-report", "2 MESSAGE", reportBody)
 					msg.Headers.Add("In-Reply-To", req.Header("Call-ID"))
 					if _, err := svc.HandleRequest(t.Context(), session.Request{Message: msg, Transport: transport}); err != nil {
 						t.Errorf("HandleRequest(report) error = %v", err)
 					}
-				}()
+				})
 			}
 
 			err = svc.NotifyMemoryAvailable(t.Context(), "sip:ipsmgw.example.net")

@@ -380,7 +380,7 @@ func TestRestoreIMSWithNextLTEPCSCFTriesAllRemainingCandidates(t *testing.T) {
 			client := newClient(Config{Logger: slog.Default()})
 			active := &activeConn{scope: newConnectionScope(), access: access}
 
-			if _, err := client.restoreIMSWithNextLTEPCSCF(active, access); err == nil {
+			if err := client.restoreIMSWithNextLTEPCSCF(active, access); err == nil {
 				t.Fatal("restoreIMSWithNextLTEPCSCF() error = nil, want exhausted candidates error")
 			}
 			if access.openCalls != tt.wantOpenCalls {
@@ -793,6 +793,7 @@ type gatedCancelTransport struct {
 	readErrCh         chan error
 	cancelReadRelease chan struct{}
 	closed            bool
+	closeCalls        int
 	closeErr          error
 }
 
@@ -841,6 +842,7 @@ func (t *gatedCancelTransport) ReadPacket(ctx context.Context) ([]byte, net.Addr
 func (t *gatedCancelTransport) Close() error {
 	t.mu.Lock()
 	t.closed = true
+	t.closeCalls++
 	err := t.closeErr
 	t.mu.Unlock()
 	select {
@@ -902,7 +904,6 @@ func newReadyClient(t *testing.T, cfg Config) *Client {
 	}
 	client.card = stubCard{}
 	client.cfg = normalized
-	client.logger = normalized.Logger.With("component", "ims-go")
 	return client
 }
 
@@ -1940,6 +1941,29 @@ func TestClientClosePreservesResultForAllCallers(t *testing.T) {
 			}
 			if reader.closeCalls != 1 {
 				t.Errorf("reader Close() calls = %d, want 1", reader.closeCalls)
+			}
+		})
+	}
+}
+
+func TestIMSRunResultFailure(t *testing.T) {
+	resourceErr := errors.New("closing transport")
+	tests := []struct {
+		name string
+		err  error
+		want error
+	}{
+		{name: "success"},
+		{name: "wrapped cancellation", err: fmt.Errorf("read: %w", context.Canceled)},
+		{name: "joined cancellations", err: errors.Join(context.Canceled, context.Canceled)},
+		{name: "timeout", err: context.DeadlineExceeded, want: context.DeadlineExceeded},
+		{name: "cleanup failure", err: fmt.Errorf("read: %w", errors.Join(context.Canceled, resourceErr)), want: resourceErr},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := imsRunResult{task: imsTaskRunSession, err: tt.err}
+			if got := result.failure(); !errors.Is(got, tt.want) {
+				t.Errorf("failure() = %v, want %v", got, tt.want)
 			}
 		})
 	}

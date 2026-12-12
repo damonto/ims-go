@@ -8,6 +8,7 @@ import (
 	"time"
 )
 
+// ClientStatus identifies the most recently reported connection phase.
 type ClientStatus string
 
 const (
@@ -28,6 +29,7 @@ var (
 	ErrClientNotConnected = errors.New("client is not connected")
 )
 
+// ConnectionError captures the client state when a service was unavailable.
 type ConnectionError struct {
 	State ClientState
 	Err   error
@@ -74,6 +76,8 @@ func clientUnavailableError(state ClientState) error {
 	return ErrClientNotConnected
 }
 
+// ClientState is a point-in-time snapshot. Active indicates that an access
+// connection exists, even while individual IMS services are being restored.
 type ClientState struct {
 	Status       ClientStatus
 	TerminalID   string
@@ -85,6 +89,7 @@ type ClientState struct {
 }
 
 type clientState struct {
+	terminalID    string
 	done          chan struct{}
 	mu            sync.Mutex
 	status        ClientStatus
@@ -103,24 +108,21 @@ type clientState struct {
 	reconnectSeq  atomic.Uint64
 }
 
+// State returns the current connection state, including during initial SIM setup.
 func (c *Client) State() ClientState {
-	return c.state.snapshot(c.cfg.Terminal.ID)
+	c.state.mu.Lock()
+	defer c.state.mu.Unlock()
+	return c.state.snapshotLocked()
 }
 
-func (s *clientState) snapshot(terminalID string) ClientState {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.snapshotLocked(terminalID)
-}
-
-func (s *clientState) snapshotLocked(terminalID string) ClientState {
+func (s *clientState) snapshotLocked() ClientState {
 	status := s.status
 	if status == "" {
 		status = StatusIdle
 	}
 	return ClientState{
 		Status:       status,
-		TerminalID:   terminalID,
+		TerminalID:   s.terminalID,
 		Active:       s.active != nil,
 		Connecting:   s.connecting,
 		Reconnecting: s.reconnecting,
@@ -129,39 +131,29 @@ func (s *clientState) snapshotLocked(terminalID string) ClientState {
 	}
 }
 
-func (c *Client) transitionStatus(status ClientStatus, err error) ClientState {
-	return c.state.transitionStatus(c.cfg.Terminal.ID, status, err)
-}
-
-func (s *clientState) transitionStatus(terminalID string, status ClientStatus, err error) ClientState {
+func (s *clientState) transitionStatus(status ClientStatus, err error) ClientState {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	switch {
 	case status != "":
 		s.status = status
 	case s.status == "":
-		status = StatusIdle
-		s.status = status
+		s.status = StatusIdle
 	}
 	if err != nil {
 		s.lastErr = err
 	}
-	snapshot := s.snapshotLocked(terminalID)
-	s.mu.Unlock()
-	return snapshot
+	return s.snapshotLocked()
 }
 
-func (c *Client) connectionError(err error) error {
-	return c.state.connectionError(c.cfg.Terminal.ID, err)
-}
-
-func (s *clientState) connectionError(terminalID string, err error) error {
+func (s *clientState) connectionError(err error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.connectionErrorLocked(terminalID, err)
+	return s.connectionErrorLocked(err)
 }
 
-func (s *clientState) connectionErrorLocked(terminalID string, err error) error {
-	state := s.snapshotLocked(terminalID)
+func (s *clientState) connectionErrorLocked(err error) error {
+	state := s.snapshotLocked()
 	if err == nil {
 		err = clientUnavailableError(state)
 	}
@@ -171,15 +163,11 @@ func (s *clientState) connectionErrorLocked(terminalID string, err error) error 
 	}
 }
 
-func (c *Client) currentActive() (*activeConn, error) {
-	return c.state.currentActive(c.cfg.Terminal.ID)
-}
-
-func (s *clientState) currentActive(terminalID string) (*activeConn, error) {
+func (s *clientState) currentActive() (*activeConn, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.active == nil {
-		return nil, s.connectionErrorLocked(terminalID, nil)
+		return nil, s.connectionErrorLocked(nil)
 	}
 	return s.active, nil
 }
@@ -357,18 +345,18 @@ func (c *Client) withStateLock(fn func(*clientState)) {
 }
 
 func currentIMSEndpoint[T any](c *Client, pick func(imsStack) *T) (*T, error) {
-	active, err := c.currentActive()
+	active, err := c.state.currentActive()
 	if err != nil {
 		return nil, err
 	}
 	if active.tunnel != nil {
 		if _, err := active.tunnel.ReadyInfo(); err != nil {
-			return nil, c.connectionError(fmt.Errorf("%w: tunnel not ready: %w", ErrClientNotConnected, err))
+			return nil, c.state.connectionError(fmt.Errorf("%w: tunnel not ready: %w", ErrClientNotConnected, err))
 		}
 	}
 	service := pick(c.state.imsSnapshot(active))
 	if service == nil {
-		return nil, c.connectionError(ErrClientNotConnected)
+		return nil, c.state.connectionError(ErrClientNotConnected)
 	}
 	return service, nil
 }

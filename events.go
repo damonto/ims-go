@@ -257,7 +257,7 @@ func (s *VoiceClient) Events() *VoiceEvents {
 }
 
 func (c *Client) emitStatus(status ClientStatus) {
-	snapshot := c.transitionStatus(status, nil)
+	snapshot := c.state.transitionStatus(status, nil)
 	c.publishState(snapshot)
 }
 
@@ -265,7 +265,7 @@ func (c *Client) emitError(err error) {
 	if err == nil {
 		return
 	}
-	snapshot := c.transitionStatus("", err)
+	snapshot := c.state.transitionStatus("", err)
 	c.publishError(snapshot, err)
 }
 
@@ -274,7 +274,7 @@ func (c *Client) emitStatusError(status ClientStatus, err error) {
 		c.emitStatus(status)
 		return
 	}
-	snapshot := c.transitionStatus(status, err)
+	snapshot := c.state.transitionStatus(status, err)
 	c.publishError(snapshot, err)
 	c.publishState(snapshot)
 }

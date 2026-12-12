@@ -320,7 +320,7 @@ func (tx *serverTransaction) sendAutomaticTrying() {
 
 	ctx, cancel := tx.session.timeoutContext(max(tx.session.cfg.TransactionTimers.T1, 250*time.Millisecond))
 	defer cancel()
-	if err := tx.session.writeResponse(ctx, transport, peer, req, resp); err != nil {
+	if err := tx.session.writeResponse(ctx, transport, peer, resp); err != nil {
 		tx.fail(fmt.Errorf("sending automatic invite trying response: %w", err))
 	}
 }
@@ -328,14 +328,13 @@ func (tx *serverTransaction) sendAutomaticTrying() {
 func (tx *serverTransaction) retransmit(ctx context.Context) error {
 	tx.mu.Lock()
 	resp := cloneSIPMessage(tx.lastResponse)
-	req := cloneSIPMessage(tx.request)
 	transport := tx.transport
 	peer := tx.peer
 	tx.mu.Unlock()
 	if resp.StartLine == "" {
 		return nil
 	}
-	return tx.session.writeResponse(ctx, transport, peer, req, resp)
+	return tx.session.writeResponse(ctx, transport, peer, resp)
 }
 
 func (tx *serverTransaction) handleCancel(ctx context.Context) error {
@@ -353,7 +352,7 @@ func (tx *serverTransaction) handleCancel(ctx context.Context) error {
 	resp.Headers = sip.ResponseHeaders(req, sipStatusRequestTerminated)
 	tx.session.applyResponseDecorator(&resp)
 	tx.recordResponse(resp)
-	if err := tx.session.writeResponse(ctx, transport, peer, req, resp); err != nil {
+	if err := tx.session.writeResponse(ctx, transport, peer, resp); err != nil {
 		tx.terminate()
 		return err
 	}
@@ -402,7 +401,6 @@ func (tx *serverTransaction) retransmitInviteFinal() {
 		return
 	}
 	resp := cloneSIPMessage(tx.lastResponse)
-	req := cloneSIPMessage(tx.request)
 	transport := tx.transport
 	peer := tx.peer
 	timers := tx.session.cfg.TransactionTimers
@@ -410,7 +408,7 @@ func (tx *serverTransaction) retransmitInviteFinal() {
 
 	ctx, cancel := tx.session.timeoutContext(max(timers.T1, 250*time.Millisecond))
 	defer cancel()
-	if err := tx.session.writeResponse(ctx, transport, peer, req, resp); err != nil {
+	if err := tx.session.writeResponse(ctx, transport, peer, resp); err != nil {
 		tx.fail(fmt.Errorf("retransmitting invite final response: %w", err))
 		return
 	}

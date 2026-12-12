@@ -61,6 +61,7 @@ type stubTransport struct {
 	onWrite    func([]byte)
 	writeErr   error
 	closeCount int
+	closeErr   error
 }
 
 type keepAliveDisabledTransport struct{ *stubTransport }
@@ -121,9 +122,9 @@ func (t *stubTransport) ReadPacket(ctx context.Context) ([]byte, net.Addr, error
 
 func (t *stubTransport) Close() error {
 	t.mu.Lock()
+	defer t.mu.Unlock()
 	t.closeCount++
-	t.mu.Unlock()
-	return nil
+	return t.closeErr
 }
 
 func (t *stubTransport) queue(msg sip.Message) {
@@ -3669,6 +3670,7 @@ func TestRefreshReauthenticationFailureDeletesIncompleteSecurityAssociations(t *
 	old := newTCPTransport(5062, 4060)
 	nextOutbound := newTCPTransport(45000, 4060)
 	nextInbound := newTCPTransport(5063, 45000)
+	nextInbound.closeErr = errors.New("closing incomplete inbound transport")
 	svc := newTestService(t, Config{
 		DialSecureTCP: func(ctx context.Context, cfg session.SecureTCPConfig) (session.Transport, error) {
 			return nextOutbound, nil
@@ -3706,6 +3708,9 @@ func TestRefreshReauthenticationFailureDeletesIncompleteSecurityAssociations(t *
 	}
 	if !errors.Is(err, errInitialRegistrationNeeded) {
 		t.Fatalf("Refresh() error = %v, want %v", err, errInitialRegistrationNeeded)
+	}
+	if !errors.Is(err, nextInbound.closeErr) {
+		t.Fatalf("Refresh() error = %v, want %v", err, nextInbound.closeErr)
 	}
 	if got := closeCount(nextOutbound); got != 1 {
 		t.Fatalf("next outbound closeCount = %d, want incomplete SA closed", got)

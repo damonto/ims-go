@@ -474,44 +474,40 @@ func TestSessionSupportsKeepAlive(t *testing.T) {
 }
 
 func TestRunTransportReadLoopStagesKeepAlivePackets(t *testing.T) {
-	tests := []struct {
-		name    string
-		packets func(*testing.T) [][]byte
-	}{
-		{
-			name: "crlf and stun",
-			packets: func(t *testing.T) [][]byte {
-				t.Helper()
-				stunPacket, _ := newSTUNBindingRequest()
-				return [][]byte{[]byte("\r\n\r\n"), stunPacket}
-			},
-		},
+	transport := newStubTransport(5062, 5060)
+	stack, err := Open(Config{}, transport)
+	if err != nil {
+		t.Fatal(err)
 	}
+	closeStackAfterTest(t, stack)
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			transport := newStubTransport(5062, 5060)
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			out := make(chan inboundMessage, 1)
-			go runTransportReadLoop(ctx, transport, out, false)
+	stun, _ := newSTUNBindingRequest()
+	packets := [][]byte{[]byte("\r\n\r\n"), stun}
+	for _, packet := range packets {
+		transport.readCh <- packet
+	}
+	transport.queueRead(newRequest("MESSAGE", "call-1", "1 MESSAGE"))
 
-			for _, packet := range tt.packets(t) {
-				transport.readCh <- packet
+	next := func() inboundMessage {
+		t.Helper()
+		select {
+		case inbound := <-stack.inbound:
+			if inbound.err != nil || inbound.parseErr != nil {
+				t.Fatalf("reading packet: %v", errors.Join(inbound.err, inbound.parseErr))
 			}
-			transport.queueRead(newRequest("MESSAGE", "call-1", "1 MESSAGE"))
-
-			for range len(tt.packets(t)) + 1 {
-				select {
-				case inbound := <-out:
-					if inbound.err != nil {
-						t.Fatalf("inbound error = %v", inbound.err)
-					}
-				case <-time.After(time.Second):
-					t.Fatal("waiting for staged packet")
-				}
-			}
-		})
+			return inbound
+		case <-time.After(time.Second):
+			t.Fatal("waiting for staged packet")
+			return inboundMessage{}
+		}
+	}
+	for _, want := range packets {
+		if got := next().packet; !slices.Equal(got, want) {
+			t.Fatalf("keepalive = %x, want %x", got, want)
+		}
+	}
+	if got := next().msg.Method(); got != "MESSAGE" {
+		t.Fatalf("method after keepalives = %q, want MESSAGE", got)
 	}
 }
 
