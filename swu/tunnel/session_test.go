@@ -2509,7 +2509,12 @@ func TestRekeyChildSACreatesReplacementAfterChildSANotFound(t *testing.T) {
 			outboundSPI := session.outboundESP.SPI
 			nextMessageID := session.nextMessageID
 			retired := append([]retiredChildSA(nil), session.retiredChildSAs...)
+			replacement := cloneInfo(session.tunnel)
 			session.mu.RUnlock()
+			if !trafficSelectorsContainAll(tsi, replacement.InitiatorTrafficSelectors) ||
+				!trafficSelectorsContainAll(tsr, replacement.ResponderTrafficSelectors) {
+				t.Fatal("replacement installed selectors beyond the previous child SA")
+			}
 			if outboundSPI != tt.peerInboundSPI {
 				t.Fatalf("outbound SPI = %#x, want replacement peer SPI %#x", outboundSPI, tt.peerInboundSPI)
 			}
@@ -5412,6 +5417,51 @@ func TestWriteInnerPacketRejectsPacketsOutsideTrafficSelectors(t *testing.T) {
 			session.mu.RUnlock()
 			if seq != 1 {
 				t.Fatalf("espSeq = %d, want 1", seq)
+			}
+		})
+	}
+}
+
+func TestChildSAProtocol0Port65000(t *testing.T) {
+	for _, family := range []struct {
+		name  string
+		ip    net.IP
+		index int
+	}{
+		{name: "IPv4", ip: net.IPv4(192, 0, 2, 1), index: 0},
+		{name: "IPv6", ip: net.ParseIP("2001:db8::1"), index: 1},
+	} {
+		t.Run(family.name, func(t *testing.T) {
+			// The other address family's full port range must stay independent.
+			selectors := ike.TrafficSelectorsAny()
+			binary.BigEndian.PutUint16(selectors[family.index].Data[2:4], 65000)
+			info := Info{InitiatorTrafficSelectors: selectors, ResponderTrafficSelectors: selectors}
+			for _, tt := range []struct {
+				name     string
+				protocol byte
+				src, dst uint16
+				want     bool
+			}{
+				{name: "TCP boundary", protocol: packet.ProtocolTCP, src: 65000, dst: 65000, want: true},
+				{name: "TCP source above limit", protocol: packet.ProtocolTCP, src: 65001, dst: 65000},
+				{name: "TCP destination above limit", protocol: packet.ProtocolTCP, src: 65000, dst: 65001},
+				{name: "UDP boundary", protocol: packet.ProtocolUDP, src: 65000, dst: 65000, want: true},
+				{name: "UDP source above limit", protocol: packet.ProtocolUDP, src: 65001, dst: 65000},
+				{name: "UDP destination above limit", protocol: packet.ProtocolUDP, src: 65000, dst: 65001},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					ports := binary.BigEndian.AppendUint16(nil, tt.src)
+					ports = binary.BigEndian.AppendUint16(ports, tt.dst)
+					pkt := packet.InnerPacket{IP: packet.IPPacket{
+						SrcIP: family.ip, DstIP: family.ip, Protocol: tt.protocol, Payload: ports,
+					}}
+					if got := innerPacketMatchesChildSASelectors(pkt, info); got != tt.want {
+						t.Errorf("inbound match = %v, want %v", got, tt.want)
+					}
+					if got := innerPacketMatchesOutboundChildSASelectors(pkt, info); got != tt.want {
+						t.Errorf("outbound match = %v, want %v", got, tt.want)
+					}
+				})
 			}
 		})
 	}

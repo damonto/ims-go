@@ -542,8 +542,9 @@ func childSAFromCreateChildResponseWithRequests(payloads []ike.Payload, previous
 	info.InnerIPv6Prefix = cloneIPPrefix(previous.InnerIPv6Prefix)
 	info.PDNTypeRestriction = previous.PDNTypeRestriction
 	info.PCSCFIPs = cloneIPList(previous.PCSCFIPs)
-	info.InitiatorTrafficSelectors = cloneTrafficSelectors(tsi.Selectors)
-	info.ResponderTrafficSelectors = cloneTrafficSelectors(tsr.Selectors)
+	// The peer covers the current policy (checked above). Keep its port and
+	// address limits even when the peer replies with broader selectors.
+	info.InitiatorTrafficSelectors, info.ResponderTrafficSelectors = replacementTrafficSelectors(previous, tsi.Selectors, tsr.Selectors)
 	info.ESPInitiatorSPI = newInboundSPI
 	return info, append([]byte(nil), nonce.Data...), peerPublic, nil
 }

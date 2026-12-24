@@ -326,7 +326,7 @@ func buildChildSAResponsePayloads(state createChildSARequestState, payloads []ik
 	info.Encryption = proposal.Encryption
 	info.EncryptionKeyLen = proposal.EncryptionKeyLen
 	info.Integrity = proposal.Integrity
-	responseTSi, responseTSr := childSARekeyResponseTrafficSelectors(state.info, tsi.Selectors, tsr.Selectors)
+	responseTSi, responseTSr := replacementTrafficSelectors(state.info, tsi.Selectors, tsr.Selectors)
 	info.InitiatorTrafficSelectors = cloneTrafficSelectors(responseTSi)
 	info.ResponderTrafficSelectors = cloneTrafficSelectors(responseTSr)
 	var keys ESPKeys
@@ -367,11 +367,11 @@ func buildChildSAResponsePayloads(state createChildSARequestState, payloads []ik
 	return responsePayloads, action, nil
 }
 
-func childSARekeyResponseTrafficSelectors(info Info, requestTSi, requestTSr []ike.TrafficSelector) ([]ike.TrafficSelector, []ike.TrafficSelector) {
+func replacementTrafficSelectors(info Info, peerTSi, peerTSr []ike.TrafficSelector) ([]ike.TrafficSelector, []ike.TrafficSelector) {
 	if len(info.InitiatorTrafficSelectors) != 0 && len(info.ResponderTrafficSelectors) != 0 {
 		return cloneTrafficSelectors(info.InitiatorTrafficSelectors), cloneTrafficSelectors(info.ResponderTrafficSelectors)
 	}
-	return cloneTrafficSelectors(requestTSi), cloneTrafficSelectors(requestTSr)
+	return cloneTrafficSelectors(peerTSi), cloneTrafficSelectors(peerTSr)
 }
 
 func buildIKESARekeyResponsePayloads(state createChildSARequestState, payloads []ike.Payload) ([]ike.Payload, createChildSAAction, error) {

@@ -480,7 +480,22 @@ func TestTrafficSelectorValidatesWireShape(t *testing.T) {
 				net.IPv4(0, 0, 0, 0).To4(),
 				net.IPv4(255, 255, 255, 255).To4(),
 			),
-			wantErr: "protocol 0 requires port range",
+		},
+		{
+			name: "protocol any with Play Poland IPv4 range",
+			wire: trafficSelectorWire(trafficSelectorIPv4Range, ipProtocolAny, 0, 65000,
+				net.IPv4zero.To4(), net.IPv4bcast.To4()),
+		},
+		{
+			name: "protocol any with nonzero IPv6 start port",
+			wire: trafficSelectorWire(trafficSelectorIPv6Range, ipProtocolAny, 16, 65520,
+				net.IPv6zero, net.ParseIP("2001:db8::1")),
+		},
+		{
+			name: "protocol any with reversed ports",
+			wire: trafficSelectorWire(trafficSelectorIPv4Range, ipProtocolAny, 65000, 0,
+				net.IPv4zero.To4(), net.IPv4bcast.To4()),
+			wantErr: "invalid port range",
 		},
 		{
 			name: "unknown type",
@@ -556,8 +571,12 @@ func TestTrafficSelectorValidatesWireShape(t *testing.T) {
 			if err != nil {
 				t.Fatalf("UnmarshalBinary() error = %v", err)
 			}
-			if _, err := got.MarshalBinary(); err != nil {
+			wire, err := got.MarshalBinary()
+			if err != nil {
 				t.Fatalf("MarshalBinary() error = %v", err)
+			}
+			if !bytes.Equal(wire, tt.wire) {
+				t.Errorf("round trip = %x, want %x", wire, tt.wire)
 			}
 		})
 	}

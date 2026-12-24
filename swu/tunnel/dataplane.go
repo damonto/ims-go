@@ -378,7 +378,7 @@ func trafficSelectorMatchesPacket(selector ike.TrafficSelector, ip net.IP, proto
 		return false
 	}
 	normalized := ip.To4()
-	if addressLen == net.IPv6len {
+	if normalized == nil {
 		normalized = ip.To16()
 	}
 	if len(normalized) != addressLen {

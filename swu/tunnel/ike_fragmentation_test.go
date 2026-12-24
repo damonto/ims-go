@@ -723,7 +723,7 @@ func TestFragmentedProtectedErrorResponseCachesFirstFragment(t *testing.T) {
 			session.outerNAT = cloneUDPAddr(peer)
 			session.nextPeerMessageID = messageID
 			session.mu.Unlock()
-			requests := fragmentedPeerRawPlainPackets(t, crypto, tt.exchangeType, messageID, (&ike.NotifyPayload{}).Type(), []byte{0x00, 0x00, 0x00, 0x04})
+			requests := fragmentedPeerRawPlainPackets(t, crypto, tt.exchangeType, 0, messageID, (&ike.NotifyPayload{}).Type(), []byte{0x00, 0x00, 0x00, 0x04})
 			for i, wire := range requests {
 				var packet ike.Packet
 				if err := packet.UnmarshalBinary(wire); err != nil {
@@ -927,7 +927,7 @@ func fragmentedPeerRequestPackets(t *testing.T, crypto *ikeCrypto, exchangeType 
 	return packets
 }
 
-func fragmentedPeerRawPlainPackets(t *testing.T, crypto *ikeCrypto, exchangeType byte, messageID uint32, firstPayload byte, plain []byte) [][]byte {
+func fragmentedPeerRawPlainPackets(t *testing.T, crypto *ikeCrypto, exchangeType, flags byte, messageID uint32, firstPayload byte, plain []byte) [][]byte {
 	t.Helper()
 	if len(plain) < 2 {
 		t.Fatalf("plain length = %d, want at least two bytes", len(plain))
@@ -938,6 +938,7 @@ func fragmentedPeerRawPlainPackets(t *testing.T, crypto *ikeCrypto, exchangeType
 		ResponderSPI: 0x1112131415161718,
 		Version:      ikeVersion20,
 		ExchangeType: exchangeType,
+		Flags:        flags,
 		MessageID:    messageID,
 	}
 	packets := make([][]byte, 0, len(chunks))
@@ -1042,5 +1043,48 @@ func TestExchangeProtectedIKEReassemblesFragmentedResponse(t *testing.T) {
 	}
 	if notify := ike.FindNotifyPayload(gotPayloads, notifyTypeTemporaryFailure); notify == nil {
 		t.Fatalf("payloads = %T, want TEMPORARY_FAILURE notify", gotPayloads)
+	}
+}
+
+func TestFinalIKEAuthProtocol0Port65000(t *testing.T) {
+	crypto := testIKECrypto()
+	peer := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 500}
+	const messageID = 4
+	request := protectedIKEWire(t, crypto, exchangeTypeIKEAuth, flagInitiator, messageID, nil, true)
+	first, plain, err := ike.MarshalPayloadChain([]ike.Payload{
+		&ike.TrafficSelectorPayload{Tag: payloadTypeTSi, Selectors: ike.TrafficSelectorsAny()[:1]},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Four-byte payload header, four-byte TS payload prefix, then the selector.
+	plain[14], plain[15] = 0xfd, 0xe8
+	single := protectedIKERawPlain(t, crypto, exchangeTypeIKEAuth, flagResponse, messageID, first, plain, false)
+	fragments := fragmentedPeerRawPlainPackets(t, crypto, exchangeTypeIKEAuth, flagResponse, messageID, first, plain)
+	for _, tt := range []struct {
+		name  string
+		wires [][]byte
+	}{
+		{"single packet", [][]byte{single}},
+		{"fragmented", fragments},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			conn := &fakePacketConn{local: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 40000}}
+			for _, wire := range tt.wires {
+				conn.readResults = append(conn.readResults, readResult{data: wire, addr: peer})
+			}
+			s := mustDialSession(t, conn)
+			got, _, err := s.exchangeProtectedIKE(t.Context(), protectedIKEExchange{
+				peer: peer, requests: [][]byte{request}, messageID: messageID, crypto: crypto,
+				fragmentationSupported: true, action: ikeActionOpenFinalIKEAuthResponse,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, body, err := ike.MarshalPayloadChain(got)
+			if err != nil || !bytes.Equal(body, plain) {
+				t.Errorf("negotiated selectors = %x, %v; want %x", body, err, plain)
+			}
+		})
 	}
 }

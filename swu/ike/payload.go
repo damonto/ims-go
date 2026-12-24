@@ -1190,13 +1190,13 @@ func validateTrafficSelector(selector TrafficSelector) error {
 		return fmt.Errorf("parsing traffic selector: invalid ipv6 length %d", got+trafficSelectorHeaderLen)
 	}
 
+	// RFC 7296 §3.13.1 requires ports 0–65535 for protocol 0. Some ePDGs
+	// send narrower ranges (Play Poland sends 0–65000). Like Android, accept
+	// ordered ranges and preserve both bounds for filtering and rekeying.
 	startPort := binary.BigEndian.Uint16(selector.Data[0:2])
 	endPort := binary.BigEndian.Uint16(selector.Data[2:4])
 	if startPort > endPort {
 		return fmt.Errorf("parsing traffic selector: invalid port range %d-%d", startPort, endPort)
-	}
-	if selector.ProtocolID == ipProtocolAny && (startPort != 0 || endPort != math.MaxUint16) {
-		return fmt.Errorf("parsing traffic selector: protocol 0 requires port range 0-%d", math.MaxUint16)
 	}
 	startAddress := selector.Data[trafficSelectorPortsLen : trafficSelectorPortsLen+addressLen]
 	endAddress := selector.Data[trafficSelectorPortsLen+addressLen : trafficSelectorPortsLen+addressLen*2]
