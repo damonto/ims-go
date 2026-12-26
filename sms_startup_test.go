@@ -1,6 +1,7 @@
 package ims
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"testing"
@@ -8,6 +9,7 @@ import (
 
 	imssession "github.com/damonto/ims-go/ims/session"
 	imssip "github.com/damonto/ims-go/ims/sip"
+	imssms "github.com/damonto/ims-go/ims/sms"
 )
 
 type smsStartupProbeAccess struct {
@@ -29,11 +31,18 @@ func (smsStartupProbeAccess) Close() error { return nil }
 
 func TestSMSStartupDelivery(t *testing.T) {
 	tests := []struct {
-		name  string
-		early bool
+		name   string
+		early  bool
+		accept func(context.Context, imssms.Incoming) error
 	}{
 		{name: "during registration subscription", early: true},
 		{name: "after IMS setup"},
+		{
+			name: "storage full",
+			accept: func(context.Context, imssms.Incoming) error {
+				return &imssms.RPError{Cause: imssms.RPCauseMemoryCapacityExceeded}
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -43,6 +52,7 @@ func TestSMSStartupDelivery(t *testing.T) {
 				Logger:   testLogger(),
 				Terminal: TerminalInfo{ID: testIMEI},
 				Access:   VoWiFi(VoWiFiConfig{}),
+				IMS:      ServiceConfig{AcceptIncomingSMS: tt.accept},
 			})
 			t.Cleanup(client.events.close)
 			events := client.SMS().Events()
@@ -72,6 +82,7 @@ func TestSMSStartupDelivery(t *testing.T) {
 				t.Fatal(err)
 			}
 			replies := make(chan int, 1)
+			reports := make(chan []byte, 1)
 			var pending imssip.Message
 			registers := 0
 			transport.onWrite = func(data []byte) {
@@ -106,6 +117,7 @@ func TestSMSStartupDelivery(t *testing.T) {
 					pending = msg
 					transport.queueRead(incoming)
 				case "MESSAGE":
+					reports <- msg.Body
 					transport.queueRead(newIMSResponse(msg, 202, "Accepted"))
 				}
 			}
@@ -134,6 +146,19 @@ func TestSMSStartupDelivery(t *testing.T) {
 				}
 			case <-ctx.Done():
 				t.Fatal("missing SMS response")
+			}
+			if tt.accept != nil {
+				select {
+				case report := <-reports:
+					// RP-ERROR, original reference, one-octet cause.
+					want := []byte{0x04, 0x77, 1, imssms.RPCauseMemoryCapacityExceeded}
+					if !bytes.HasPrefix(report, want) {
+						t.Fatalf("delivery report = %x, want prefix %x", report, want)
+					}
+				case <-ctx.Done():
+					t.Fatal("missing SMS delivery report")
+				}
+				return
 			}
 			select {
 			case got := <-events.Incoming:

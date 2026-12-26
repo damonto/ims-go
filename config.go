@@ -1,6 +1,7 @@
 package ims
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -90,6 +91,10 @@ type ServiceConfig struct {
 	SIPTimers                 imssession.TransactionTimers
 	SMSDeliveryReportTimeout  time.Duration
 	Voice                     imsvoice.Config
+
+	// AcceptIncomingSMS, if set, runs synchronously for each incoming SMS
+	// segment before reassembly. Returning an error sends RP-ERROR instead of RP-ACK.
+	AcceptIncomingSMS func(context.Context, imssms.Incoming) error
 }
 
 func cloneConfig(c *Config) Config {
