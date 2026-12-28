@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/damonto/ims-go/ims/registration"
@@ -357,6 +358,91 @@ func TestSendRequestsStatusReportWhenConfigured(t *testing.T) {
 	}
 }
 
+func newRegisteredSMSEndpoint(t *testing.T, cfg Config, card Card) (*Endpoint, *serviceStubTransport) {
+	t.Helper()
+	transport := newServiceTransport()
+	sess, reg := registeredService(t, transport)
+	cfg.Logger = testLogger()
+	svc, err := New(cfg, sess, reg, card)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := errors.Join(svc.Close(), reg.Close(), sess.Close()); err != nil {
+			t.Error(err)
+		}
+	})
+	return svc, transport
+}
+
+func TestNotifyMemoryAvailableWithOnlyServiceCenterPSI(t *testing.T) {
+	const target = "sip:smsc@example.com"
+	card := serviceCenterStubCard{center: usim.ServiceCenter{PSI: target}}
+	svc, transport := newRegisteredSMSEndpoint(t, Config{}, card)
+	transport.onWrite = func(data []byte) {
+		req := mustParseMessage(t, data)
+		if got := sip.RequestURI(req); got != target {
+			t.Errorf("Request-URI = %q, want %q", got, target)
+		}
+		if len(req.Body) != 2 || req.Body[0] != rpSMMAMSToNetwork {
+			t.Fatalf("unexpected RPDU %x, want RP-SMMA", req.Body)
+		}
+		transport.queue(newResponse(req, 202, "Accepted"))
+		ackMOSubmit(t, svc, req)
+	}
+	if _, err := svc.Send(t.Context(), "777", "hello"); err == nil {
+		t.Fatal("Send succeeded without an SMSC number")
+	}
+	if err := svc.NotifyMemoryAvailable(t.Context(), ""); err != nil {
+		t.Fatalf("NotifyMemoryAvailable with only a PSI: %v", err)
+	}
+}
+
+func TestNotifyMemoryAvailableStopsDuringRetry(t *testing.T) {
+	for _, action := range []string{"cancel", "close"} {
+		t.Run(action, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				svc, transport := newRegisteredSMSEndpoint(t, Config{}, serviceStubCard{})
+				ackReports(t, transport)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan error, 1)
+				go func() { done <- svc.NotifyMemoryAvailable(ctx, "sip:ipsmgw.example.net") }()
+				synctest.Wait()
+				req := mustParseMessage(t, transport.writes[len(transport.writes)-1])
+				report := rpMessage{
+					Type: rpErrorNetworkToMS, Reference: moReference(t, req),
+					HasCause: true, Cause: rpCauseTemporaryFailure,
+				}
+				if err := sendSubmitReport(ctx, svc, report, req.Header("Call-ID")); err != nil {
+					t.Fatal(err)
+				}
+				// The temporary failure starts the retry timer. Stop before it fires.
+				synctest.Wait()
+				select {
+				case err := <-done:
+					t.Fatalf("NotifyMemoryAvailable returned before %s: %v", action, err)
+				default:
+				}
+				if action == "cancel" {
+					cancel()
+				} else if err := svc.Close(); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				select {
+				case err := <-done:
+					if err == nil || (action == "cancel" && !errors.Is(err, context.Canceled)) {
+						t.Fatalf("NotifyMemoryAvailable after %s = %v", action, err)
+					}
+				default:
+					t.Fatal("NotifyMemoryAvailable still waiting for retry")
+				}
+			})
+		})
+	}
+}
+
 func TestNotifyMemoryAvailableSendsRPSMMA(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -371,12 +457,7 @@ func TestNotifyMemoryAvailableSendsRPSMMA(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			transport := newServiceTransport()
-			sess, reg := registeredService(t, transport)
-			svc, err := New(Config{Logger: testLogger(), SubmitReportTimeout: 40 * time.Second}, sess, reg, serviceStubCard{})
-			if err != nil {
-				t.Fatalf("New() error = %v", err)
-			}
+			svc, transport := newRegisteredSMSEndpoint(t, Config{}, serviceStubCard{})
 			svc.memoryAvailableRetryTimeout = 10 * time.Millisecond
 			var references []byte
 			var reports sync.WaitGroup
@@ -414,7 +495,7 @@ func TestNotifyMemoryAvailableSendsRPSMMA(t *testing.T) {
 				})
 			}
 
-			err = svc.NotifyMemoryAvailable(t.Context(), "sip:ipsmgw.example.net")
+			err := svc.NotifyMemoryAvailable(t.Context(), "sip:ipsmgw.example.net")
 			if len(references) != tt.wantAttempts {
 				t.Fatalf("RP-SMMA attempts = %d, want %d", len(references), tt.wantAttempts)
 			}
@@ -542,22 +623,77 @@ func TestHandleMalformedInboundSMSReturns200(t *testing.T) {
 	}
 }
 
+func TestRejectedSMSRetransmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var accepted, rejected, delivered int
+		svc, transport := newRegisteredSMSEndpoint(t, Config{
+			AcceptIncoming: func(context.Context, Incoming) error {
+				accepted++
+				if accepted == 1 {
+					return &RPError{Cause: RPCauseMemoryCapacityExceeded}
+				}
+				return nil
+			},
+			OnMemoryCapacityExceeded: func(string) { rejected++ },
+			OnIncoming:               func(Incoming) { delivered++ },
+		}, serviceStubCard{})
+
+		var reports [][]byte
+		transport.onWrite = func(data []byte) {
+			req := mustParseMessage(t, data)
+			reports = append(reports, req.Body)
+			if len(reports) == 1 {
+				transport.queue(newResponse(req, 503, "Service Unavailable"))
+				return
+			}
+			transport.queue(newResponse(req, 202, "Accepted"))
+		}
+		tpdu, err := buildDeliver("+15551234567", "hello")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rpdu, err := (rpMessage{Type: rpDataNetworkToMS, Reference: 7, Originator: "+15550000000", TPDU: tpdu}).MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		deliver := func(id string) {
+			t.Helper()
+			req := session.Request{Message: newInboundRequest(id, "1 MESSAGE", rpdu), Transport: newServiceTransport()}
+			if _, err := svc.HandleRequest(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+		}
+
+		// A retransmission can retry a failed report, never the storage decision.
+		deliver("first")
+		deliver("first")
+		deliver("first")
+		if accepted != 1 || rejected != 1 || delivered != 0 {
+			t.Fatalf("after retransmissions: callbacks = %d, rejections = %d, deliveries = %d", accepted, rejected, delivered)
+		}
+		if len(reports) != 2 || !bytes.Equal(reports[0], reports[1]) || reports[0][0] != rpErrorMSToNetwork {
+			t.Fatalf("reports = %x, want two identical RP-ERRORs", reports)
+		}
+		deliver("new-attempt")
+		if accepted != 2 || delivered != 1 || len(reports) != 3 || reports[2][0] != rpAckMSToNetwork {
+			t.Fatalf("new delivery: callbacks = %d, deliveries = %d, reports = %x", accepted, delivered, reports)
+		}
+	})
+}
+
 func TestHandleInboundSMSCallsOnIncoming(t *testing.T) {
-	transport := newServiceTransport()
-	sess, reg := registeredService(t, transport)
 	gotCh := make(chan Incoming, 1)
 	accepted := 0
-	svc, err := New(Config{
-		Logger: testLogger(),
-		AcceptIncoming: func(context.Context, Incoming) error {
+	svc, transport := newRegisteredSMSEndpoint(t, Config{
+		AcceptIncoming: func(_ context.Context, segment Incoming) error {
 			accepted++
+			clear(segment.RawTPDU)
+			clear(segment.UserData)
 			return nil
 		},
 		OnIncoming: func(in Incoming) { gotCh <- in },
-	}, sess, reg, serviceStubCard{})
-	if err != nil {
-		t.Fatalf("New() error = %v", err)
-	}
+	}, serviceStubCard{})
 	ackReports(t, transport)
 
 	inboundTransport := newServiceTransport()
@@ -600,6 +736,9 @@ func TestHandleInboundSMSCallsOnIncoming(t *testing.T) {
 		}
 		if !bytes.Equal(got.RawTPDU, tpdu) {
 			t.Fatalf("Incoming.RawTPDU = % X, want original % X", got.RawTPDU, tpdu)
+		}
+		if !bytes.Equal(got.UserData, []byte{0xe8, 0x32, 0x9b, 0xfd, 0x06}) {
+			t.Errorf("callback changed Incoming.UserData to %x", got.UserData)
 		}
 		if got.ReservedMTI {
 			t.Fatal("Incoming.ReservedMTI = true, want false")
@@ -1124,6 +1263,21 @@ func TestReportTargetUsesIPSMGWAssertedIdentity(t *testing.T) {
 				{Name: "Via", Value: "SIP/2.0/UDP 192.0.2.1:5060;branch=z9hG4bK-1"},
 			}},
 			want: "sip:ipsmgw.example.net",
+		},
+		{
+			name: "SIP gateway after telephone identity",
+			msg: sip.Message{Headers: sip.Headers{
+				{Name: "P-Asserted-Identity", Value: "<tel:+15551234567>, <sip:ipsmgw.example.net>"},
+			}},
+			want: "sip:ipsmgw.example.net",
+		},
+		{
+			name: "SIPS gateway in second header",
+			msg: sip.Message{Headers: sip.Headers{
+				{Name: "P-Asserted-Identity", Value: "<tel:+15551234567>"},
+				{Name: "P-Asserted-Identity", Value: "<sips:ipsmgw.example.net>"},
+			}},
+			want: "sips:ipsmgw.example.net",
 		},
 		{
 			name: "missing p asserted identity",

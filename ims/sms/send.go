@@ -21,6 +21,10 @@ func (s *Endpoint) Send(ctx context.Context, to, text string) (Submission, error
 	if err != nil {
 		return Submission{}, err
 	}
+	// Only RP-DATA needs a numeric SMSC address in addition to the SIP target.
+	if sc.address == "" {
+		return Submission{}, errors.New("sending SMS: SMSC address is empty")
+	}
 	parts, err := buildUserDataParts(text)
 	if err != nil {
 		return Submission{}, err
@@ -76,6 +80,9 @@ func newSubmission(segments []SubmissionSegment, tracker *submissionTracker) Sub
 	return Submission{Segments: segments, Updates: updates}
 }
 
+// NotifyMemoryAvailable sends RP-SMMA to the IP-SM-GW that delivered the
+// rejected message. An empty target selects the service center instead
+// (TS 24.341 section 5.3.2.5).
 func (s *Endpoint) NotifyMemoryAvailable(ctx context.Context, target string) error {
 	if err := s.beginMOTransfer(); err != nil {
 		return err
@@ -87,12 +94,12 @@ func (s *Endpoint) NotifyMemoryAvailable(ctx context.Context, target string) err
 		if !retry || attempt == 1 {
 			return err
 		}
-		timer := time.NewTimer(s.memoryAvailableRetryTimeout)
 		select {
 		case <-ctx.Done():
-			timer.Stop()
 			return fmt.Errorf("notifying SMS memory available: %w", ctx.Err())
-		case <-timer.C:
+		case <-s.done:
+			return errors.New("notifying SMS memory available: endpoint is closed")
+		case <-time.After(s.memoryAvailableRetryTimeout):
 		}
 	}
 	return nil

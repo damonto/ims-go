@@ -1,6 +1,7 @@
 package ims
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -90,6 +91,17 @@ type ServiceConfig struct {
 	SIPTimers                 imssession.TransactionTimers
 	SMSDeliveryReportTimeout  time.Duration
 	Voice                     imsvoice.Config
+
+	// AcceptIncomingSMS, if set, runs before reassembly and RP-ACK for each
+	// incoming SMS segment. Return nil to accept it. An error rejects it with
+	// RP-ERROR and prevents delivery to the incoming SMS event stream.
+	// If storage is full, return &sms.RPError{Cause: sms.RPCauseMemoryCapacityExceeded}
+	// and call [SMSClient.NotifyMemoryAvailable] when space becomes available.
+	//
+	// The callback runs on the SIP dispatch loop, even during registration.
+	// Honor the context and do not wait for SIP operations such as SMSClient.Send
+	// on this client.
+	AcceptIncomingSMS func(context.Context, imssms.Incoming) error
 }
 
 func cloneConfig(c *Config) Config {

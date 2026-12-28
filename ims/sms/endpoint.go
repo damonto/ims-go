@@ -33,7 +33,7 @@ func New(cfg Config, sess *session.Stack, reg *registration.Registrar, card Card
 		rpRefs:                      make(map[byte]struct{}),
 		pending:                     make(map[string]pendingEntry),
 		submitted:                   make(map[string]submittedEntry),
-		recent:                      make(map[string]time.Time),
+		recent:                      make(map[string]recentEntry),
 		concat:                      make(map[string]concatState),
 		memoryAvailableRetryTimeout: defaultTRATimeout,
 	}

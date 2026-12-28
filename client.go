@@ -44,14 +44,15 @@ type Client struct {
 
 	state clientState
 
-	events       eventHub
-	sms          SMSClient
-	ussd         USSDClient
-	voice        VoiceClient
-	smsSeq       atomic.Uint64
-	smsReportsMu sync.Mutex
-	smsReports   map[byte][]smsReportLink
-	ussdSessions map[*imsussd.Session]*USSDSession
+	events           eventHub
+	sms              SMSClient
+	ussd             USSDClient
+	voice            VoiceClient
+	smsSeq           atomic.Uint64
+	smsMemoryGateway atomic.Pointer[string]
+	smsReportsMu     sync.Mutex
+	smsReports       map[byte][]smsReportLink
+	ussdSessions     map[*imsussd.Session]*USSDSession
 }
 
 // New takes ownership of reader. The SIM state is loaded by Connect(ctx), so

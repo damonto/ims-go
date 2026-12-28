@@ -60,10 +60,14 @@ func (c *Client) openIMS(ctx context.Context, setup *connectSetup) error {
 		ServiceCenter:         setup.imsCfg.ServiceCenter,
 		DeliveryReportTimeout: setup.imsCfg.SMSDeliveryReportTimeout,
 		RequestStatusReport:   c.cfg.smsRequestStatusReport,
+		AcceptIncoming:        setup.imsCfg.AcceptIncomingSMS,
 		OnIncoming:            c.handleSMS,
 		OnStatusReport:        c.handleSMSStatusReport,
 		OnError:               c.emitError,
 		Logger:                c.cfg.Logger,
+		OnMemoryCapacityExceeded: func(gateway string) {
+			c.smsMemoryGateway.Store(&gateway)
+		},
 	}, imsSession, reg, c.card)
 	if err != nil {
 		return err

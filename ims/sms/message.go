@@ -69,17 +69,11 @@ func preferredIdentity(state registration.State) string {
 }
 
 func (s *Endpoint) reportTarget(msg sip.Message) string {
-	return sipMessageTarget(sip.AddressURI(msg.Header("P-Asserted-Identity")))
-}
-
-func sipMessageTarget(uri string) string {
-	uri = strings.TrimSpace(uri)
-	if uri == "" {
-		return ""
-	}
-	lower := strings.ToLower(uri)
-	if strings.HasPrefix(lower, "sip:") || strings.HasPrefix(lower, "sips:") {
-		return uri
+	// RFC 3325 section 9.1 allows a tel URI alongside the gateway's SIP URI.
+	for _, identity := range msg.HeaderList("P-Asserted-Identity") {
+		if uri := sip.AddressURI(identity); isSIPURI(uri) {
+			return uri
+		}
 	}
 	return ""
 }
