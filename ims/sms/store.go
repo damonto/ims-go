@@ -7,48 +7,46 @@ import (
 	"github.com/damonto/ims-go/ims/sip"
 )
 
-func (s *Endpoint) markRecentKey(key string, ttl time.Duration) bool {
-	if key == "" {
-		return true
-	}
+const deliveryRetention = 2 * time.Minute
+
+type recentEntry struct {
+	expiresAt time.Time
+	// Only rejected SMS-DELIVER segments have a nonzero cause.
+	rejectCause byte
+}
+
+func (s *Endpoint) markRecentKey(key string, ttl time.Duration) (previous recentEntry, fresh bool) {
 	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for seenKey, seenAt := range s.recent {
-		if now.Sub(seenAt) > ttl {
+	for seenKey, entry := range s.recent {
+		if !entry.expiresAt.After(now) {
 			delete(s.recent, seenKey)
 		}
 	}
-	if seenAt, exists := s.recent[key]; exists && now.Sub(seenAt) <= ttl {
-		return false
+	if entry, exists := s.recent[key]; exists {
+		return entry, false
 	}
-	s.recent[key] = now
-	return true
+	s.recent[key] = recentEntry{expiresAt: now.Add(ttl)}
+	return recentEntry{}, true
 }
 
-func (s *Endpoint) clearRecentKey(key string) {
-	if key == "" {
+func (s *Endpoint) markSeen(msg sip.Message) (previous recentEntry, fresh bool) {
+	key, ok := seenKey(msg)
+	if !ok {
+		return recentEntry{}, true
+	}
+	return s.markRecentKey("sip|"+key, deliveryRetention)
+}
+
+func (s *Endpoint) rememberRejection(msg sip.Message, cause byte) {
+	key, ok := seenKey(msg)
+	if !ok {
 		return
 	}
 	s.mu.Lock()
-	delete(s.recent, key)
+	s.recent["sip|"+key] = recentEntry{expiresAt: time.Now().Add(deliveryRetention), rejectCause: cause}
 	s.mu.Unlock()
-}
-
-func (s *Endpoint) markSeen(msg sip.Message) bool {
-	key, ok := seenKey(msg)
-	if !ok {
-		return true
-	}
-	return s.markRecentKey("sip|"+key, 2*time.Minute)
-}
-
-func (s *Endpoint) clearSeen(msg sip.Message) {
-	key, ok := seenKey(msg)
-	if !ok {
-		return
-	}
-	s.clearRecentKey("sip|" + key)
 }
 
 func (s *Endpoint) markDeliveryReportSent(msg sip.Message) bool {
@@ -56,7 +54,8 @@ func (s *Endpoint) markDeliveryReportSent(msg sip.Message) bool {
 	if !ok {
 		return true
 	}
-	return s.markRecentKey("report|"+key, 2*time.Minute)
+	_, fresh := s.markRecentKey("report|"+key, deliveryRetention)
+	return fresh
 }
 
 func (s *Endpoint) clearDeliveryReportSent(msg sip.Message) {
@@ -64,7 +63,9 @@ func (s *Endpoint) clearDeliveryReportSent(msg sip.Message) {
 	if !ok {
 		return
 	}
-	s.clearRecentKey("report|" + key)
+	s.mu.Lock()
+	delete(s.recent, "report|"+key)
+	s.mu.Unlock()
 }
 
 func seenKey(msg sip.Message) (string, bool) {

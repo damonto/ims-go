@@ -74,7 +74,8 @@ func (s *Endpoint) deliverConcat(msg Incoming, concat concatInfo) {
 }
 
 func (s *Endpoint) markConcatSeen(key string) bool {
-	return s.markRecentKey("concat|"+key, concatRetention)
+	_, fresh := s.markRecentKey("concat|"+key, concatRetention)
+	return fresh
 }
 
 func (s *Endpoint) concatKey(msg Incoming, concat concatInfo) string {

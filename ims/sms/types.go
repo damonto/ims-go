@@ -22,10 +22,14 @@ type Config struct {
 	// AcceptIncoming synchronously persists or accepts an incoming RP-DATA.
 	// Returning an *RPError sends the corresponding negative delivery report.
 	AcceptIncoming func(context.Context, Incoming) error
-	OnIncoming     func(Incoming)
-	OnStatusReport func(StatusReport)
-	OnError        func(error)
-	Logger         *slog.Logger
+	// OnMemoryCapacityExceeded receives the IP-SM-GW URI to use for a later
+	// RP-SMMA, or an empty string if the gateway was unavailable. It runs
+	// synchronously after AcceptIncoming rejects a segment with cause 22.
+	OnMemoryCapacityExceeded func(gateway string)
+	OnIncoming               func(Incoming)
+	OnStatusReport           func(StatusReport)
+	OnError                  func(error)
+	Logger                   *slog.Logger
 }
 
 type Card interface {
@@ -51,7 +55,7 @@ type Endpoint struct {
 	rpRefs                      map[byte]struct{}
 	pending                     map[string]pendingEntry
 	submitted                   map[string]submittedEntry
-	recent                      map[string]time.Time
+	recent                      map[string]recentEntry
 	concat                      map[string]concatState
 	moState                     moTransferState
 	mtState                     mtTransferState

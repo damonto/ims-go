@@ -174,6 +174,29 @@ type smsSubmissionSink struct {
 	deliveryCancel  context.CancelFunc
 }
 
+// NotifyMemoryAvailable tells the network that the client can store SMS again
+// and waits for the network's acknowledgement. It uses the gateway from the
+// most recent storage rejection, even across reconnects, or the service center
+// if no gateway is known. Call it outside the AcceptIncomingSMS callback.
+func (s *SMSClient) NotifyMemoryAvailable(ctx context.Context) error {
+	low, err := s.client.currentSMSClient()
+	if err != nil {
+		return fmt.Errorf("notifying SMS memory available: %w", err)
+	}
+	gateway := s.client.smsMemoryGateway.Load()
+	var target string
+	if gateway != nil {
+		target = *gateway
+	}
+	if err := low.NotifyMemoryAvailable(ctx, target); err != nil {
+		return err
+	}
+	// A new rejection may have arrived while waiting for RP-ACK, even from
+	// the same gateway. Only clear the rejection we just acknowledged.
+	s.client.smsMemoryGateway.CompareAndSwap(gateway, nil)
+	return nil
+}
+
 func (s *SMSClient) Send(ctx context.Context, to, text string) (SMSSubmission, error) {
 	low, err := s.client.currentSMSClient()
 	if err != nil {

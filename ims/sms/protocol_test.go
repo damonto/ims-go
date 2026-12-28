@@ -17,6 +17,7 @@ func TestIncomingRPCause(t *testing.T) {
 		{name: "protocol cause", err: &RPError{Cause: rpCauseInvalidMandatoryInformation}, want: rpCauseInvalidMandatoryInformation},
 		{name: "invalid MT cause", err: &RPError{Cause: rpCauseTemporaryFailure}, want: rpCauseProtocolErrorUnspecified},
 		{name: "application error", err: errors.New("storage unavailable"), want: rpCauseProtocolErrorUnspecified},
+		{name: "typed nil", err: (*RPError)(nil), want: rpCauseProtocolErrorUnspecified},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

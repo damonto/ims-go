@@ -1,6 +1,7 @@
 package sms
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -136,14 +137,8 @@ func (s *Endpoint) handleInboundRP(ctx context.Context, msg sip.Message, rp rpMe
 			tpdu.Message.FromURI = fromURI
 			tpdu.Message.From = identity.MSISDN(fromURI)
 		}
-		if err := s.deliverIncoming(ctx, msg, rp, tpdu); err != nil {
-			cause := incomingRPCause(err)
-			failureCause := incomingTPFailureCause(err)
-			s.logger.Debug("rejecting inbound sms", "call_id", msg.Header("Call-ID"), "cseq", msg.Header("CSeq"), "rp_ref", rp.Reference, "cause", cause, "err", err)
-			s.sendInboundDeliveryReport(ctx, msg, newRPErrorDeliverReportMessage(rp.Reference, cause, failureCause), ackInfo)
-			return nil
-		}
-		s.sendInboundDeliveryReport(ctx, msg, newRPAckDeliverReportMessage(rp.Reference, nil), ackInfo)
+		report := s.deliverIncoming(ctx, msg, rp, tpdu)
+		s.sendInboundDeliveryReport(ctx, msg, report, ackInfo)
 	case tpduMTIStatusReport:
 		var tpdu statusReportTPDU
 		if err := tpdu.UnmarshalBinary(rp.TPDU); err != nil {
@@ -227,36 +222,50 @@ func (s *Endpoint) sendDeliveryReport(ctx context.Context, msg sip.Message, repo
 	return nil
 }
 
-func (s *Endpoint) deliverIncoming(ctx context.Context, msg sip.Message, rp rpMessage, tpdu deliverTPDU) error {
+func (s *Endpoint) deliverIncoming(ctx context.Context, msg sip.Message, rp rpMessage, tpdu deliverTPDU) rpMessage {
+	// A failed report can be retried without repeating the storage decision.
+	if previous, fresh := s.markSeen(msg); !fresh {
+		return incomingDeliveryReport(rp.Reference, previous.rejectCause)
+	}
 	incoming := tpdu.Message
 	recipient := incomingRecipient(msg)
 	incoming.CallID = strings.TrimSpace(msg.Header("Call-ID"))
 	incoming.To = recipient.Number
 	incoming.ToURI = recipient.URI
 	incoming.ServiceCenter = rp.Originator
-	if !s.markSeen(msg) {
-		s.logger.Debug("suppressing duplicate sms", "call_id", msg.Header("Call-ID"), "cseq", msg.Header("CSeq"), "from", incoming.From, "from_uri", incoming.FromURI)
-		return nil
-	}
-	if s.cfg.AcceptIncoming != nil {
-		acceptCtx, cancel := context.WithTimeout(ctx, s.cfg.DeliveryReportTimeout)
-		defer cancel()
-		if err := s.cfg.AcceptIncoming(acceptCtx, incoming); err != nil {
-			s.clearSeen(msg)
-			return err
+	if err := s.acceptIncoming(ctx, incoming); err != nil {
+		cause := incomingRPCause(err)
+		s.rememberRejection(msg, cause)
+		if cause == rpCauseMemoryCapacityExceeded && s.cfg.OnMemoryCapacityExceeded != nil {
+			s.cfg.OnMemoryCapacityExceeded(s.reportTarget(msg))
 		}
+		s.logger.Debug("rejecting inbound sms", "call_id", incoming.CallID, "cseq", msg.Header("CSeq"), "rp_ref", rp.Reference, "cause", cause, "err", err)
+		return incomingDeliveryReport(rp.Reference, cause)
 	}
 	if tpdu.Concat != nil {
 		s.deliverConcat(incoming, *tpdu.Concat)
+	} else {
+		s.deliverSingle(incoming)
+	}
+	return newRPAckDeliverReportMessage(rp.Reference, nil)
+}
+
+func (s *Endpoint) acceptIncoming(ctx context.Context, segment Incoming) error {
+	if s.cfg.AcceptIncoming == nil {
 		return nil
 	}
-	s.deliverSingle(incoming)
-	return nil
+	// The callback owns its copy. Reassembly still needs the original bytes.
+	segment.RawTPDU = bytes.Clone(segment.RawTPDU)
+	segment.UserData = bytes.Clone(segment.UserData)
+	segment.UserDataHeader = bytes.Clone(segment.UserDataHeader)
+	ctx, cancel := context.WithTimeout(ctx, s.cfg.DeliveryReportTimeout)
+	defer cancel()
+	return s.cfg.AcceptIncoming(ctx, segment)
 }
 
 func incomingRPCause(err error) byte {
 	rpErr, ok := errors.AsType[*RPError](err)
-	if !ok {
+	if !ok || rpErr == nil {
 		return rpCauseProtocolErrorUnspecified
 	}
 	switch rpErr.Cause {
@@ -274,12 +283,15 @@ func incomingRPCause(err error) byte {
 	}
 }
 
-func incomingTPFailureCause(err error) byte {
-	rpErr, ok := errors.AsType[*RPError](err)
-	if ok && rpErr.Cause == rpCauseMemoryCapacityExceeded {
-		return tpFailureCauseMemoryCapacityExceeded
+func incomingDeliveryReport(reference, cause byte) rpMessage {
+	if cause == 0 {
+		return newRPAckDeliverReportMessage(reference, nil)
 	}
-	return tpFailureCauseUnspecified
+	failure := byte(tpFailureCauseUnspecified)
+	if cause == rpCauseMemoryCapacityExceeded {
+		failure = tpFailureCauseMemoryCapacityExceeded
+	}
+	return newRPErrorDeliverReportMessage(reference, cause, failure)
 }
 
 func (s *Endpoint) deliverIncomingStatusReport(msg sip.Message, rp rpMessage, report StatusReport) {
@@ -287,7 +299,7 @@ func (s *Endpoint) deliverIncomingStatusReport(msg sip.Message, rp rpMessage, re
 		return
 	}
 	report.ServiceCenter = rp.Originator
-	if s.markSeen(msg) {
+	if _, fresh := s.markSeen(msg); fresh {
 		s.cfg.OnStatusReport(report)
 		return
 	}

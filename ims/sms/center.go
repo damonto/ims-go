@@ -35,9 +35,6 @@ func (s *Endpoint) resolveServiceCenter() (serviceCenter, error) {
 	if sc.target == "" {
 		return serviceCenter{}, errors.New("sending SMS: service center target is empty")
 	}
-	if sc.address == "" {
-		return serviceCenter{}, errors.New("sending SMS: SMSC address is empty")
-	}
 	return sc, nil
 }
 
