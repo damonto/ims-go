@@ -3,9 +3,15 @@
 This directory contains the gVisor netstack dependency closure used by IMS.
 It is derived from [gVisor commit `e0cb0095337340f333b83fb2d81880456d4f65dc`](https://github.com/gvisor/gvisor/commit/e0cb0095337340f333b83fb2d81880456d4f65dc).
 
-Selected fixes from [upstream through `75fbf8e`](https://github.com/google/gvisor/compare/e0cb0095337340f333b83fb2d81880456d4f65dc...75fbf8ead96c69c70d3c960fff48158868ee977f)
-are backported on top of that baseline:
+Selected changes from [upstream through `75fbf8e`](https://github.com/google/gvisor/compare/e0cb0095337340f333b83fb2d81880456d4f65dc...75fbf8ead96c69c70d3c960fff48158868ee977f)
+are backported on top of that baseline.
 
+- Address, prefix and transport endpoint migration to `net/netip`
+  ([`1c5e804`](https://github.com/google/gvisor/commit/1c5e804fd9196ade0ceffe6c073a39d6fc5c9889))
+  and [`gonet` cleanup](https://github.com/google/gvisor/commit/a56fcfff145ef368087ceac59a8b216b18b75271).
+  The subset omits upstream's deprecated address aliases and constructors.
+  Use `netip.Addr`, `netip.Prefix` and `netip.AddrPort` directly. Assigned
+  prefixes retain host bits. Route destinations are masked on insertion.
 - IPv6 extension header lengths (`b2694e2`) and ephemeral port selection
   (`b0a3b9e`, `e00ad46`).
 - TCP control segment queue limits and small receive segment coalescing

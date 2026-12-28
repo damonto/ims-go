@@ -19,6 +19,7 @@ package fragmentation
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"time"
 
 	"github.com/damonto/ims-go/ipsec/transport/netstack/buffer"
@@ -61,10 +62,10 @@ var (
 // FragmentID is the identifier for a fragment.
 type FragmentID struct {
 	// Source is the source address of the fragment.
-	Source tcpip.Address
+	Source netip.Addr
 
 	// Destination is the destination address of the fragment.
-	Destination tcpip.Address
+	Destination netip.Addr
 
 	// ID is the identification value of the fragment.
 	//

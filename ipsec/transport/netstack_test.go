@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -15,7 +16,9 @@ import (
 	ipsecbase "github.com/damonto/ims-go/ipsec"
 	"github.com/damonto/ims-go/ipsec/esp"
 	"github.com/damonto/ims-go/ipsec/packet"
+	"github.com/damonto/ims-go/ipsec/transport/netstack/tcpip"
 	"github.com/damonto/ims-go/ipsec/transport/netstack/tcpip/gonet"
+	"github.com/damonto/ims-go/ipsec/transport/netstack/tcpip/header"
 )
 
 type interruptedReadConn struct {
@@ -156,6 +159,106 @@ type remoteAddrConn struct {
 }
 
 func (c *remoteAddrConn) RemoteAddr() net.Addr { return c.remoteAddr() }
+
+func TestNetstackAssignedAddresses(t *testing.T) {
+	session, _ := newLoopbackPacketSessions()
+	n := newTestNetstack(t, session)
+	for _, tt := range []struct {
+		name     string
+		ip       net.IP
+		protocol tcpip.NetworkProtocolNumber
+		want     netip.Prefix
+	}{
+		{"native IPv4", net.IP{192, 0, 2, 1}, header.IPv4ProtocolNumber, netip.MustParsePrefix("192.0.2.1/32")},
+		{"mapped IPv4", net.ParseIP("::ffff:192.0.2.1"), header.IPv4ProtocolNumber, netip.MustParsePrefix("192.0.2.1/32")},
+		{"IPv6", net.ParseIP("2001:db8::1"), header.IPv6ProtocolNumber, netip.MustParsePrefix("2001:db8::1/128")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			protocol, err := n.ensureAddress(tt.ip)
+			if err != nil || protocol != tt.protocol {
+				t.Fatalf("ensureAddress(%v) = (%d, %v), want (%d, nil)", tt.ip, protocol, err, tt.protocol)
+			}
+			got, addrErr := n.stack.GetMainNICAddress(netstackNIC, protocol)
+			if addrErr != nil || got != tt.want {
+				t.Errorf("GetMainNICAddress() = (%v, %v), want (%v, nil)", got, addrErr, tt.want)
+			}
+		})
+	}
+	if _, err := n.ensureAddress(net.IP{1, 2, 3}); err == nil {
+		t.Error("accepted an invalid address")
+	}
+}
+
+func TestNetstackInjectUDPWithoutIPMetadata(t *testing.T) {
+	for _, tt := range []struct{ name, local, remote string }{
+		{"IPv4", "192.0.2.1", "192.0.2.2"},
+		{"IPv6", "2001:db8::1", "2001:db8::2"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			session, _ := newLoopbackPacketSessions()
+			session.localIP, session.remoteIP = net.ParseIP(tt.local), net.ParseIP(tt.remote)
+			n := newTestNetstack(t, session)
+			conn, err := n.ListenUDP(t.Context(), UDPConfig{LocalPort: 5060})
+			if err != nil {
+				t.Fatal(err)
+			}
+			closeAfterTest(t, conn)
+			udp := &packet.UDPSegment{
+				Src:     &net.UDPAddr{IP: session.remoteIP, Port: 40000},
+				Dst:     &net.UDPAddr{IP: session.localIP, Port: 5060},
+				Payload: []byte("hello"),
+			}
+			if !n.HandleInnerPacket(packet.InnerPacket{UDP: udp}) {
+				t.Fatal("local UDP packet was not handled")
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			got, from, err := conn.ReadPacket(ctx)
+			if err != nil || !bytes.Equal(got, udp.Payload) || from == nil || from.String() != udp.Src.String() {
+				t.Fatalf("ReadPacket() = (%q, %v, %v), want %q from %v", got, from, err, udp.Payload, udp.Src)
+			}
+		})
+	}
+}
+
+func TestNetstackInjectIPv6MappedDestination(t *testing.T) {
+	session, _ := newLoopbackPacketSessions()
+	n := newTestNetstack(t, session)
+	// IPv4-mapped addresses in an IPv6 header must reach IPv6 address validation.
+	n.inject(packet.InnerPacket{IP: packet.IPPacket{
+		Version:  packet.IPVersion6,
+		Protocol: packet.ProtocolICMPv6,
+		SrcIP:    session.remoteIP,
+		DstIP:    net.ParseIP("::ffff:192.0.2.1"),
+		Payload:  make([]byte, 8),
+	}})
+	if got := n.stack.Stats().IP.InvalidDestinationAddressesReceived.Value(); got != 1 {
+		t.Errorf("invalid destinations = %d, want 1", got)
+	}
+}
+
+func TestNetstackIPv4WriteContext(t *testing.T) {
+	n := &Netstack{
+		writeContexts: make(map[netstackFlowKey][]netstackWriteContext),
+		writeErrors:   make(map[netstackFlowKey]error),
+	}
+	key := netstackFlowKeyForAddresses(packet.ProtocolUDP, net.IPv4(192, 0, 2, 1), net.IPv4(192, 0, 2, 2), 40000, 5060)
+	pkt := packet.InnerPacket{UDP: &packet.UDPSegment{
+		Src: &net.UDPAddr{IP: net.IP{192, 0, 2, 1}, Port: 40000},
+		Dst: &net.UDPAddr{IP: net.IP{192, 0, 2, 2}, Port: 5060},
+	}}
+	ctx := t.Context()
+	if err := n.withWriteContext(ctx, key, func() error {
+		got, cancel := n.writeContext(netstackPacketFlowKey(pkt))
+		defer cancel()
+		if got != ctx {
+			t.Error("native IPv4 packet did not pick up the mapped IPv4 socket context")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestNetstackTCPListenerReadsRemoteAddrOutsideLock(t *testing.T) {
 	n := &Netstack{}

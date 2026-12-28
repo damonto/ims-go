@@ -17,6 +17,7 @@ package tcp
 import (
 	"fmt"
 	"io"
+	"net/netip"
 
 	"github.com/damonto/ims-go/ipsec/transport/netstack/buffer"
 	"github.com/damonto/ims-go/ipsec/transport/netstack/tcpip"
@@ -92,8 +93,8 @@ type segment struct {
 
 func newIncomingSegment(id stack.TransportEndpointID, clock tcpip.Clock, pkt *stack.PacketBuffer) (*segment, error) {
 	hdr := header.TCP(pkt.TransportHeader().Slice())
-	var srcAddr tcpip.Address
-	var dstAddr tcpip.Address
+	var srcAddr netip.Addr
+	var dstAddr netip.Addr
 	switch netProto := pkt.NetworkProtocolNumber; netProto {
 	case header.IPv4ProtocolNumber:
 		hdr := header.IPv4(pkt.NetworkHeader().Slice())

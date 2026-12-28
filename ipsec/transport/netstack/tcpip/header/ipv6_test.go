@@ -15,6 +15,7 @@
 package header
 
 import (
+	"net/netip"
 	"testing"
 
 	"github.com/damonto/ims-go/ipsec/transport/netstack/buffer"
@@ -76,6 +77,29 @@ func TestIPv6PayloadIteratorLargeHeaderOffset(t *testing.T) {
 			}
 			if got, want := it.HeaderOffset(), uint32(IPv6FixedHeaderSize+tt.size); got != want {
 				t.Errorf("HeaderOffset() = %d, want %d", got, want)
+			}
+		})
+	}
+}
+
+func TestIPv6MappedAddresses(t *testing.T) {
+	for _, text := range []string{"::ffff:224.0.0.1", "::ffff:169.254.0.1", "::ffff:127.0.0.1"} {
+		t.Run(text, func(t *testing.T) {
+			addr := netip.MustParseAddr(text)
+			ip := IPv6(make([]byte, IPv6MinimumSize))
+			ip.SetSourceAddress(addr)
+			ip.SetDestinationAddress(addr)
+			if src, dst := ip.SourceAddress(), ip.DestinationAddress(); src != addr || dst != addr {
+				t.Fatalf("decoded addresses = %s, %s, want %s", src, dst, addr)
+			}
+			if !IsV4MappedAddress(addr) || IsV4MappedAddress(addr.Unmap()) {
+				t.Error("mapped and native IPv4 addresses must remain distinct")
+			}
+			if IsV4MulticastAddress(addr) || IsV4LinkLocalUnicastAddress(addr) || IsV4LoopbackAddress(addr) {
+				t.Error("mapped address classified as native IPv4")
+			}
+			if IsV6MulticastAddress(addr) || IsV6LinkLocalUnicastAddress(addr) || IsV6LoopbackAddress(addr) {
+				t.Error("mapped address inherited IPv4 scope in IPv6")
 			}
 		})
 	}

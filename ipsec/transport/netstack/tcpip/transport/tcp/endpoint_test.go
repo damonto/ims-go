@@ -15,6 +15,7 @@
 package tcp
 
 import (
+	"net/netip"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -48,9 +49,8 @@ func TestTimeWaitReuseRequiresTimestamps(t *testing.T) {
 			}
 			ep := raw.(*Endpoint)
 			ep.mu.Lock()
-			ep.ID.LocalAddress = header.IPv4Loopback
-			ep.ID.RemoteAddress = remote.Addr
-			ep.ID.RemotePort = remote.Port
+			ep.ID.Local = netip.AddrPortFrom(header.IPv4Loopback, 0)
+			ep.ID.Remote = netip.AddrPortFrom(remote.Addr, remote.Port)
 			err = ep.registerEndpoint(remote, header.IPv4ProtocolNumber, 0)
 			if err == nil {
 				ep.isRegistered = true

@@ -69,18 +69,18 @@ func secureInnerLocalIP(configured, outerLocal net.IP, mode string) (net.IP, err
 	if len(configured) == 0 {
 		return append(net.IP(nil), outerLocal...), nil
 	}
-	innerLocal, _, _, err := netstackIP(configured)
+	innerLocal, _, err := netstackIP(configured)
 	if err != nil {
 		return nil, fmt.Errorf("resolving UDP-enc-tun inner local IP: %w", err)
 	}
-	outer, _, _, err := netstackIP(outerLocal)
+	outer, _, err := netstackIP(outerLocal)
 	if err != nil {
 		return nil, fmt.Errorf("resolving UDP-enc-tun outer local IP: %w", err)
 	}
-	if (innerLocal.To4() == nil) != (outer.To4() == nil) {
+	if innerLocal.Is4() != outer.Is4() {
 		return nil, errors.New("UDP-enc-tun inner and outer local address families differ")
 	}
-	return innerLocal, nil
+	return innerLocal.AsSlice(), nil
 }
 
 func espReplayProtected(codec esp.Codec) bool {

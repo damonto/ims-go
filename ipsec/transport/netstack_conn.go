@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -111,7 +112,7 @@ type NetstackTCPConn struct {
 
 type netstackTCPListener struct {
 	netstack   *Netstack
-	key        netstackTCPListenerKey
+	key        netip.AddrPort
 	listener   net.Listener
 	transports map[*NetstackTCPConn]struct{}
 	done       chan struct{}
@@ -174,7 +175,7 @@ func (n *Netstack) ListenSecureTCP(ctx context.Context, cfg SecureTCPConfig) (*N
 }
 
 func (n *Netstack) registerTCPListener(conn *NetstackTCPConn, network tcpip.NetworkProtocolNumber) error {
-	key := netstackTCPListenerKey{localIP: conn.local.IP.String(), port: conn.local.Port}
+	key := netip.AddrPortFrom(netstackAddr(conn.local.IP), uint16(conn.local.Port))
 	n.mu.Lock()
 	if n.closed {
 		n.mu.Unlock()
@@ -379,7 +380,7 @@ func (n *Netstack) tcpEndpoints(cfg TCPConfig, configuredInnerLocalIP net.IP, mo
 	if err != nil {
 		return tcpEndpointSet{}, err
 	}
-	_, remoteNetwork, _, err := netstackIP(outerRemote.IP)
+	_, remoteNetwork, err := netstackIP(outerRemote.IP)
 	if err != nil {
 		return tcpEndpointSet{}, err
 	}

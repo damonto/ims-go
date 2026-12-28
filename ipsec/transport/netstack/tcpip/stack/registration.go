@@ -16,6 +16,7 @@ package stack
 
 import (
 	"fmt"
+	"net/netip"
 
 	"github.com/damonto/ims-go/ipsec/transport/netstack/buffer"
 	"github.com/damonto/ims-go/ipsec/transport/netstack/tcpip"
@@ -26,24 +27,17 @@ import (
 // Currently the local address is sufficient because all supported protocols
 // (i.e., IPv4 and IPv6) have different sizes for their addresses.
 type NetworkEndpointID struct {
-	LocalAddress tcpip.Address
+	LocalAddress netip.Addr
 }
 
 // TransportEndpointID is the identifier of a transport layer protocol endpoint.
 type TransportEndpointID struct {
-	// LocalPort is the local port associated with the endpoint.
-	LocalPort uint16
+	// Local identifies the local endpoint. Its port is the echo identifier for ICMP.
+	// An invalid address with a nonzero port represents a wildcard binding.
+	Local netip.AddrPort
 
-	// LocalAddress is the local [network layer] address associated with
-	// the endpoint.
-	LocalAddress tcpip.Address
-
-	// RemotePort is the remote port associated with the endpoint.
-	RemotePort uint16
-
-	// RemoteAddress it the remote [network layer] address associated with
-	// the endpoint.
-	RemoteAddress tcpip.Address
+	// Remote identifies the remote endpoint.
+	Remote netip.AddrPort
 }
 
 // NetworkPacketInfo holds information about a network layer packet.
@@ -212,7 +206,7 @@ type TransportDispatcher interface {
 
 	// DeliverTransportError delivers an ICMP-derived error to the matching
 	// transport endpoint.
-	DeliverTransportError(local, remote tcpip.Address, net tcpip.NetworkProtocolNumber, trans tcpip.TransportProtocolNumber, transErr TransportError, pkt *PacketBuffer)
+	DeliverTransportError(local, remote netip.Addr, net tcpip.NetworkProtocolNumber, trans tcpip.TransportProtocolNumber, transErr TransportError, pkt *PacketBuffer)
 }
 
 // TransportDispatcherWithDefaultHandlerResult extends TransportDispatcher with
@@ -268,13 +262,13 @@ type NetworkHeaderParams struct {
 // endpoints may associate themselves with the same identifier (group address).
 type GroupAddressableEndpoint interface {
 	// JoinGroup joins the specified group.
-	JoinGroup(group tcpip.Address) tcpip.Error
+	JoinGroup(group netip.Addr) tcpip.Error
 
 	// LeaveGroup attempts to leave the specified group.
-	LeaveGroup(group tcpip.Address) tcpip.Error
+	LeaveGroup(group netip.Addr) tcpip.Error
 
 	// IsInGroup returns true if the endpoint is a member of the specified group.
-	IsInGroup(group tcpip.Address) bool
+	IsInGroup(group netip.Addr) bool
 }
 
 // PrimaryEndpointBehavior is an enumeration of an AddressEndpoint's primary
@@ -466,10 +460,10 @@ type AddressDispatcher interface {
 // assigned to a NetworkEndpoint.
 type AssignableAddressEndpoint interface {
 	// AddressWithPrefix returns the endpoint's address.
-	AddressWithPrefix() tcpip.AddressWithPrefix
+	AddressWithPrefix() netip.Prefix
 
 	// Subnet returns the subnet of the endpoint's address.
-	Subnet() tcpip.Subnet
+	Subnet() netip.Prefix
 
 	// IsAssigned returns whether or not the endpoint is considered bound
 	// to its NetworkEndpoint.
@@ -586,24 +580,24 @@ type AddressableEndpoint interface {
 	// Returns *tcpip.ErrDuplicateAddress if the address exists.
 	//
 	// Acquires and returns the AddressEndpoint for the added address.
-	AddAndAcquirePermanentAddress(addr tcpip.AddressWithPrefix, properties AddressProperties) (AddressEndpoint, tcpip.Error)
+	AddAndAcquirePermanentAddress(addr netip.Prefix, properties AddressProperties) (AddressEndpoint, tcpip.Error)
 
 	// RemovePermanentAddress removes the passed address if it is a permanent
 	// address.
 	//
 	// Returns *tcpip.ErrBadLocalAddress if the endpoint does not have the passed
 	// permanent address.
-	RemovePermanentAddress(addr tcpip.Address) tcpip.Error
+	RemovePermanentAddress(addr netip.Addr) tcpip.Error
 
 	// SetLifetimes sets an address' lifetimes (strictly informational) and
 	// whether it should be deprecated or preferred.
 	//
 	// Returns *tcpip.ErrBadLocalAddress if the endpoint does not have the passed
 	// address.
-	SetLifetimes(addr tcpip.Address, lifetimes AddressLifetimes) tcpip.Error
+	SetLifetimes(addr netip.Addr, lifetimes AddressLifetimes) tcpip.Error
 
 	// MainAddress returns the endpoint's primary permanent address.
-	MainAddress() tcpip.AddressWithPrefix
+	MainAddress() netip.Prefix
 
 	// AcquireAssignedAddress returns an address endpoint for the passed address
 	// that is considered bound to the endpoint, optionally creating a temporary
@@ -613,7 +607,7 @@ type AddressableEndpoint interface {
 	// false.
 	//
 	// Returns nil if the specified address is not local to this endpoint.
-	AcquireAssignedAddress(localAddr tcpip.Address, allowTemp bool, tempPEB PrimaryEndpointBehavior, readOnly bool) AddressEndpoint
+	AcquireAssignedAddress(localAddr netip.Addr, allowTemp bool, tempPEB PrimaryEndpointBehavior, readOnly bool) AddressEndpoint
 
 	// AcquireOutgoingPrimaryAddress returns a primary address that may be used as
 	// a source address when sending packets to the passed remote address.
@@ -623,13 +617,13 @@ type AddressableEndpoint interface {
 	// The returned endpoint's reference count is incremented.
 	//
 	// Returns nil if a primary address is not available.
-	AcquireOutgoingPrimaryAddress(remoteAddr, srcHint tcpip.Address, allowExpired bool) AddressEndpoint
+	AcquireOutgoingPrimaryAddress(remoteAddr, srcHint netip.Addr, allowExpired bool) AddressEndpoint
 
 	// PrimaryAddresses returns the primary addresses.
-	PrimaryAddresses() []tcpip.AddressWithPrefix
+	PrimaryAddresses() []netip.Prefix
 
 	// PermanentAddresses returns all the permanent addresses.
-	PermanentAddresses() []tcpip.AddressWithPrefix
+	PermanentAddresses() []netip.Prefix
 }
 
 // NetworkInterface is a network interface.
@@ -667,10 +661,10 @@ type NetworkInterface interface {
 	// address exists. If no non-deprecated addresses exist, the first deprecated
 	// address will be returned. If no deprecated addresses exist, the zero value
 	// will be returned.
-	PrimaryAddress(tcpip.NetworkProtocolNumber) (tcpip.AddressWithPrefix, tcpip.Error)
+	PrimaryAddress(tcpip.NetworkProtocolNumber) (netip.Prefix, tcpip.Error)
 
 	// CheckLocalAddress returns true if the address exists on the interface.
-	CheckLocalAddress(tcpip.NetworkProtocolNumber, tcpip.Address) bool
+	CheckLocalAddress(tcpip.NetworkProtocolNumber, netip.Addr) bool
 
 	// WritePacketToRemote writes the packet to the given remote link address.
 	WritePacketToRemote(tcpip.LinkAddress, *PacketBuffer) tcpip.Error
@@ -786,7 +780,7 @@ type NetworkProtocol interface {
 
 	// ParseAddresses returns the source and destination addresses stored in a
 	// packet of this protocol.
-	ParseAddresses(b []byte) (src, dst tcpip.Address)
+	ParseAddresses(b []byte) (src, dst netip.Addr)
 
 	// NewEndpoint creates a new endpoint of this protocol.
 	NewEndpoint(nic NetworkInterface, dispatcher TransportDispatcher) NetworkEndpoint
@@ -964,7 +958,7 @@ type InjectableLinkEndpoint interface {
 	// link.
 	//
 	// dest is used by endpoints with multiple raw destinations.
-	InjectOutbound(dest tcpip.Address, packet *buffer.View) tcpip.Error
+	InjectOutbound(dest netip.Addr, packet *buffer.View) tcpip.Error
 }
 
 // GSOType is the type of GSO segments.

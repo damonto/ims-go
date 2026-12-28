@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/netip"
 	"reflect"
 	"sort"
 	"sync/atomic"
@@ -113,13 +114,13 @@ const (
 //
 // MUST NOT BE MODIFIED.
 var policyTable = [...]struct {
-	subnet tcpip.Subnet
+	subnet netip.Prefix
 
 	label uint8
 }{
 	// ::1/128
 	{
-		subnet: header.IPv6Loopback.WithPrefix().Subnet(),
+		subnet: netip.PrefixFrom(header.IPv6Loopback, 128),
 		label:  0,
 	},
 	// ::ffff:0:0/96
@@ -129,27 +130,18 @@ var policyTable = [...]struct {
 	},
 	// 2001::/32 (Teredo prefix as per RFC 4380 section 2.6).
 	{
-		subnet: tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFrom16([16]byte{0x20, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}),
-			PrefixLen: 32,
-		}.Subnet(),
-		label: 5,
+		subnet: netip.PrefixFrom(netip.AddrFrom16([16]byte{0x20, 0x01}), 32),
+		label:  5,
 	},
 	// 2002::/16 (6to4 prefix as per RFC 3056 section 2).
 	{
-		subnet: tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFrom16([16]byte{0x20, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}),
-			PrefixLen: 16,
-		}.Subnet(),
-		label: 2,
+		subnet: netip.PrefixFrom(netip.AddrFrom16([16]byte{0x20, 0x02}), 16),
+		label:  2,
 	},
 	// fc00::/7 (Unique local addresses as per RFC 4193 section 3.1).
 	{
-		subnet: tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFrom16([16]byte{0xfc, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}),
-			PrefixLen: 7,
-		}.Subnet(),
-		label: 13,
+		subnet: netip.PrefixFrom(netip.AddrFrom16([16]byte{0xfc}), 7),
+		label:  13,
 	},
 	// ::/0
 	{
@@ -158,7 +150,7 @@ var policyTable = [...]struct {
 	},
 }
 
-func getLabel(addr tcpip.Address) uint8 {
+func getLabel(addr netip.Addr) uint8 {
 	for _, p := range policyTable {
 		if p.subnet.Contains(addr) {
 			return p.label
@@ -301,7 +293,7 @@ func (e *endpoint) MaxHeaderLength() uint16 {
 	return e.nic.MaxHeaderLength() + header.IPv6MinimumSize
 }
 
-func addIPHeader(srcAddr, dstAddr tcpip.Address, pkt *stack.PacketBuffer, params stack.NetworkHeaderParams, extensionHeaders header.IPv6ExtHdrSerializer) tcpip.Error {
+func addIPHeader(srcAddr, dstAddr netip.Addr, pkt *stack.PacketBuffer, params stack.NetworkHeaderParams, extensionHeaders header.IPv6ExtHdrSerializer) tcpip.Error {
 	if params.ExperimentOptionValue != 0 {
 		extensionHeaders = append(extensionHeaders, &header.IPv6ExperimentExtHdr{Value: params.ExperimentOptionValue})
 	}
@@ -477,7 +469,7 @@ func validateAddressesForForwarding(h header.IPv6) ip.ForwardingError {
 	//   of IPv6 packets or in IPv6 Routing headers. An IPv6 packet with a
 	//   source address of unspecified must never be forwarded by an IPv6
 	//   router.
-	if srcAddr.Unspecified() {
+	if srcAddr.IsUnspecified() {
 		return &ip.ErrInitializingSourceAddress{}
 	}
 
@@ -536,7 +528,7 @@ func (e *endpoint) forwardUnicastPacket(pkt *stack.PacketBuffer) ip.ForwardingEr
 		return &ip.ErrParameterProblem{}
 	}
 
-	r, err := stk.FindRoute(0, tcpip.Address{}, dstAddr, ProtocolNumber, false /* multicastLoop */)
+	r, err := stk.FindRoute(0, netip.Addr{}, dstAddr, ProtocolNumber, false /* multicastLoop */)
 	switch err.(type) {
 	case nil:
 	case *tcpip.ErrNetworkUnreachable, *tcpip.ErrBadLocalAddress:
@@ -978,7 +970,7 @@ func (e *endpoint) processIPv6RoutingExtHeader(extHdr *header.IPv6RoutingExtHdr,
 	return fmt.Errorf("found unrecognized routing type with non-zero segments left in header = %#v", extHdr)
 }
 
-func (e *endpoint) processIPv6DestinationOptionsExtHdr(extHdr *header.IPv6DestinationOptionsExtHdr, it *header.IPv6PayloadIterator, pkt *stack.PacketBuffer, dstAddr tcpip.Address) error {
+func (e *endpoint) processIPv6DestinationOptionsExtHdr(extHdr *header.IPv6DestinationOptionsExtHdr, it *header.IPv6PayloadIterator, pkt *stack.PacketBuffer, dstAddr netip.Addr) error {
 	stats := e.stats.ip
 	optsIt := extHdr.Iter()
 	var uopt *header.IPv6UnknownExtHdrOption
@@ -1036,7 +1028,7 @@ func (e *endpoint) processIPv6DestinationOptionsExtHdr(extHdr *header.IPv6Destin
 	return nil
 }
 
-func (e *endpoint) processIPv6HopByHopOptionsExtHdr(extHdr *header.IPv6HopByHopOptionsExtHdr, it *header.IPv6PayloadIterator, pkt *stack.PacketBuffer, dstAddr tcpip.Address, routerAlert **header.IPv6RouterAlertOption, previousHeaderStart uint32, forwarding bool) error {
+func (e *endpoint) processIPv6HopByHopOptionsExtHdr(extHdr *header.IPv6HopByHopOptionsExtHdr, it *header.IPv6PayloadIterator, pkt *stack.PacketBuffer, dstAddr netip.Addr, routerAlert **header.IPv6RouterAlertOption, previousHeaderStart uint32, forwarding bool) error {
 	stats := e.stats.ip
 	// As per RFC 8200 section 4.1, the Hop By Hop extension header is
 	// restricted to appear immediately after an IPv6 fixed header.
@@ -1253,42 +1245,42 @@ func (e *endpoint) NetworkProtocolNumber() tcpip.NetworkProtocolNumber {
 }
 
 // AddAndAcquirePermanentAddress implements stack.AddressableEndpoint.
-func (e *endpoint) AddAndAcquirePermanentAddress(addr tcpip.AddressWithPrefix, properties stack.AddressProperties) (stack.AddressEndpoint, tcpip.Error) {
+func (e *endpoint) AddAndAcquirePermanentAddress(addr netip.Prefix, properties stack.AddressProperties) (stack.AddressEndpoint, tcpip.Error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.mu.addressableEndpointState.AddAndAcquireAddress(addr, properties, stack.Permanent)
 }
 
 // RemovePermanentAddress implements stack.AddressableEndpoint.
-func (e *endpoint) RemovePermanentAddress(addr tcpip.Address) tcpip.Error {
+func (e *endpoint) RemovePermanentAddress(addr netip.Addr) tcpip.Error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.mu.addressableEndpointState.RemovePermanentAddress(addr)
 }
 
 // SetDeprecated implements stack.AddressableEndpoint.
-func (e *endpoint) SetDeprecated(addr tcpip.Address, deprecated bool) tcpip.Error {
+func (e *endpoint) SetDeprecated(addr netip.Addr, deprecated bool) tcpip.Error {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.mu.addressableEndpointState.SetDeprecated(addr, deprecated)
 }
 
 // SetLifetimes implements stack.AddressableEndpoint.
-func (e *endpoint) SetLifetimes(addr tcpip.Address, lifetimes stack.AddressLifetimes) tcpip.Error {
+func (e *endpoint) SetLifetimes(addr netip.Addr, lifetimes stack.AddressLifetimes) tcpip.Error {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.mu.addressableEndpointState.SetLifetimes(addr, lifetimes)
 }
 
 // MainAddress implements stack.AddressableEndpoint.
-func (e *endpoint) MainAddress() tcpip.AddressWithPrefix {
+func (e *endpoint) MainAddress() netip.Prefix {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.mu.addressableEndpointState.MainAddress()
 }
 
 // AcquireAssignedAddress implements stack.AddressableEndpoint.
-func (e *endpoint) AcquireAssignedAddress(localAddr tcpip.Address, allowTemp bool, tempPEB stack.PrimaryEndpointBehavior, readOnly bool) stack.AddressEndpoint {
+func (e *endpoint) AcquireAssignedAddress(localAddr netip.Addr, allowTemp bool, tempPEB stack.PrimaryEndpointBehavior, readOnly bool) stack.AddressEndpoint {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.acquireAddressOrCreateTempLocked(localAddr, allowTemp, tempPEB, readOnly)
@@ -1298,12 +1290,12 @@ func (e *endpoint) AcquireAssignedAddress(localAddr tcpip.Address, allowTemp boo
 // locking requirements.
 //
 // Precondition: e.mu must be write locked.
-func (e *endpoint) acquireAddressOrCreateTempLocked(localAddr tcpip.Address, allowTemp bool, tempPEB stack.PrimaryEndpointBehavior, readOnly bool) stack.AddressEndpoint {
+func (e *endpoint) acquireAddressOrCreateTempLocked(localAddr netip.Addr, allowTemp bool, tempPEB stack.PrimaryEndpointBehavior, readOnly bool) stack.AddressEndpoint {
 	return e.mu.addressableEndpointState.AcquireAssignedAddress(localAddr, allowTemp, tempPEB, readOnly)
 }
 
 // AcquireOutgoingPrimaryAddress implements stack.AddressableEndpoint.
-func (e *endpoint) AcquireOutgoingPrimaryAddress(remoteAddr, srcHint tcpip.Address, allowExpired bool) stack.AddressEndpoint {
+func (e *endpoint) AcquireOutgoingPrimaryAddress(remoteAddr, srcHint netip.Addr, allowExpired bool) stack.AddressEndpoint {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.acquireOutgoingPrimaryAddressRLocked(remoteAddr, srcHint, allowExpired)
@@ -1313,21 +1305,21 @@ func (e *endpoint) AcquireOutgoingPrimaryAddress(remoteAddr, srcHint tcpip.Addre
 // but with locking requirements.
 //
 // Precondition: e.mu must be read locked.
-func (e *endpoint) acquireOutgoingPrimaryAddressRLocked(remoteAddr, srcHint tcpip.Address, allowExpired bool) stack.AddressEndpoint {
+func (e *endpoint) acquireOutgoingPrimaryAddressRLocked(remoteAddr, srcHint netip.Addr, allowExpired bool) stack.AddressEndpoint {
 	// TODO(b/309216156): Support IPv6 hints.
 
 	// addrCandidate is a candidate for Source Address Selection, as per
 	// RFC 6724 section 5.
 	type addrCandidate struct {
 		addressEndpoint stack.AddressEndpoint
-		addr            tcpip.Address
+		addr            netip.Addr
 		scope           header.IPv6AddressScope
 
 		label          uint8
 		matchingPrefix uint8
 	}
 
-	if remoteAddr.BitLen() == 0 {
+	if !remoteAddr.IsValid() {
 		return e.mu.addressableEndpointState.AcquireOutgoingPrimaryAddress(remoteAddr, srcHint, allowExpired)
 	}
 
@@ -1340,7 +1332,7 @@ func (e *endpoint) acquireOutgoingPrimaryAddressRLocked(remoteAddr, srcHint tcpi
 			return true
 		}
 
-		addr := addressEndpoint.AddressWithPrefix().Address
+		addr := addressEndpoint.AddressWithPrefix().Addr()
 		scope, err := header.ScopeForIPv6Address(addr)
 		if err != nil {
 			// Should never happen as we got r from the primary IPv6 endpoint list and
@@ -1354,7 +1346,7 @@ func (e *endpoint) acquireOutgoingPrimaryAddressRLocked(remoteAddr, srcHint tcpi
 			addr:            addr,
 			scope:           scope,
 			label:           getLabel(addr),
-			matchingPrefix:  remoteAddr.MatchingPrefix(addr),
+			matchingPrefix:  tcpip.MatchingPrefix(remoteAddr, addr),
 		})
 
 		return true
@@ -1436,14 +1428,14 @@ func (e *endpoint) acquireOutgoingPrimaryAddressRLocked(remoteAddr, srcHint tcpi
 }
 
 // PrimaryAddresses implements stack.AddressableEndpoint.
-func (e *endpoint) PrimaryAddresses() []tcpip.AddressWithPrefix {
+func (e *endpoint) PrimaryAddresses() []netip.Prefix {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.mu.addressableEndpointState.PrimaryAddresses()
 }
 
 // PermanentAddresses implements stack.AddressableEndpoint.
-func (e *endpoint) PermanentAddresses() []tcpip.AddressWithPrefix {
+func (e *endpoint) PermanentAddresses() []netip.Prefix {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.mu.addressableEndpointState.PermanentAddresses()
@@ -1489,7 +1481,7 @@ func (p *protocol) MinimumPacketSize() int {
 }
 
 // ParseAddresses implements stack.NetworkProtocol.
-func (*protocol) ParseAddresses(b []byte) (src, dst tcpip.Address) {
+func (*protocol) ParseAddresses(b []byte) (src, dst netip.Addr) {
 	h := header.IPv6(b)
 	return h.SourceAddress(), h.DestinationAddress()
 }
@@ -1511,7 +1503,7 @@ func (p *protocol) NewEndpoint(nic stack.NetworkInterface, dispatcher stack.Tran
 	return e
 }
 
-func (p *protocol) findEndpointWithAddress(addr tcpip.Address) *endpoint {
+func (p *protocol) findEndpointWithAddress(addr netip.Addr) *endpoint {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 

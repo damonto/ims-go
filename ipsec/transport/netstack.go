@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -45,11 +46,11 @@ type Netstack struct {
 	link    *netstackLink
 
 	mu               sync.Mutex
-	addresses        map[string]struct{}
+	addresses        map[netip.Addr]struct{}
 	policies         []*netstackSecurityPolicy
 	writeContexts    map[netstackFlowKey][]netstackWriteContext
 	writeErrors      map[netstackFlowKey]error
-	tcpListeners     map[netstackTCPListenerKey]*netstackTCPListener
+	tcpListeners     map[netip.AddrPort]*netstackTCPListener
 	udpKeepalives    map[netstackPeerKey]*netstackUDPEncKeepalive
 	nextWriteContext uint64
 	closed           bool
@@ -78,9 +79,8 @@ func (l *netstackLink) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Err
 }
 
 type netstackFlowKey struct {
-	protocol              byte
-	localIP, remoteIP     string
-	localPort, remotePort int
+	protocol      byte
+	local, remote netip.AddrPort
 }
 
 type netstackWriteContext struct {
@@ -88,14 +88,8 @@ type netstackWriteContext struct {
 	ctx context.Context
 }
 
-type netstackTCPListenerKey struct {
-	localIP string
-	port    int
-}
-
 type netstackPeerKey struct {
-	localIP  string
-	remoteIP string
+	localIP, remoteIP netip.Addr
 }
 
 type netstackUDPEncKeepalive struct {
@@ -169,10 +163,10 @@ func NewNetstack(session ipsecbase.PacketSession) (*Netstack, error) {
 		session:       session,
 		stack:         s,
 		link:          link,
-		addresses:     make(map[string]struct{}),
+		addresses:     make(map[netip.Addr]struct{}),
 		writeContexts: make(map[netstackFlowKey][]netstackWriteContext),
 		writeErrors:   make(map[netstackFlowKey]error),
-		tcpListeners:  make(map[netstackTCPListenerKey]*netstackTCPListener),
+		tcpListeners:  make(map[netip.AddrPort]*netstackTCPListener),
 		udpKeepalives: make(map[netstackPeerKey]*netstackUDPEncKeepalive),
 		done:          lifetime.Done(),
 		cancel:        cancel,
@@ -190,47 +184,52 @@ func NewNetstack(session ipsecbase.PacketSession) (*Netstack, error) {
 }
 
 func (n *Netstack) ensureAddress(ip net.IP) (tcpip.NetworkProtocolNumber, error) {
-	normalized, protocol, prefix, err := netstackIP(ip)
+	addr, protocol, err := netstackIP(ip)
 	if err != nil {
 		return 0, err
 	}
-	key := normalized.String()
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.closed {
 		return 0, fmt.Errorf("adding IMS netstack address: %w", n.closedErr())
 	}
-	if _, ok := n.addresses[key]; ok {
+	if _, ok := n.addresses[addr]; ok {
 		return protocol, nil
 	}
 	address := tcpip.ProtocolAddress{
-		Protocol: protocol,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFromSlice(normalized),
-			PrefixLen: prefix,
-		},
+		Protocol:          protocol,
+		AddressWithPrefix: tcpip.FullPrefix(addr),
 	}
 	if err := n.stack.AddProtocolAddress(netstackNIC, address, stack.AddressProperties{}); err != nil {
-		return 0, fmt.Errorf("adding IMS netstack address %s: %s", normalized, err)
+		return 0, fmt.Errorf("adding IMS netstack address %s: %s", addr, err)
 	}
-	n.addresses[key] = struct{}{}
+	n.addresses[addr] = struct{}{}
 	return protocol, nil
 }
 
-func netstackIP(ip net.IP) (net.IP, tcpip.NetworkProtocolNumber, int, error) {
-	if v4 := ip.To4(); v4 != nil {
-		return append(net.IP(nil), v4...), ipv4.ProtocolNumber, net.IPv4len * 8, nil
+// netstackAddr keeps the net.IP.Equal semantics of IMS socket and flow keys.
+// Packet headers retain the address family declared on the wire.
+func netstackAddr(ip net.IP) netip.Addr {
+	addr, _ := netip.AddrFromSlice(ip)
+	return addr.Unmap()
+}
+
+func netstackIP(ip net.IP) (netip.Addr, tcpip.NetworkProtocolNumber, error) {
+	addr := netstackAddr(ip)
+	switch {
+	case addr.Is4():
+		return addr, ipv4.ProtocolNumber, nil
+	case addr.Is6():
+		return addr, ipv6.ProtocolNumber, nil
+	default:
+		return netip.Addr{}, 0, fmt.Errorf("resolving IMS netstack address: invalid IP %v", ip)
 	}
-	if v6 := ip.To16(); v6 != nil {
-		return append(net.IP(nil), v6...), ipv6.ProtocolNumber, net.IPv6len * 8, nil
-	}
-	return nil, 0, 0, fmt.Errorf("resolving IMS netstack address: invalid IP %v", ip)
 }
 
 func netstackFullAddress(ip net.IP, port int) tcpip.FullAddress {
 	return tcpip.FullAddress{
 		NIC:  netstackNIC,
-		Addr: tcpip.AddrFromSlice(ip),
+		Addr: netstackAddr(ip),
 		Port: uint16(port),
 	}
 }
@@ -294,19 +293,14 @@ func (n *Netstack) writePacket(ctx context.Context, inner packet.InnerPacket, wi
 }
 
 func netstackPacketFlowKey(pkt packet.InnerPacket) netstackFlowKey {
-	protocol, srcIP, dstIP, srcPort, dstPort := netstackPacketFlow(pkt)
-	return netstackFlowKey{
-		protocol: protocol,
-		localIP:  srcIP.String(), remoteIP: dstIP.String(),
-		localPort: srcPort, remotePort: dstPort,
-	}
+	return netstackFlowKeyForAddresses(netstackPacketFlow(pkt))
 }
 
 func netstackFlowKeyForAddresses(protocol byte, localIP, remoteIP net.IP, localPort, remotePort int) netstackFlowKey {
 	return netstackFlowKey{
 		protocol: protocol,
-		localIP:  localIP.String(), remoteIP: remoteIP.String(),
-		localPort: localPort, remotePort: remotePort,
+		local:    netip.AddrPortFrom(netstackAddr(localIP), uint16(localPort)),
+		remote:   netip.AddrPortFrom(netstackAddr(remoteIP), uint16(remotePort)),
 	}
 }
 
@@ -479,7 +473,7 @@ func securityAssociationFingerprint(cfg netstackSecurityConfig, encryption, mode
 }
 
 func (n *Netstack) retainUDPEncKeepaliveLocked(localIP, remoteIP net.IP) (*netstackUDPEncKeepalive, bool) {
-	key := netstackPeerKey{localIP: localIP.String(), remoteIP: remoteIP.String()}
+	key := netstackPeerKey{localIP: netstackAddr(localIP), remoteIP: netstackAddr(remoteIP)}
 	keepalive := n.udpKeepalives[key]
 	if keepalive != nil {
 		keepalive.refs++
@@ -562,7 +556,7 @@ func (n *Netstack) releaseUDPEncKeepaliveLocked(policy *netstackSecurityPolicy) 
 	if keepalive.refs != 0 {
 		return
 	}
-	key := netstackPeerKey{localIP: keepalive.localIP.String(), remoteIP: keepalive.remoteIP.String()}
+	key := netstackPeerKey{localIP: netstackAddr(keepalive.localIP), remoteIP: netstackAddr(keepalive.remoteIP)}
 	delete(n.udpKeepalives, key)
 	close(keepalive.stop)
 }
@@ -617,14 +611,13 @@ func (n *Netstack) HandleInnerPacket(pkt packet.InnerPacket) bool {
 	}
 	n.mu.Lock()
 	protected := false
-	local := false
 	for _, policy := range n.policies {
 		if dstIP.Equal(policy.localIP) && dstPort == policy.localPort {
 			protected = true
 			break
 		}
 	}
-	_, local = n.addresses[dstIP.String()]
+	_, local := n.addresses[netstackAddr(dstIP)]
 	n.mu.Unlock()
 	if protected && protocol != packet.ProtocolICMP && protocol != packet.ProtocolICMPv6 {
 		return true
@@ -643,7 +636,7 @@ func (n *Netstack) isLocalUDPEncKeepalive(pkt packet.InnerPacket) bool {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	_, ok := n.udpKeepalives[netstackPeerKey{localIP: udp.Dst.IP.String(), remoteIP: udp.Src.IP.String()}]
+	_, ok := n.udpKeepalives[netstackPeerKey{localIP: netstackAddr(udp.Dst.IP), remoteIP: netstackAddr(udp.Src.IP)}]
 	return ok
 }
 
@@ -788,9 +781,15 @@ func (n *Netstack) inject(pkt packet.InnerPacket) {
 			return
 		}
 	}
-	_, protocol, _, err := netstackIP(pkt.IP.DstIP)
-	if err != nil {
-		n.session.Logger().Debug("injecting IMS netstack packet failed", "err", err)
+	// MarshalBinary can derive IP addresses from a transport segment. Dispatch
+	// by the wire version so IPv6 validates mapped addresses before delivery.
+	var protocol tcpip.NetworkProtocolNumber
+	switch header.IPVersion(wire) {
+	case packet.IPVersion4:
+		protocol = ipv4.ProtocolNumber
+	case packet.IPVersion6:
+		protocol = ipv6.ProtocolNumber
+	default:
 		return
 	}
 	packetBuffer := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(wire)})
@@ -850,7 +849,7 @@ func (n *Netstack) Close() error {
 		for _, listener := range n.tcpListeners {
 			listeners = append(listeners, listener)
 		}
-		n.tcpListeners = make(map[netstackTCPListenerKey]*netstackTCPListener)
+		n.tcpListeners = make(map[netip.AddrPort]*netstackTCPListener)
 		n.mu.Unlock()
 		if attachment != nil {
 			n.closeErr = errors.Join(n.closeErr, attachment.Close())

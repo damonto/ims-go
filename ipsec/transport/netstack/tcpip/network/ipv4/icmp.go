@@ -16,6 +16,7 @@ package ipv4
 
 import (
 	"encoding/binary"
+	"net/netip"
 
 	"github.com/damonto/ims-go/ipsec/transport/netstack/buffer"
 	"github.com/damonto/ims-go/ipsec/transport/netstack/tcpip"
@@ -69,7 +70,7 @@ func (e *icmpTransportError) Kind() stack.TransportErrorKind {
 	return e.kind
 }
 
-func (e *endpoint) checkLocalAddress(addr tcpip.Address) bool {
+func (e *endpoint) checkLocalAddress(addr netip.Addr) bool {
 	if e.nic.Spoofing() {
 		return true
 	}

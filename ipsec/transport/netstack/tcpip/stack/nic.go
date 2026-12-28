@@ -16,6 +16,7 @@ package stack
 
 import (
 	"fmt"
+	"net/netip"
 	"reflect"
 	"sort"
 	"sync/atomic"
@@ -303,7 +304,7 @@ func (n *nic) Spoofing() bool {
 
 // primaryAddress returns an address that can be used to communicate with
 // remoteAddr.
-func (n *nic) primaryEndpoint(protocol tcpip.NetworkProtocolNumber, remoteAddr, srcHint tcpip.Address) AssignableAddressEndpoint {
+func (n *nic) primaryEndpoint(protocol tcpip.NetworkProtocolNumber, remoteAddr, srcHint netip.Addr) AssignableAddressEndpoint {
 	ep := n.getNetworkEndpoint(protocol)
 	if ep == nil {
 		return nil
@@ -329,7 +330,7 @@ const (
 	promiscuous
 )
 
-func (n *nic) hasAddress(protocol tcpip.NetworkProtocolNumber, addr tcpip.Address) bool {
+func (n *nic) hasAddress(protocol tcpip.NetworkProtocolNumber, addr netip.Addr) bool {
 	ep := n.getAddressOrCreateTempInner(protocol, addr, false, NeverPrimaryEndpoint)
 	if ep != nil {
 		ep.DecRef()
@@ -340,7 +341,7 @@ func (n *nic) hasAddress(protocol tcpip.NetworkProtocolNumber, addr tcpip.Addres
 }
 
 // findEndpoint finds the endpoint, if any, with the given address.
-func (n *nic) findEndpoint(protocol tcpip.NetworkProtocolNumber, address tcpip.Address, peb PrimaryEndpointBehavior) AssignableAddressEndpoint {
+func (n *nic) findEndpoint(protocol tcpip.NetworkProtocolNumber, address netip.Addr, peb PrimaryEndpointBehavior) AssignableAddressEndpoint {
 	return n.getAddressOrCreateTemp(protocol, address, peb, spoofing)
 }
 
@@ -353,7 +354,7 @@ func (n *nic) findEndpoint(protocol tcpip.NetworkProtocolNumber, address tcpip.A
 //
 // If the address is the IPv4 broadcast address for an endpoint's network, that
 // endpoint will be returned.
-func (n *nic) getAddressOrCreateTemp(protocol tcpip.NetworkProtocolNumber, address tcpip.Address, peb PrimaryEndpointBehavior, tempRef getAddressBehaviour) AssignableAddressEndpoint {
+func (n *nic) getAddressOrCreateTemp(protocol tcpip.NetworkProtocolNumber, address netip.Addr, peb PrimaryEndpointBehavior, tempRef getAddressBehaviour) AssignableAddressEndpoint {
 	var spoofingOrPromiscuous bool
 	switch tempRef {
 	case spoofing:
@@ -366,7 +367,7 @@ func (n *nic) getAddressOrCreateTemp(protocol tcpip.NetworkProtocolNumber, addre
 
 // getAddressOrCreateTempInner is like getAddressEpOrCreateTemp except a boolean
 // is passed to indicate whether or not we should generate temporary endpoints.
-func (n *nic) getAddressOrCreateTempInner(protocol tcpip.NetworkProtocolNumber, address tcpip.Address, createTemp bool, peb PrimaryEndpointBehavior) AssignableAddressEndpoint {
+func (n *nic) getAddressOrCreateTempInner(protocol tcpip.NetworkProtocolNumber, address netip.Addr, createTemp bool, peb PrimaryEndpointBehavior) AssignableAddressEndpoint {
 	ep := n.getNetworkEndpoint(protocol)
 	if ep == nil {
 		return nil
@@ -445,22 +446,22 @@ func (n *nic) primaryAddresses() []tcpip.ProtocolAddress {
 }
 
 // PrimaryAddress implements NetworkInterface.
-func (n *nic) PrimaryAddress(proto tcpip.NetworkProtocolNumber) (tcpip.AddressWithPrefix, tcpip.Error) {
+func (n *nic) PrimaryAddress(proto tcpip.NetworkProtocolNumber) (netip.Prefix, tcpip.Error) {
 	ep := n.getNetworkEndpoint(proto)
 	if ep == nil {
-		return tcpip.AddressWithPrefix{}, &tcpip.ErrUnknownProtocol{}
+		return netip.Prefix{}, &tcpip.ErrUnknownProtocol{}
 	}
 
 	addressableEndpoint, ok := ep.(AddressableEndpoint)
 	if !ok {
-		return tcpip.AddressWithPrefix{}, &tcpip.ErrNotSupported{}
+		return netip.Prefix{}, &tcpip.ErrNotSupported{}
 	}
 
 	return addressableEndpoint.MainAddress(), nil
 }
 
 // removeAddress removes an address from n.
-func (n *nic) removeAddress(addr tcpip.Address) tcpip.Error {
+func (n *nic) removeAddress(addr netip.Addr) tcpip.Error {
 	for _, ep := range n.networkEndpoints {
 		addressableEndpoint, ok := ep.(AddressableEndpoint)
 		if !ok {
@@ -478,7 +479,7 @@ func (n *nic) removeAddress(addr tcpip.Address) tcpip.Error {
 	return &tcpip.ErrBadLocalAddress{}
 }
 
-func (n *nic) setAddressLifetimes(addr tcpip.Address, lifetimes AddressLifetimes) tcpip.Error {
+func (n *nic) setAddressLifetimes(addr netip.Addr, lifetimes AddressLifetimes) tcpip.Error {
 	for _, ep := range n.networkEndpoints {
 		ep, ok := ep.(AddressableEndpoint)
 		if !ok {
@@ -530,7 +531,7 @@ func (n *nic) DeliverTransportPacket(protocol tcpip.TransportProtocolNumber, pkt
 }
 
 // DeliverTransportError implements TransportDispatcher.
-func (n *nic) DeliverTransportError(local, remote tcpip.Address, netProto tcpip.NetworkProtocolNumber, transProto tcpip.TransportProtocolNumber, transErr TransportError, pkt *PacketBuffer) {
+func (n *nic) DeliverTransportError(local, remote netip.Addr, netProto tcpip.NetworkProtocolNumber, transProto tcpip.TransportProtocolNumber, transErr TransportError, pkt *PacketBuffer) {
 	state, ok := n.stack.transportProtocols[transProto]
 	if !ok {
 		return
@@ -543,12 +544,7 @@ func (n *nic) DeliverTransportError(local, remote tcpip.Address, netProto tcpip.
 	if err != nil {
 		return
 	}
-	id := TransportEndpointID{
-		LocalPort:     srcPort,
-		LocalAddress:  local,
-		RemotePort:    dstPort,
-		RemoteAddress: remote,
-	}
+	id := TransportEndpointID{Local: netip.AddrPortFrom(local, srcPort), Remote: netip.AddrPortFrom(remote, dstPort)}
 	n.stack.demux.deliverError(n, netProto, transProto, transErr, pkt, id)
 }
 
@@ -584,12 +580,7 @@ func (n *nic) deliverTransportPacket(protocol tcpip.TransportProtocolNumber, pkt
 	}
 
 	src, dst := netProto.ParseAddresses(pkt.NetworkHeader().Slice())
-	id := TransportEndpointID{
-		LocalPort:     dstPort,
-		LocalAddress:  dst,
-		RemotePort:    srcPort,
-		RemoteAddress: src,
-	}
+	id := TransportEndpointID{Local: netip.AddrPortFrom(dst, dstPort), Remote: netip.AddrPortFrom(src, srcPort)}
 	if n.stack.demux.deliverPacket(protocol, pkt, id) {
 		return TransportPacketHandled, false
 	}
@@ -635,7 +626,7 @@ func (n *nic) isValidForOutgoing(ep AssignableAddressEndpoint) bool {
 }
 
 // CheckLocalAddress implements NetworkInterface.
-func (n *nic) CheckLocalAddress(protocol tcpip.NetworkProtocolNumber, addr tcpip.Address) bool {
+func (n *nic) CheckLocalAddress(protocol tcpip.NetworkProtocolNumber, addr netip.Addr) bool {
 	if n.Spoofing() {
 		return true
 	}

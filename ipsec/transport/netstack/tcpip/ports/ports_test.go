@@ -17,6 +17,7 @@ package ports
 import (
 	"bytes"
 	"math"
+	"net/netip"
 	"testing"
 
 	"github.com/damonto/ims-go/ipsec/transport/netstack/tcpip"
@@ -47,7 +48,7 @@ func TestUDPPortReuseRequiresExplicitPort(t *testing.T) {
 				res := Reservation{
 					Networks:     []tcpip.NetworkProtocolNumber{header.IPv4ProtocolNumber},
 					Transport:    header.UDPProtocolNumber,
-					Port:         firstEphemeral,
+					Local:        netip.AddrPortFrom(netip.Addr{}, firstEphemeral),
 					Flags:        flags,
 					BindToDevice: tt.held,
 				}
@@ -60,7 +61,7 @@ func TestUDPPortReuseRequiresExplicitPort(t *testing.T) {
 				}
 				pm.ReleasePort(res)
 
-				res.Port = 0
+				res.Local = netip.AddrPort{}
 				got, err := pm.ReservePort(bytes.NewReader(make([]byte, 4)), res, nil)
 				if tt.available {
 					if got != firstEphemeral || err != nil {

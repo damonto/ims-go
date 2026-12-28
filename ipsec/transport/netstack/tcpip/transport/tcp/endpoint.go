@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/netip"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -423,15 +424,14 @@ type Endpoint struct {
 	// (which ever happens first).
 	boundBindToDevice tcpip.NICID
 	boundPortFlags    ports.Flags
-	boundDest         tcpip.FullAddress
+	boundDest         netip.AddrPort
 
 	// boundAddr is the local address that was used to reserve the port. It
-	// differs from ID.LocalAddress when the endpoint is
-	// bound to the wildcard address, in which case ID.LocalAddress is replaced
-	// by the connected address.
+	// differs from ID.Local.Addr() when the endpoint is
+	// bound to the wildcard address and connects using a concrete address.
 	//
 	// +checklocks:mu
-	boundAddr tcpip.Address
+	boundAddr netip.Addr
 
 	// boundNetProtos contains the network protocols for which the port is
 	// reserved. It can differ from effectiveNetProtos after a dual-stack
@@ -1085,8 +1085,7 @@ func (e *Endpoint) closeNoShutdownLocked() {
 		portRes := ports.Reservation{
 			Networks:     e.boundNetProtos,
 			Transport:    ProtocolNumber,
-			Addr:         e.boundAddr,
-			Port:         e.ID.LocalPort,
+			Local:        netip.AddrPortFrom(e.boundAddr, e.ID.Local.Port()),
 			Flags:        e.boundPortFlags,
 			BindToDevice: e.boundBindToDevice,
 			Dest:         e.boundDest,
@@ -1095,8 +1094,8 @@ func (e *Endpoint) closeNoShutdownLocked() {
 		e.isPortReserved = false
 		e.boundBindToDevice = 0
 		e.boundPortFlags = ports.Flags{}
-		e.boundDest = tcpip.FullAddress{}
-		e.boundAddr = tcpip.Address{}
+		e.boundDest = netip.AddrPort{}
+		e.boundAddr = netip.Addr{}
 		e.boundNetProtos = nil
 	}
 
@@ -1204,8 +1203,7 @@ func (e *Endpoint) cleanupLocked() {
 		portRes := ports.Reservation{
 			Networks:     e.boundNetProtos,
 			Transport:    ProtocolNumber,
-			Addr:         e.boundAddr,
-			Port:         e.ID.LocalPort,
+			Local:        netip.AddrPortFrom(e.boundAddr, e.ID.Local.Port()),
 			Flags:        e.boundPortFlags,
 			BindToDevice: e.boundBindToDevice,
 			Dest:         e.boundDest,
@@ -1215,8 +1213,8 @@ func (e *Endpoint) cleanupLocked() {
 	}
 	e.boundBindToDevice = 0
 	e.boundPortFlags = ports.Flags{}
-	e.boundDest = tcpip.FullAddress{}
-	e.boundAddr = tcpip.Address{}
+	e.boundDest = netip.AddrPort{}
+	e.boundAddr = netip.Addr{}
 	e.boundNetProtos = nil
 
 	if e.route != nil {
@@ -2303,7 +2301,7 @@ func (e *Endpoint) Connect(addr tcpip.FullAddress) tcpip.Error {
 // +checklocks:e.mu
 func (e *Endpoint) registerEndpoint(addr tcpip.FullAddress, netProto tcpip.NetworkProtocolNumber, nicID tcpip.NICID) tcpip.Error {
 	netProtos := []tcpip.NetworkProtocolNumber{netProto}
-	if e.ID.LocalPort != 0 {
+	if e.ID.Local.Port() != 0 {
 		// The endpoint is bound to a port, attempt to register it.
 		err := e.stack.RegisterTransportEndpoint(netProtos, ProtocolNumber, e.ID, e, e.boundPortFlags, e.boundBindToDevice)
 		if err != nil {
@@ -2314,7 +2312,7 @@ func (e *Endpoint) registerEndpoint(addr tcpip.FullAddress, netProto tcpip.Netwo
 		// one. Make sure that it isn't one that will result in the same
 		// address/port for both local and remote (otherwise this
 		// endpoint would be trying to connect to itself).
-		sameAddr := e.ID.LocalAddress == e.ID.RemoteAddress
+		sameAddr := e.ID.Local.Addr() == e.ID.Remote.Addr()
 
 		var twReuse tcpip.TCPTimeWaitReuseOption
 		if err := e.stack.TransportProtocolOption(ProtocolNumber, &twReuse); err != nil {
@@ -2325,32 +2323,31 @@ func (e *Endpoint) registerEndpoint(addr tcpip.FullAddress, netProto tcpip.Netwo
 		if twReuse == tcpip.TCPTimeWaitReuseLoopbackOnly {
 			switch netProto {
 			case header.IPv4ProtocolNumber:
-				reuse = header.IsV4LoopbackAddress(e.ID.LocalAddress) && header.IsV4LoopbackAddress(e.ID.RemoteAddress)
+				reuse = header.IsV4LoopbackAddress(e.ID.Local.Addr()) && header.IsV4LoopbackAddress(e.ID.Remote.Addr())
 			case header.IPv6ProtocolNumber:
-				reuse = e.ID.LocalAddress == header.IPv6Loopback && e.ID.RemoteAddress == header.IPv6Loopback
+				reuse = e.ID.Local.Addr() == header.IPv6Loopback && e.ID.Remote.Addr() == header.IPv6Loopback
 			}
 		}
 
 		bindToDevice := tcpip.NICID(e.ops.GetBindToDevice())
 		if _, err := e.stack.PickEphemeralPort(e.stack.SecureRNG(), func(p uint16) (bool, tcpip.Error) {
-			if sameAddr && p == e.ID.RemotePort {
+			if sameAddr && p == e.ID.Remote.Port() {
 				return false, nil
 			}
 			portRes := ports.Reservation{
 				Networks:     netProtos,
 				Transport:    ProtocolNumber,
-				Addr:         e.ID.LocalAddress,
-				Port:         p,
+				Local:        netip.AddrPortFrom(e.ID.Local.Addr(), p),
 				Flags:        e.portFlags,
 				BindToDevice: bindToDevice,
-				Dest:         addr,
+				Dest:         netip.AddrPortFrom(addr.Addr, addr.Port),
 			}
 			if _, err := e.stack.ReservePort(e.stack.SecureRNG(), portRes, nil /* testPort */); err != nil {
 				if _, ok := err.(*tcpip.ErrPortInUse); !ok || !reuse {
 					return false, nil
 				}
 				transEPID := e.ID
-				transEPID.LocalPort = p
+				transEPID.Local = netip.AddrPortFrom(transEPID.Local.Addr(), p)
 				// Check if an endpoint is registered with demuxer in TIME-WAIT and if
 				// we can reuse it. If we can't find a transport endpoint then we just
 				// skip using this port as it's possible that either an endpoint has
@@ -2386,11 +2383,10 @@ func (e *Endpoint) registerEndpoint(addr tcpip.FullAddress, netProto tcpip.Netwo
 				portRes := ports.Reservation{
 					Networks:     netProtos,
 					Transport:    ProtocolNumber,
-					Addr:         e.ID.LocalAddress,
-					Port:         p,
+					Local:        netip.AddrPortFrom(e.ID.Local.Addr(), p),
 					Flags:        e.portFlags,
 					BindToDevice: bindToDevice,
-					Dest:         addr,
+					Dest:         netip.AddrPortFrom(addr.Addr, addr.Port),
 				}
 				if _, err := e.stack.ReservePort(e.stack.SecureRNG(), portRes, nil /* testPort */); err != nil {
 					return false, nil
@@ -2400,17 +2396,16 @@ func (e *Endpoint) registerEndpoint(addr tcpip.FullAddress, netProto tcpip.Netwo
 			// Initialize the ID before publishing the endpoint: ICMP error
 			// delivery reads it without acquiring e.mu.
 			oldID := e.ID
-			e.ID.LocalPort = p
+			e.ID.Local = netip.AddrPortFrom(e.ID.Local.Addr(), p)
 			if err := e.stack.RegisterTransportEndpoint(netProtos, ProtocolNumber, e.ID, e, e.portFlags, bindToDevice); err != nil {
 				e.ID = oldID
 				portRes := ports.Reservation{
 					Networks:     netProtos,
 					Transport:    ProtocolNumber,
-					Addr:         e.ID.LocalAddress,
-					Port:         p,
+					Local:        netip.AddrPortFrom(e.ID.Local.Addr(), p),
 					Flags:        e.portFlags,
 					BindToDevice: bindToDevice,
-					Dest:         addr,
+					Dest:         netip.AddrPortFrom(addr.Addr, addr.Port),
 				}
 				e.stack.ReleasePort(portRes)
 				if _, ok := err.(*tcpip.ErrPortInUse); ok {
@@ -2424,13 +2419,13 @@ func (e *Endpoint) registerEndpoint(addr tcpip.FullAddress, netProto tcpip.Netwo
 			e.isPortReserved = true
 			e.boundBindToDevice = bindToDevice
 			e.boundPortFlags = e.portFlags
-			e.boundDest = addr
+			e.boundDest = portRes.Dest
 			return true, nil
 		}); err != nil {
 			e.stack.Stats().TCP.FailedPortReservations.Increment()
 			return err
 		}
-		e.boundAddr = e.ID.LocalAddress
+		e.boundAddr = e.ID.Local.Addr()
 		e.boundNetProtos = netProtos
 	}
 	return nil
@@ -2490,15 +2485,14 @@ func (e *Endpoint) connect(addr tcpip.FullAddress) tcpip.Error {
 	}
 
 	// Find a route to the desired destination.
-	r, err := e.stack.FindRoute(nicID, e.ID.LocalAddress, addr.Addr, netProto, false /* multicastLoop */)
+	r, err := e.stack.FindRoute(nicID, e.ID.Local.Addr(), addr.Addr, netProto, false /* multicastLoop */)
 	if err != nil {
 		return err
 	}
 	defer r.Release()
 
-	e.ID.LocalAddress = r.LocalAddress()
-	e.ID.RemoteAddress = r.RemoteAddress()
-	e.ID.RemotePort = addr.Port
+	e.ID.Local = netip.AddrPortFrom(r.LocalAddress(), e.ID.Local.Port())
+	e.ID.Remote = netip.AddrPortFrom(r.RemoteAddress(), addr.Port)
 
 	oldState := e.EndpointState()
 	e.setEndpointState(StateConnecting)
@@ -2523,8 +2517,7 @@ func (e *Endpoint) connect(addr tcpip.FullAddress) tcpip.Error {
 		portRes := ports.Reservation{
 			Networks:     e.boundNetProtos[1:],
 			Transport:    ProtocolNumber,
-			Addr:         e.boundAddr,
-			Port:         e.ID.LocalPort,
+			Local:        netip.AddrPortFrom(e.boundAddr, e.ID.Local.Port()),
 			Flags:        e.boundPortFlags,
 			BindToDevice: e.boundBindToDevice,
 			Dest:         e.boundDest,
@@ -2823,7 +2816,7 @@ func (e *Endpoint) bindLocked(addr tcpip.FullAddress) (err tcpip.Error) {
 	// v6only set to false.
 	if netProto == header.IPv6ProtocolNumber {
 		stackHasV4 := e.stack.CheckNetworkProtocol(header.IPv4ProtocolNumber)
-		alsoBindToV4 := !e.ops.GetV6Only() && addr.Addr == tcpip.Address{} && stackHasV4
+		alsoBindToV4 := !e.ops.GetV6Only() && addr.Addr == netip.Addr{} && stackHasV4
 		if alsoBindToV4 {
 			netProtos = append(netProtos, header.IPv4ProtocolNumber)
 		}
@@ -2832,27 +2825,26 @@ func (e *Endpoint) bindLocked(addr tcpip.FullAddress) (err tcpip.Error) {
 	var nic tcpip.NICID
 	// If an address is specified, we must ensure that it's one of our
 	// local addresses.
-	if addr.Addr.Len() != 0 {
+	if addr.Addr.IsValid() {
 		nic = e.stack.CheckLocalAddress(addr.NIC, netProto, addr.Addr)
 		if nic == 0 {
 			return &tcpip.ErrBadLocalAddress{}
 		}
-		e.ID.LocalAddress = addr.Addr
+		e.ID.Local = netip.AddrPortFrom(addr.Addr, e.ID.Local.Port())
 	}
 
 	bindToDevice := tcpip.NICID(e.ops.GetBindToDevice())
 	portRes := ports.Reservation{
 		Networks:     netProtos,
 		Transport:    ProtocolNumber,
-		Addr:         addr.Addr,
-		Port:         addr.Port,
+		Local:        netip.AddrPortFrom(addr.Addr, addr.Port),
 		Flags:        e.portFlags,
 		BindToDevice: bindToDevice,
-		Dest:         tcpip.FullAddress{},
+		Dest:         netip.AddrPort{},
 	}
 	port, err := e.stack.ReservePort(e.stack.SecureRNG(), portRes, func(p uint16) (bool, tcpip.Error) {
 		id := e.ID
-		id.LocalPort = p
+		id.Local = netip.AddrPortFrom(id.Local.Addr(), p)
 		// CheckRegisterTransportEndpoint should only return an error if there is a
 		// listening endpoint bound with the same id and portFlags and bindToDevice
 		// options.
@@ -2879,7 +2871,7 @@ func (e *Endpoint) bindLocked(addr tcpip.FullAddress) (err tcpip.Error) {
 	e.boundNICID = nic
 	e.isPortReserved = true
 	e.effectiveNetProtos = netProtos
-	e.ID.LocalPort = port
+	e.ID.Local = netip.AddrPortFrom(e.ID.Local.Addr(), port)
 
 	// Mark endpoint as bound.
 	e.setEndpointState(StateBound)
@@ -2896,8 +2888,8 @@ func (e *Endpoint) GetLocalAddress() (tcpip.FullAddress, tcpip.Error) {
 	defer e.UnlockUser()
 
 	return tcpip.FullAddress{
-		Addr: e.ID.LocalAddress,
-		Port: e.ID.LocalPort,
+		Addr: e.ID.Local.Addr(),
+		Port: e.ID.Local.Port(),
 		NIC:  e.boundNICID,
 	}, nil
 }
@@ -2919,8 +2911,8 @@ func (e *Endpoint) GetRemoteAddress() (tcpip.FullAddress, tcpip.Error) {
 
 func (e *Endpoint) getRemoteAddress() tcpip.FullAddress {
 	return tcpip.FullAddress{
-		Addr: e.ID.RemoteAddress,
-		Port: e.ID.RemotePort,
+		Addr: e.ID.Remote.Addr(),
+		Port: e.ID.Remote.Port(),
 		NIC:  e.boundNICID,
 	}
 }
@@ -2966,13 +2958,13 @@ func (e *Endpoint) onICMPError(err tcpip.Error, transErr stack.TransportError, p
 			Payload: pkt.Data().AsRange().ToView(),
 			Dst: tcpip.FullAddress{
 				NIC:  pkt.NICID,
-				Addr: e.ID.RemoteAddress,
-				Port: e.ID.RemotePort,
+				Addr: e.ID.Remote.Addr(),
+				Port: e.ID.Remote.Port(),
 			},
 			Offender: tcpip.FullAddress{
 				NIC:  pkt.NICID,
-				Addr: e.ID.LocalAddress,
-				Port: e.ID.LocalPort,
+				Addr: e.ID.Local.Addr(),
+				Port: e.ID.Local.Port(),
 			},
 			NetProto: pkt.NetworkProtocolNumber,
 		})
@@ -3257,7 +3249,7 @@ func (e *Endpoint) maxOptionSize() (size int) {
 // +checklocksexclude:e.snd.rtt.rttMutex
 func (e *Endpoint) completeStateLocked(s *TCPEndpointState) {
 	s.TCPEndpointStateInner = e.TCPEndpointStateInner
-	s.ID = TCPEndpointID(e.ID)
+	s.ID = e.ID
 	s.SegTime = e.stack.Clock().NowMonotonic()
 	s.Receiver = e.rcv.TCPReceiverState
 	s.Sender = e.snd.TCPSenderState
