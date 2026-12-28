@@ -387,6 +387,13 @@ type Endpoint struct {
 	// +checklocks:mu
 	rcvQueue segmentList
 
+	// rcvCoalesceChunkCap is the minimum chunk capacity for the next spill in
+	// coalesceLocked. It resets when a new tail segment is pushed and doubles on
+	// each spill up to SegOverheadSize.
+	//
+	// +checklocks:rcvQueueMu
+	rcvCoalesceChunkCap int
+
 	// state must be read/set using the EndpointState()/setEndpointState()
 	// methods.
 	state atomic.Uint32
@@ -883,7 +890,7 @@ func newEndpoint(s *stack.Stack, protocol *protocol, netProto tcpip.NetworkProto
 
 	// TODO(https://gvisor.dev/issues/7493): Defer creating the timer until TCP connection becomes
 	// established.
-	e.keepalive.timer.init(e.stack.Clock(), timerHandler(e, e.keepaliveTimerExpired))
+	e.keepalive.timer.init(e, e.keepaliveTimerExpired)
 
 	return e
 }
@@ -2361,10 +2368,10 @@ func (e *Endpoint) registerEndpoint(addr tcpip.FullAddress, netProto tcpip.Netwo
 
 				tcpEP := transEP.(*Endpoint)
 				tcpEP.LockUser()
-				// If the endpoint is not in TIME-WAIT or if it is in TIME-WAIT but
-				// less than 1 second has elapsed since its recentTS was updated then
-				// we cannot reuse the port.
-				if tcpEP.EndpointState() != StateTimeWait || e.stack.Clock().NowMonotonic().Sub(tcpEP.recentTSTime) < 1*time.Second {
+				// Reuse requires a timestamp from the old connection, as in
+				// Linux's tcp_twsk_unique. If timestamps were not negotiated,
+				// recentTSTime was never initialized.
+				if tcpEP.EndpointState() != StateTimeWait || !tcpEP.SendTSOk || e.stack.Clock().NowMonotonic().Sub(tcpEP.recentTSTime) < time.Second {
 					tcpEP.UnlockUser()
 					return false, nil
 				}
@@ -3066,13 +3073,46 @@ func (e *Endpoint) readyToRead(s *segment) {
 	e.rcvQueueMu.Lock()
 	if s != nil {
 		e.RcvBufUsed += s.payloadSize()
-		s.IncRef()
-		e.rcvQueue.PushBack(s)
+		if !e.coalesceLocked(s) {
+			s.IncRef()
+			e.rcvQueue.PushBack(s)
+			e.rcvCoalesceChunkCap = 0
+		}
 	} else {
 		e.RcvClosed = true
 	}
 	e.rcvQueueMu.Unlock()
 	e.waiterQueue.Notify(waiter.ReadableEvents)
+}
+
+// coalesceLocked appends the payload of s to the last segment in the receive
+// queue when s is smaller than the per-segment overhead, charging only the
+// payload, like Linux's tcp_try_coalesce. It doesn't append to the front
+// segment, whose charge Read releases only once it is fully read. It reports
+// whether s was consumed.
+//
+// +checklocks:e.mu
+// +checklocks:e.rcvQueueMu
+func (e *Endpoint) coalesceLocked(s *segment) bool {
+	n := s.payloadSize()
+	if n >= SegOverheadSize {
+		return false
+	}
+	tail := e.rcvQueue.Back()
+	if tail == nil || tail == e.rcvQueue.Front() || tail.payloadSize()+n > int(e.amss) {
+		return false
+	}
+	// Copy rather than merge: s's chunk is sized for the arriving packet and
+	// may be shared with the sender. Start with the smallest chunk that fits s,
+	// then grow geometrically on subsequent spills up to SegOverheadSize so a
+	// single trailing delimiter after a large record does not retain a large
+	// empty chunk while a run of small segments shares chunks.
+	if allocated := tail.pkt.Data().AppendCopy(s.pkt.Data(), e.rcvCoalesceChunkCap); allocated > 0 {
+		e.rcvCoalesceChunkCap = min(allocated*2, SegOverheadSize)
+	}
+	tail.dataMemSize += n
+	e.updateReceiveMemUsed(n)
+	return true
 }
 
 // receiveBufferAvailableLocked calculates how many bytes are still available

@@ -15,6 +15,7 @@
 package tcp
 
 import (
+	"math"
 	"time"
 
 	"github.com/damonto/ims-go/ipsec/transport/netstack/tcpip"
@@ -221,10 +222,6 @@ func (s *sender) schedulePTO() {
 // +checklocks:s.ep.mu
 // +checklocksexclude:s.rtt.rttMutex
 func (s *sender) probeTimerExpired() tcpip.Error {
-	if s.probeTimer.isUninitialized() || !s.probeTimer.checkExpiration() {
-		return nil
-	}
-
 	var dataSent bool
 	if s.writeNext != nil && s.writeNext.xmitCount == 0 && s.Outstanding < s.SndCwnd {
 		dataSent = s.maybeSendSegment(s.writeNext, int(s.ep.scoreboard.SMSS()), s.SndUna.Add(s.SndWnd))
@@ -344,7 +341,9 @@ func (rc *rackControl) updateRACKReorderWindow() {
 	//   RACK.rtt_seq = SND.NXT
 	//   RACK.reo_wnd_persist = 16
 	if dsackSeen {
-		rc.ReoWndIncr++
+		if rc.ReoWndIncr < math.MaxUint8 {
+			rc.ReoWndIncr++
+		}
 		dsackSeen = false
 		rc.RTTSeq = snd.SndNxt
 		rc.ReoWndPersist = tcpRACKRecoveryThreshold
@@ -454,10 +453,6 @@ func (rc *rackControl) detectLoss(rcvTime tcpip.MonotonicTime) int {
 // +checklocks:rc.snd.ep.mu
 // +checklocksexclude:rc.snd.rtt.rttMutex
 func (rc *rackControl) reorderTimerExpired() tcpip.Error {
-	if rc.snd.reorderTimer.isUninitialized() || !rc.snd.reorderTimer.checkExpiration() {
-		return nil
-	}
-
 	// Evaluate loss as of the time the reorder timer was scheduled to fire (its
 	// target), not the current clock. The timer is armed for the instant a
 	// segment's reorder window elapses, but the timer callback itself can run
@@ -468,29 +463,45 @@ func (rc *rackControl) reorderTimerExpired() tcpip.Error {
 	// retransmits and recovery on a path with little or no real loss
 	// (gvisor#9707/#9778). detectLoss arms the timer from rcvdTime-derived
 	// values, so evaluating it at the timer target keeps the two consistent.
-	numLost := rc.detectLoss(rc.snd.reorderTimer.target)
-	if numLost == 0 {
-		return nil
+	if rc.detectLoss(rc.snd.reorderTimer.target) > 0 {
+		rc.recover(false /* retransmitHead */)
 	}
-
-	fastRetransmit := false
-	if !rc.snd.FastRecovery.Active {
-		rc.snd.cc.HandleLossDetected()
-		rc.snd.enterRecovery()
-		fastRetransmit = true
-	}
-
-	rc.DoRecovery(nil, fastRetransmit)
 	return nil
 }
 
-// DoRecovery implements lossRecovery.DoRecovery.
+// recover runs when RACK has found a loss or the sender is already in recovery.
 //
 // +checklocks:rc.snd.ep.mu
 // +checklocksexclude:rc.snd.rtt.rttMutex
-func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
+func (rc *rackControl) recover(retransmitHead bool) {
 	snd := rc.snd
-	if fastRetransmit {
+	if !snd.FastRecovery.Active {
+		// An RTO rewinds writeNext to replay outstanding data. RACK
+		// selects individual repairs from that flight. Leave sendData
+		// at the first unsent segment when RACK takes over.
+		next := snd.writeNext
+		for next != nil && next.xmitCount != 0 {
+			next = next.Next()
+		}
+		if next != snd.writeNext {
+			snd.updateWriteNext(next)
+		}
+		// In RTORecovery, the retransmit timeout has already reduced the
+		// slow-start threshold for this flight.
+		//
+		// TODO(gvisor.dev/issue/18291): After a timeout, slow start
+		// to the threshold as RFC 5681 section 3.1 requires. enterRecovery
+		// sets the congestion window to the threshold plus 3.
+		if snd.state != tcpip.RTORecovery {
+			snd.cc.HandleLossDetected()
+		}
+		snd.enterRecovery()
+		// Unlike three duplicate ACKs, a RACK loss can be anywhere in the
+		// flight. For example, an RTO may already have repaired the head
+		// before a SACK reveals a later hole.
+		retransmitHead = snd.writeList.Front().lost
+	}
+	if retransmitHead {
 		snd.resendSegment()
 	}
 

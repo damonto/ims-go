@@ -306,10 +306,10 @@ func initSender(ep *Endpoint, iss, irs seqnum.Value, sndWnd seqnum.Size, mss uin
 		ep.snd.SndWndScale = uint8(sndWndScale)
 	}
 
-	ep.snd.resendTimer.init(ep.snd.ep.stack.Clock(), timerHandler(ep.snd.ep, ep.snd.retransmitTimerExpired))
-	ep.snd.reorderTimer.init(ep.snd.ep.stack.Clock(), timerHandler(ep.snd.ep, ep.snd.rc.reorderTimerExpired))
-	ep.snd.probeTimer.init(ep.snd.ep.stack.Clock(), timerHandler(ep.snd.ep, ep.snd.probeTimerExpired))
-	ep.snd.corkTimer.init(ep.snd.ep.stack.Clock(), timerHandler(ep.snd.ep, ep.snd.corkTimerExpired))
+	ep.snd.resendTimer.init(ep, ep.snd.retransmitTimerExpired)
+	ep.snd.reorderTimer.init(ep, ep.snd.rc.reorderTimerExpired)
+	ep.snd.probeTimer.init(ep, ep.snd.probeTimerExpired)
+	ep.snd.corkTimer.init(ep, ep.snd.corkTimerExpired)
 
 	ep.snd.updateMaxPayloadSize(int(ep.snd.ep.route.MTU()), 0)
 	// Initialize SACK Scoreboard after updating max payload size as we use
@@ -560,12 +560,6 @@ func (s *sender) resendSegment() {
 // +checklocks:s.ep.mu
 // +checklocksexclude:s.rtt.rttMutex
 func (s *sender) retransmitTimerExpired() tcpip.Error {
-	// Check if the timer actually expired or if it's a spurious wake due
-	// to a previously orphaned runtime timer.
-	if s.resendTimer.isUninitialized() || !s.resendTimer.checkExpiration() {
-		return nil
-	}
-
 	// TODO(b/147297758): Band-aid fix, retransmitTimer can fire in some edge cases
 	// when writeList is empty. Remove this once we have a proper fix for this
 	// issue.
@@ -732,7 +726,7 @@ func (s *sender) splitSeg(seg *segment, size int) {
 	// ref: net/ipv4/tcp_output.c::tcp_write_xmit(), tcp_mss_split_point()
 	// ref: net/ipv4/tcp_output.c::tcp_write_wakeup(), tcp_snd_wnd_test()
 	if seg.payloadSize() > s.MaxPayloadSize {
-		seg.flags ^= header.TCPFlagPsh
+		seg.flags &^= header.TCPFlagPsh
 	}
 	seg.pkt.Data().CapLength(size)
 }
@@ -1306,7 +1300,11 @@ func (s *sender) detectLoss(seg *segment) (fastRetransmit bool) {
 		s.FastRecovery.HighRxt = s.SndUna - 1
 		// Do run SetPipe() to calculate the outstanding segments.
 		s.SetPipe()
-		s.state = tcpip.Disorder
+		// RTORecovery stays in effect until RACK enters recovery or the
+		// data sent before the retransmit timeout is acknowledged.
+		if s.state != tcpip.RTORecovery {
+			s.state = tcpip.Disorder
+		}
 		return false
 	}
 
@@ -1793,17 +1791,8 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		// After the reorder window is calculated, detect any loss by checking
 		// if the time elapsed after the segments are sent is greater than the
 		// reorder window.
-		if numLost := s.rc.detectLoss(rcvdSeg.rcvdTime); numLost > 0 && !s.FastRecovery.Active {
-			// If any segment is marked as lost by
-			// RACK, enter recovery and retransmit
-			// the lost segments.
-			s.cc.HandleLossDetected()
-			s.enterRecovery()
-			fastRetransmit = true
-		}
-
-		if s.FastRecovery.Active {
-			s.rc.DoRecovery(nil, fastRetransmit)
+		if numLost := s.rc.detectLoss(rcvdSeg.rcvdTime); numLost > 0 || s.FastRecovery.Active {
+			s.rc.recover(fastRetransmit)
 		}
 	}
 
@@ -1927,12 +1916,6 @@ func (s *sender) updateWriteNext(seg *segment) {
 // +checklocks:s.ep.mu
 // +checklocksexclude:s.rtt.rttMutex
 func (s *sender) corkTimerExpired() tcpip.Error {
-	// Check if the timer actually expired or if it's a spurious wake due
-	// to a previously orphaned runtime timer.
-	if s.corkTimer.isUninitialized() || !s.corkTimer.checkExpiration() {
-		return nil
-	}
-
 	// Assign sequence number and flags to the segment.
 	seg := s.writeNext
 	if seg == nil {

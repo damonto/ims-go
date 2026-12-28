@@ -24,7 +24,6 @@ import (
 	"sync"
 
 	"github.com/damonto/ims-go/ipsec/transport/netstack/tcpip"
-	"github.com/damonto/ims-go/ipsec/transport/netstack/tcpip/header"
 )
 
 const (
@@ -127,9 +126,15 @@ type deviceToDest map[tcpip.NICID]destToCounter
 // If either of the port reuse flags is enabled on any of the nodes, all nodes
 // sharing a port must share at least one reuse flag. This matches Linux's
 // behavior.
+//
+// Reuse flags only apply to a specified port. A port picked for a reservation
+// without a port (!portSpecified) must not be in use, whatever its flags.
 func (dd deviceToDest) isAvailable(res Reservation, portSpecified bool) bool {
 	flagBits := res.Flags.Bits()
 	if res.BindToDevice == 0 {
+		if !portSpecified {
+			return false
+		}
 		intersection := FlagMask
 		for _, dest := range dd {
 			flags, count := dest.intersectionFlags(res)
@@ -143,9 +148,6 @@ func (dd deviceToDest) isAvailable(res Reservation, portSpecified bool) bool {
 				return false
 			}
 		}
-		if !portSpecified && res.Transport == header.TCPProtocolNumber {
-			return false
-		}
 		return true
 	}
 
@@ -158,7 +160,7 @@ func (dd deviceToDest) isAvailable(res Reservation, portSpecified bool) bool {
 			if intersection&flagBits == 0 {
 				return false
 			}
-			if !portSpecified && res.Transport == header.TCPProtocolNumber {
+			if !portSpecified {
 				return false
 			}
 		}
@@ -171,7 +173,7 @@ func (dd deviceToDest) isAvailable(res Reservation, portSpecified bool) bool {
 			if intersection&flagBits == 0 {
 				return false
 			}
-			if !portSpecified && res.Transport == header.TCPProtocolNumber {
+			if !portSpecified {
 				return false
 			}
 		}
@@ -264,8 +266,11 @@ func (pm *PortManager) PickEphemeralPort(rng io.Reader, testPort PortTester) (po
 // when a port is found or an error occurs.
 func pickEphemeralPort(offset uint32, first, count uint16, testPort PortTester) (port uint16, err tcpip.Error) {
 	// This implements Algorithm 1 as per RFC 6056 Section 3.3.1.
-	for i := uint32(0); i < uint32(count); i++ {
-		port := uint16(uint32(first) + (offset+i)%uint32(count))
+	for range count {
+		// Reduce the offset before advancing it so a uint32 wrap cannot
+		// skip part of the port range.
+		offset %= uint32(count)
+		port := first + uint16(offset)
 		ok, err := testPort(port)
 		if err != nil {
 			return 0, err
@@ -274,6 +279,7 @@ func pickEphemeralPort(offset uint32, first, count uint16, testPort PortTester) 
 		if ok {
 			return port, nil
 		}
+		offset++
 	}
 
 	return 0, &tcpip.ErrNoPortAvailable{}
