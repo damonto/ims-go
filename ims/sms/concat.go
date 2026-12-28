@@ -60,7 +60,7 @@ func (cs concatState) joinedRawTPDUs() [][]byte {
 	return raw
 }
 
-func (s *Endpoint) deliverConcat(msg Incoming, concat concatInfo) {
+func (s *Endpoint) deliverConcat(msg Incoming, concat ConcatInfo) {
 	if s.cfg.OnIncoming == nil {
 		return
 	}
@@ -78,7 +78,7 @@ func (s *Endpoint) markConcatSeen(key string) bool {
 	return fresh
 }
 
-func (s *Endpoint) concatKey(msg Incoming, concat concatInfo) string {
+func (s *Endpoint) concatKey(msg Incoming, concat ConcatInfo) string {
 	sender := msg.From
 	if sender == "" {
 		sender = msg.FromURI
@@ -96,7 +96,7 @@ func (s *Endpoint) evictExpiredConcat(now time.Time) {
 	}
 }
 
-func (s *Endpoint) appendConcat(msg Incoming, concat concatInfo) (Incoming, bool, string) {
+func (s *Endpoint) appendConcat(msg Incoming, concat ConcatInfo) (Incoming, bool, string) {
 	key := s.concatKey(msg, concat)
 	now := time.Now()
 	s.mu.Lock()

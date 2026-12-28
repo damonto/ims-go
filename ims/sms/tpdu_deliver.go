@@ -16,7 +16,7 @@ type deliverTPDU struct {
 	From    string
 	Part    userDataPart
 	Message Incoming
-	Concat  *concatInfo
+	Concat  *ConcatInfo
 }
 
 type deliverFields struct {
@@ -100,7 +100,7 @@ func userDataOctets(udl int, dcs byte) (int, error) {
 	return udl, nil
 }
 
-func decodeDeliverGSM7(part userDataPart) (string, *concatInfo, error) {
+func decodeDeliverGSM7(part userDataPart) (string, *ConcatInfo, error) {
 	octets := gsm7OctetCount(part.udl)
 	if len(part.userData) < octets {
 		return "", nil, errors.New("decoding SMS-DELIVER: truncated GSM7 payload")
@@ -128,7 +128,7 @@ func decodeDeliverGSM7(part userDataPart) (string, *concatInfo, error) {
 	return text, concat, nil
 }
 
-func decodeDeliverUCS2(part userDataPart) (string, *concatInfo, error) {
+func decodeDeliverUCS2(part userDataPart) (string, *ConcatInfo, error) {
 	if len(part.userData) < part.udl {
 		return "", nil, errors.New("decoding SMS-DELIVER: truncated UCS2 payload")
 	}
@@ -154,7 +154,7 @@ func decodeDeliverUCS2(part userDataPart) (string, *concatInfo, error) {
 	return text, concat, nil
 }
 
-func decodeDeliverUserData(part userDataPart) (string, *concatInfo, error) {
+func decodeDeliverUserData(part userDataPart) (string, *ConcatInfo, error) {
 	encoding, err := userDataEncodingFromDCS(part.dcs)
 	if err != nil {
 		return "", nil, fmt.Errorf("decoding SMS-DELIVER: %w", err)
