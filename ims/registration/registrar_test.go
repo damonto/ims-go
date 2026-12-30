@@ -3193,6 +3193,69 @@ func TestRefreshRetryAfter(t *testing.T) {
 	}
 }
 
+func TestRefreshSynchronizationFailureResponse(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		status   int
+		initial  bool
+		reselect bool
+	}{
+		{"use proxy", 305, false, true},
+		{"forbidden", 403, true, false},
+		{"service unavailable", 503, false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			transport := newTCPTransport(5062, 5060)
+			card := &sequenceAKACard{}
+			svc := newTestService(t, Config{}, transport, card)
+			closeRegistrarAfterTest(t, svc)
+			registerService(t, svc, transport)
+			card.results = []usim.AKAResult{{AUTS: make([]byte, 14)}}
+			transport.onWrite = func(data []byte) {
+				req := mustParseMessage(t, data)
+				switch countWrites(transport) {
+				case 3:
+					transport.queue(newUnauthorizedRegisterResponse(req, testNonce, 4600))
+				case 4:
+					if !strings.Contains(req.Header("Authorization"), "auts=") {
+						t.Fatal("expected an AUTS REGISTER")
+					}
+					transport.queue(newResponse(req, tt.status, tt.name, sip.Header{Name: "Retry-After", Value: "10"}))
+				default:
+					t.Fatal("unexpected REGISTER after AUTS response")
+				}
+			}
+			err := svc.Refresh(t.Context())
+			if resp, ok := errors.AsType[*sip.ResponseError](err); !ok || resp.StatusCode != tt.status {
+				t.Fatalf("Refresh() = %v, want SIP %d", err, tt.status)
+			}
+			if delay, ok := RetryAfterDelay(err); !ok || delay != 10*time.Second {
+				t.Errorf("RetryAfterDelay() = %v, %v, want 10s, true", delay, ok)
+			}
+			if got := InitialRegistrationRequired(err); got != tt.initial {
+				t.Errorf("InitialRegistrationRequired() = %v, want %v", got, tt.initial)
+			}
+			if got := PCSCFReselectionRequired(err); got != tt.reselect {
+				t.Errorf("PCSCFReselectionRequired() = %v, want %v", got, tt.reselect)
+			}
+		})
+	}
+}
+
+func TestRetryAfterDelayAcrossFailedAttempts(t *testing.T) {
+	response := func(delay string) error {
+		resp := sip.NewResponse(503, "Service Unavailable")
+		resp.Headers.Add("Retry-After", delay)
+		return registerResponseError(resp)
+	}
+	first, second := response("60"), response("120")
+	for _, err := range []error{errors.Join(first, second), errors.Join(second, first)} {
+		if got, ok := RetryAfterDelay(fmt.Errorf("registration attempts: %w", err)); !ok || got != 120*time.Second {
+			t.Errorf("RetryAfterDelay() = %v, %v, want 120s, true", got, ok)
+		}
+	}
+}
+
 func TestRefreshReauthenticationRequiresSecureDialer(t *testing.T) {
 	transport := newTCPTransport(5062, 5060)
 	sess, err := session.Open(session.Config{}, transport)

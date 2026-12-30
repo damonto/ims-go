@@ -75,24 +75,37 @@ func (e *delayedRegisterResponse) Unwrap() error { return e.ResponseError }
 
 func (e *delayedRegisterResponse) retryAfterDelay() time.Duration { return e.delay }
 
+// A REGISTER carrying AUTS can receive the same recovery instructions as a refresh.
 func registerResponseError(resp sip.Message) error {
+	switch resp.StatusCode() {
+	case sipStatusUseProxy:
+		return pcscfReselectionRequiredError(resp)
+	case sipStatusForbidden, sipStatusRequestTimeout, sipStatusServerInternalError, sipStatusServerTimeout:
+		return initialRegistrationRequiredError(resp)
+	}
 	err := sip.NewResponseError(resp)
 	if delay, ok := retryAfterDelay(resp); ok && initialRegistrationRetryResponse(resp) {
-		return &delayedRegisterResponse{err, delay}
+		return &delayedRegisterResponse{ResponseError: err, delay: delay}
 	}
 	return err
 }
 
+// RetryAfterDelay returns the longest positive Retry-After in err. A reconnect
+// can rediscover any of the P-CSCFs whose failed attempts were joined.
 func RetryAfterDelay(err error) (time.Duration, bool) {
-	type retryAfterError interface {
-		error
-		retryAfterDelay() time.Duration
+	var delay time.Duration
+	for err != nil {
+		switch e := err.(type) {
+		case interface{ retryAfterDelay() time.Duration }:
+			delay = max(delay, e.retryAfterDelay())
+		case interface{ Unwrap() []error }:
+			for _, cause := range e.Unwrap() {
+				d, _ := RetryAfterDelay(cause)
+				delay = max(delay, d)
+			}
+		}
+		err = errors.Unwrap(err)
 	}
-	retryAfter, ok := errors.AsType[retryAfterError](err)
-	if !ok {
-		return 0, false
-	}
-	delay := retryAfter.retryAfterDelay()
 	return delay, delay > 0
 }
 
@@ -190,12 +203,6 @@ func (s *Registrar) handleRefreshRegistration(ctx context.Context, resp sip.Mess
 		}
 		return false, nil
 	default:
-		if resp.StatusCode() == sipStatusUseProxy {
-			return false, pcscfReselectionRequiredError(resp)
-		}
-		if reregistrationInitialRequiredStatus(resp.StatusCode()) {
-			return false, initialRegistrationRequiredError(resp)
-		}
 		return false, fmt.Errorf("unexpected response: %w", registerResponseError(resp))
 	}
 }
@@ -222,15 +229,6 @@ func initialNATPortCollisionResponse(resp sip.Message) bool {
 
 func initialRegistrationRetryResponse(resp sip.Message) bool {
 	return statusClass(resp.StatusCode()) == 4 || statusClass(resp.StatusCode()) == 5 || statusClass(resp.StatusCode()) == 6
-}
-
-func reregistrationInitialRequiredStatus(status int) bool {
-	switch status {
-	case sipStatusForbidden, sipStatusRequestTimeout, sipStatusServerInternalError, sipStatusServerTimeout:
-		return true
-	default:
-		return false
-	}
 }
 
 func registrationTimeoutRequiresInitial(err error) bool {

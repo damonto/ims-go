@@ -86,7 +86,7 @@ func (r *connectionRunner) restoreIMSAfterRegistrationPCSCF(cause error) (bool, 
 		return false, cause
 	}
 	if err != nil {
-		return false, fmt.Errorf("restoring IMS after registration P-CSCF reselection: %w", err)
+		return false, errors.Join(cause, fmt.Errorf("restoring IMS after registration P-CSCF reselection: %w", err))
 	}
 	r.client.logger.Info("IMS restored after registration P-CSCF reselection")
 	return true, nil
