@@ -2514,6 +2514,26 @@ func TestRegisterSynchronizationFailureSendsAUTSAndContinues(t *testing.T) {
 	}
 }
 
+func TestRegisterSynchronizationFailureRetryAfter(t *testing.T) {
+	transport := newTCPTransport(5062, 5060)
+	svc := newTestService(t, Config{}, transport, &sequenceAKACard{
+		results: []usim.AKAResult{{AUTS: make([]byte, 14)}},
+	})
+	transport.onWrite = func(data []byte) {
+		req := mustParseMessage(t, data)
+		if countWrites(transport) == 1 {
+			transport.queue(newUnauthorizedRegisterResponse(req, testNonce, 4062))
+			return
+		}
+		transport.queue(newResponse(req, 503, "Service Unavailable", sip.Header{Name: "Retry-After", Value: "120"}))
+	}
+
+	err := svc.Register(t.Context())
+	if delay, ok := RetryAfterDelay(err); !ok || delay != 120*time.Second || InitialRegistrationRequired(err) {
+		t.Fatalf("Register() = %v, delay %v, want 120s without initial registration", err, delay)
+	}
+}
+
 func TestBuildRegisterViaIncludesRFC6223Keep(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -3152,6 +3172,24 @@ func TestRefreshRequiresInitialRegistrationOnRestartStatus(t *testing.T) {
 				t.Fatalf("write count = %d, want one refresh attempt after registration", got)
 			}
 		})
+	}
+}
+
+func TestRefreshRetryAfter(t *testing.T) {
+	transport := newTCPTransport(5062, 5060)
+	svc := newTestService(t, Config{}, transport, stubCard{})
+	registerService(t, svc, transport)
+	transport.onWrite = func(data []byte) {
+		req := mustParseMessage(t, data)
+		transport.queue(newResponse(req, 503, "Service Unavailable", sip.Header{Name: "Retry-After", Value: "10"}))
+	}
+
+	err := svc.Refresh(t.Context())
+	if delay, ok := RetryAfterDelay(err); !ok || delay != 10*time.Second || InitialRegistrationRequired(err) {
+		t.Fatalf("Refresh() = %v, delay %v, want 10s without initial registration", err, delay)
+	}
+	if resp, ok := errors.AsType[*sip.ResponseError](err); !ok || resp.StatusCode != 503 {
+		t.Fatalf("Refresh() = %v, want SIP 503", err)
 	}
 }
 

@@ -360,7 +360,7 @@ func (s *Registrar) exchangeAKAFailure(ctx context.Context, challenge security.C
 		return sip.Message{}, fmt.Errorf("reporting AKA synchronization failure: %w", err)
 	}
 	if !registerAuthChallengeStatus(resp.StatusCode()) {
-		return sip.Message{}, fmt.Errorf("expected authentication challenge after AKA synchronization failure, got %w", sip.NewResponseError(resp))
+		return sip.Message{}, fmt.Errorf("expected authentication challenge after AKA synchronization failure, got %w", registerResponseError(resp))
 	}
 	return resp, nil
 }

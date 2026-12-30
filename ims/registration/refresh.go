@@ -81,7 +81,7 @@ func (s *Registrar) reauthenticateRefresh(ctx context.Context, challengeResp sip
 			if reregistrationInitialRequiredStatus(resp.StatusCode()) {
 				return initialRegistrationRequiredError(resp)
 			}
-			return fmt.Errorf("expected 200 after AKAv2 re-authentication, got %w", sip.NewResponseError(resp))
+			return fmt.Errorf("expected 200 after AKAv2 re-authentication, got %w", registerResponseError(resp))
 		}
 		singleRegistration, err := s.validateRegisterSuccessForFlow(resp, nextFlow)
 		if err != nil {
@@ -164,7 +164,7 @@ func (s *Registrar) reauthenticateRefresh(ctx context.Context, challengeResp sip
 		if reregistrationInitialRequiredStatus(resp.StatusCode()) {
 			return initialRegistrationRequiredError(resp)
 		}
-		return fmt.Errorf("expected 200 after re-authentication, got %w", sip.NewResponseError(resp))
+		return fmt.Errorf("expected 200 after re-authentication, got %w", registerResponseError(resp))
 	}
 	singleRegistration, err := s.validateRegisterSuccessForFlow(resp, nextFlow)
 	if err != nil {

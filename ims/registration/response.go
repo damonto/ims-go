@@ -65,6 +65,24 @@ func InitialRegistrationRetryAfter(err error) (time.Duration, bool) {
 	return initial.retryAfter, true
 }
 
+// A REGISTER response can carry Retry-After without requiring initial registration.
+type delayedRegisterResponse struct {
+	*sip.ResponseError
+	delay time.Duration
+}
+
+func (e *delayedRegisterResponse) Unwrap() error { return e.ResponseError }
+
+func (e *delayedRegisterResponse) retryAfterDelay() time.Duration { return e.delay }
+
+func registerResponseError(resp sip.Message) error {
+	err := sip.NewResponseError(resp)
+	if delay, ok := retryAfterDelay(resp); ok && initialRegistrationRetryResponse(resp) {
+		return &delayedRegisterResponse{err, delay}
+	}
+	return err
+}
+
 func RetryAfterDelay(err error) (time.Duration, bool) {
 	type retryAfterError interface {
 		error
@@ -178,7 +196,7 @@ func (s *Registrar) handleRefreshRegistration(ctx context.Context, resp sip.Mess
 		if reregistrationInitialRequiredStatus(resp.StatusCode()) {
 			return false, initialRegistrationRequiredError(resp)
 		}
-		return false, fmt.Errorf("unexpected response: %w", sip.NewResponseError(resp))
+		return false, fmt.Errorf("unexpected response: %w", registerResponseError(resp))
 	}
 }
 
