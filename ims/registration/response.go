@@ -19,18 +19,6 @@ type refreshRegisterState struct {
 	flow            Flow
 }
 
-type pcscfReselectionRequired struct {
-	retryAfter time.Duration
-}
-
-func (e *pcscfReselectionRequired) Error() string {
-	return "p-cscf reselection required"
-}
-
-func (e *pcscfReselectionRequired) retryAfterDelay() time.Duration {
-	return e.retryAfter
-}
-
 func parsePositiveSeconds(value string) (time.Duration, bool) {
 	seconds, err := strconv.Atoi(strings.TrimSpace(value))
 	if err != nil || seconds <= 0 {
@@ -65,15 +53,24 @@ func InitialRegistrationRetryAfter(err error) (time.Duration, bool) {
 	return initial.retryAfter, true
 }
 
-// A REGISTER response can carry Retry-After without requiring initial registration.
-type delayedRegisterResponse struct {
+// responseRecovery keeps the instructions from a failed response with that
+// response when errors from several P-CSCFs are joined.
+type responseRecovery struct {
 	*sip.ResponseError
-	delay time.Duration
+	delay    time.Duration
+	reselect bool
 }
 
-func (e *delayedRegisterResponse) Unwrap() error { return e.ResponseError }
+func (e *responseRecovery) Unwrap() error { return e.ResponseError }
 
-func (e *delayedRegisterResponse) retryAfterDelay() time.Duration { return e.delay }
+func firstResponseRecovery(err error) (*sip.ResponseError, *responseRecovery) {
+	response, _ := errors.AsType[*sip.ResponseError](err)
+	recovery, ok := errors.AsType[*responseRecovery](err)
+	if ok && recovery.ResponseError == response {
+		return response, recovery
+	}
+	return response, nil
+}
 
 // A REGISTER carrying AUTS can receive the same recovery instructions as a refresh.
 func registerResponseError(resp sip.Message) error {
@@ -85,28 +82,18 @@ func registerResponseError(resp sip.Message) error {
 	}
 	err := sip.NewResponseError(resp)
 	if delay, ok := retryAfterDelay(resp); ok && initialRegistrationRetryResponse(resp) {
-		return &delayedRegisterResponse{ResponseError: err, delay: delay}
+		return &responseRecovery{ResponseError: err, delay: delay}
 	}
 	return err
 }
 
-// RetryAfterDelay returns the longest positive Retry-After in err. A reconnect
-// can rediscover any of the P-CSCFs whose failed attempts were joined.
+// RetryAfterDelay reports the positive Retry-After for the first SIP response in err.
 func RetryAfterDelay(err error) (time.Duration, bool) {
-	var delay time.Duration
-	for err != nil {
-		switch e := err.(type) {
-		case interface{ retryAfterDelay() time.Duration }:
-			delay = max(delay, e.retryAfterDelay())
-		case interface{ Unwrap() []error }:
-			for _, cause := range e.Unwrap() {
-				d, _ := RetryAfterDelay(cause)
-				delay = max(delay, d)
-			}
-		}
-		err = errors.Unwrap(err)
+	_, recovery := firstResponseRecovery(err)
+	if recovery == nil || recovery.delay <= 0 {
+		return 0, false
 	}
-	return delay, delay > 0
+	return recovery.delay, true
 }
 
 func InitialRegistrationRequired(err error) bool {
@@ -115,32 +102,31 @@ func InitialRegistrationRequired(err error) bool {
 }
 
 func PCSCFReselectionRequired(err error) bool {
-	_, ok := errors.AsType[*pcscfReselectionRequired](err)
-	return ok
+	_, recovery := firstResponseRecovery(err)
+	return recovery != nil && recovery.reselect
 }
 
 // PCSCFFailoverRequired reports whether a registration response makes the
 // current P-CSCF unavailable under TS 24.229 registration recovery rules.
 func PCSCFFailoverRequired(err error, timerF time.Duration) bool {
-	if PCSCFReselectionRequired(err) {
-		return true
-	}
-	response, ok := errors.AsType[*sip.ResponseError](err)
-	if !ok {
+	response, recovery := firstResponseRecovery(err)
+	if response == nil {
 		return false
 	}
+	if recovery != nil && recovery.reselect {
+		return true
+	}
+	hasDelay := recovery != nil && recovery.delay > 0
 	switch response.StatusCode {
 	case sipStatusServerTimeout:
 		return true
 	case sipStatusServiceUnavailable:
-		delay, ok := RetryAfterDelay(err)
-		return !ok || delay > timerF
+		return !hasDelay || recovery.delay > timerF
 	default:
 		if statusClass(response.StatusCode) < 4 || statusClass(response.StatusCode) > 6 {
 			return false
 		}
-		_, hasRetryAfter := RetryAfterDelay(err)
-		return !hasRetryAfter
+		return !hasDelay
 	}
 }
 
@@ -236,11 +222,9 @@ func registrationTimeoutRequiresInitial(err error) bool {
 }
 
 func initialRegistrationRequiredError(resp sip.Message) error {
-	initial := &initialRegistrationRequired{}
-	if retryAfter, ok := retryAfterDelay(resp); ok {
-		initial.retryAfter = retryAfter
-	}
-	return fmt.Errorf("%w after %w", initial, sip.NewResponseError(resp))
+	delay, _ := retryAfterDelay(resp)
+	failure := &responseRecovery{ResponseError: sip.NewResponseError(resp), delay: delay}
+	return fmt.Errorf("%w after %w", &initialRegistrationRequired{retryAfter: delay}, failure)
 }
 
 func initialRegistrationRequiredAfterError(err error) error {
@@ -248,11 +232,9 @@ func initialRegistrationRequiredAfterError(err error) error {
 }
 
 func pcscfReselectionRequiredError(resp sip.Message) error {
-	reselection := &pcscfReselectionRequired{}
-	if retryAfter, ok := retryAfterDelay(resp); ok {
-		reselection.retryAfter = retryAfter
-	}
-	return fmt.Errorf("%w after %w", reselection, sip.NewResponseError(resp))
+	delay, _ := retryAfterDelay(resp)
+	failure := &responseRecovery{ResponseError: sip.NewResponseError(resp), delay: delay, reselect: true}
+	return fmt.Errorf("p-cscf reselection required after %w", failure)
 }
 
 func minExpiresSeconds(value string) (int, error) {

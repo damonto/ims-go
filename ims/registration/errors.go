@@ -29,19 +29,3 @@ func (e *initialRegistrationRequired) Error() string {
 func (e *initialRegistrationRequired) Is(target error) bool {
 	return target == errInitialRegistrationNeeded
 }
-
-func (e *initialRegistrationRequired) retryAfterDelay() time.Duration {
-	return e.retryAfter
-}
-
-type subscriptionRetryAfter struct {
-	retryAfter time.Duration
-}
-
-func (e *subscriptionRetryAfter) Error() string {
-	return "registration event subscription retry after"
-}
-
-func (e *subscriptionRetryAfter) retryAfterDelay() time.Duration {
-	return e.retryAfter
-}

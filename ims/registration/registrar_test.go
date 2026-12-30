@@ -3242,20 +3242,6 @@ func TestRefreshSynchronizationFailureResponse(t *testing.T) {
 	}
 }
 
-func TestRetryAfterDelayAcrossFailedAttempts(t *testing.T) {
-	response := func(delay string) error {
-		resp := sip.NewResponse(503, "Service Unavailable")
-		resp.Headers.Add("Retry-After", delay)
-		return registerResponseError(resp)
-	}
-	first, second := response("60"), response("120")
-	for _, err := range []error{errors.Join(first, second), errors.Join(second, first)} {
-		if got, ok := RetryAfterDelay(fmt.Errorf("registration attempts: %w", err)); !ok || got != 120*time.Second {
-			t.Errorf("RetryAfterDelay() = %v, %v, want 120s, true", got, ok)
-		}
-	}
-}
-
 func TestRefreshReauthenticationRequiresSecureDialer(t *testing.T) {
 	transport := newTCPTransport(5062, 5060)
 	sess, err := session.Open(session.Config{}, transport)

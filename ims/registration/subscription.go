@@ -120,7 +120,8 @@ func (s *Registrar) subscribe(ctx context.Context, retried bool) error {
 	if resp.StatusCode() == sipStatusServiceUnavailable {
 		if retryAfter, ok := retryAfterDelay(resp); ok {
 			s.registrationCommitMu.Unlock()
-			return fmt.Errorf("%w after %w", &subscriptionRetryAfter{retryAfter: retryAfter}, sip.NewResponseError(resp))
+			failure := &responseRecovery{ResponseError: sip.NewResponseError(resp), delay: retryAfter}
+			return fmt.Errorf("registration event subscription retry after %w", failure)
 		}
 	}
 	if resp.StatusCode() != sipStatusOK {

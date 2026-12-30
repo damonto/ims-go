@@ -2767,6 +2767,7 @@ func TestReconnectBackoff(t *testing.T) {
 
 func TestReconnectDelayHonorsIMSRegistrationRetryPolicy(t *testing.T) {
 	transport := newGatedCancelTransport(5062, 5060)
+	retryAfter := "45"
 	transport.onWrite = func(data []byte) {
 		req, err := imssip.ParseMessage(data)
 		if err != nil {
@@ -2774,7 +2775,7 @@ func TestReconnectDelayHonorsIMSRegistrationRetryPolicy(t *testing.T) {
 			return
 		}
 		resp := newIMSResponse(req, 500, "Server Internal Error")
-		resp.Headers.Add("Retry-After", "45")
+		resp.Headers.Add("Retry-After", retryAfter)
 		transport.queueRead(resp)
 	}
 
@@ -2811,6 +2812,16 @@ func TestReconnectDelayHonorsIMSRegistrationRetryPolicy(t *testing.T) {
 	)
 	if got != 45*time.Second {
 		t.Fatalf("reconnectDelay() = %v, want Retry-After", got)
+	}
+
+	retryAfter = "120"
+	secondErr := reg.Register(t.Context())
+	for _, failures := range []error{errors.Join(registerErr, secondErr), errors.Join(secondErr, registerErr)} {
+		delay := client.reconnectDelay(fmt.Errorf("P-CSCF attempts: %w", failures),
+			newReconnectBackoff(time.Second, time.Minute), newReconnectBackoff(time.Second, time.Minute))
+		if delay != 120*time.Second {
+			t.Errorf("reconnectDelay() after two failed P-CSCFs = %v, want 120s", delay)
+		}
 	}
 
 	registrationErr := fmt.Errorf("running IMS loop: %w", registrationTestInitialRequiredError(t))

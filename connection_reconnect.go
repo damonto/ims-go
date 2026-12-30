@@ -85,12 +85,26 @@ func (c *Client) reconnectDelay(err error, backoff, registrationBackoff *reconne
 	if registration.InitialRegistrationRequired(err) {
 		backoff = registrationBackoff
 	}
-	delay := backoff.Next()
-	if retryAfter, ok := registration.RetryAfterDelay(err); ok {
-		delay = max(delay, retryAfter)
-	}
+	delay := max(backoff.Next(), reconnectRetryAfter(err))
 	if tunnelBackoff, ok := swutunnel.BackoffDelay(err); useSWUBackoff && ok {
 		delay = max(delay, tunnelBackoff)
+	}
+	return delay
+}
+
+// A full reconnect may rediscover any failed P-CSCF, so honor every attempt.
+func reconnectRetryAfter(err error) time.Duration {
+	joined, ok := errors.AsType[interface {
+		error
+		Unwrap() []error
+	}](err)
+	if !ok {
+		delay, _ := registration.RetryAfterDelay(err)
+		return delay
+	}
+	var delay time.Duration
+	for _, cause := range joined.Unwrap() {
+		delay = max(delay, reconnectRetryAfter(cause))
 	}
 	return delay
 }

@@ -1,6 +1,8 @@
 package registration
 
 import (
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -40,6 +42,38 @@ func TestPCSCFFailoverRequired(t *testing.T) {
 			}
 			if got := PCSCFFailoverRequired(err, 32*time.Second); got != tt.want {
 				t.Fatalf("PCSCFFailoverRequired() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestPCSCFFailoverUsesCurrentResponse(t *testing.T) {
+	unavailable := func(after string) error {
+		resp := sip.NewResponse(503, "Service Unavailable")
+		resp.Headers.Add("Retry-After", after)
+		return registerResponseError(resp)
+	}
+	short, long := unavailable("10"), unavailable("120")
+	bare := sip.NewResponseError(sip.NewResponse(503, "Service Unavailable"))
+	redirect := registerResponseError(sip.NewResponse(305, "Use Proxy"))
+	for _, tt := range []struct {
+		name          string
+		first, second error
+		delay         time.Duration
+		failover      bool
+	}{
+		{"short then long", short, long, 10 * time.Second, false},
+		{"long then short", long, short, 120 * time.Second, true},
+		{"first omits delay", bare, short, 0, true},
+		{"later proxy requests reselection", short, redirect, 10 * time.Second, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := fmt.Errorf("registration attempts: %w", errors.Join(tt.first, tt.second))
+			if delay, ok := RetryAfterDelay(err); delay != tt.delay || ok != (tt.delay > 0) {
+				t.Errorf("RetryAfterDelay() = %v, %v, want %v, %v", delay, ok, tt.delay, tt.delay > 0)
+			}
+			if got := PCSCFFailoverRequired(err, 32*time.Second); got != tt.failover {
+				t.Errorf("PCSCFFailoverRequired() = %v, want %v", got, tt.failover)
 			}
 		})
 	}
