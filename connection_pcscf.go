@@ -35,10 +35,13 @@ func (s *pcscfRetryState) deferAddress(ip net.IP, until time.Time) {
 	}
 }
 
-type pcscfUnavailable struct{ until time.Time }
+type retryDeadline struct {
+	operation string
+	until     time.Time
+}
 
-func (e *pcscfUnavailable) Error() string {
-	return "all P-CSCF addresses unavailable until " + e.until.Format(time.RFC3339Nano)
+func (e *retryDeadline) Error() string {
+	return e.operation + " unavailable until " + e.until.Format(time.RFC3339Nano)
 }
 
 // available preserves discovery order and, if all candidates are blocked,
@@ -68,7 +71,7 @@ func (s *pcscfRetryState) available(ips []net.IP, now time.Time) ([]net.IP, erro
 		}
 	}
 	if len(allowed) == 0 {
-		return nil, &pcscfUnavailable{until: earliest}
+		return nil, &retryDeadline{operation: "all P-CSCF addresses", until: earliest}
 	}
 	return allowed, nil
 }

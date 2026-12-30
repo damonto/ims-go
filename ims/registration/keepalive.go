@@ -50,8 +50,8 @@ func (s *Registrar) applyRegisterKeepAlive(resp sip.Message) {
 }
 
 func registerKeepAliveTimingFromResponse(resp sip.Message, intervalFor func(time.Duration) time.Duration) (time.Duration, time.Duration, bool) {
-	recommended, ok := parsePositiveSeconds(sip.TopViaKeep(resp.Header("Via")))
-	if !ok {
+	recommended, ok := parseDeltaSeconds(sip.TopViaKeep(resp.Header("Via")))
+	if !ok || recommended == 0 {
 		return 0, 0, false
 	}
 	interval := intervalFor(recommended)

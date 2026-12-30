@@ -2,14 +2,15 @@ package ims
 
 import (
 	"errors"
-	imssip "github.com/damonto/ims-go/ims/sip"
-	"github.com/damonto/ims-go/lte"
-	swutunnel "github.com/damonto/ims-go/swu/tunnel"
 	"net"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	imssip "github.com/damonto/ims-go/ims/sip"
+	"github.com/damonto/ims-go/lte"
+	swutunnel "github.com/damonto/ims-go/swu/tunnel"
 )
 
 func TestOpenIMSClosesTransportOnSessionError(t *testing.T) {
@@ -35,7 +36,7 @@ func TestRediscoveredPCSCFRetryAfter(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client := newReadyClient(t, Config{Terminal: TerminalInfo{ID: testIMEI}, Access: VoWiFi(VoWiFiConfig{})})
 		a, b := net.ParseIP("192.0.2.10"), net.ParseIP("2001:db8::20")
-		open := func(ip net.IP, reject bool) (int, error) {
+		open := func(ip net.IP, rejectMethod string) (int, error) {
 			t.Helper()
 			transport := newGatedCancelTransport(5062, 5060)
 			transport.remote = &net.TCPAddr{IP: ip, Port: 5060}
@@ -49,7 +50,7 @@ func TestRediscoveredPCSCFRetryAfter(t *testing.T) {
 				}
 				resp := newIMSResponse(req, 200, "OK")
 				switch {
-				case reject:
+				case req.Method() == rejectMethod:
 					resp = newIMSResponse(req, 503, "Service Unavailable")
 					resp.Headers.Add("Retry-After", "120")
 				case writes == 1:
@@ -63,14 +64,14 @@ func TestRediscoveredPCSCFRetryAfter(t *testing.T) {
 			}
 			return writes, err
 		}
-		if writes, err := open(a, true); writes != 1 || err == nil {
+		if writes, err := open(a, "REGISTER"); writes != 1 || err == nil {
 			t.Fatalf("first A attempt: writes=%d err=%v", writes, err)
 		}
-		if _, err := open(b, false); err != nil {
+		if _, err := open(b, ""); err != nil {
 			t.Fatalf("registering on B: %v", err)
 		}
 		time.Sleep(20 * time.Second)
-		if writes, err := open(a, false); writes != 0 || reconnectRetryAfter(err) != 100*time.Second {
+		if writes, err := open(a, ""); writes != 0 || reconnectRetryAfter(err) != 100*time.Second {
 			t.Fatalf("rediscovered A: writes=%d err=%v", writes, err)
 		}
 		// Both production access types must filter before opening a socket.
@@ -85,8 +86,18 @@ func TestRediscoveredPCSCFRetryAfter(t *testing.T) {
 			}
 		}
 		time.Sleep(100 * time.Second)
-		if _, err := open(a, false); err != nil {
-			t.Fatalf("A after expiry: %v", err)
+		if writes, err := open(a, "SUBSCRIBE"); writes != 3 || err == nil {
+			t.Fatalf("A after expiry: writes=%d err=%v, want REGISTER success then SUBSCRIBE failure", writes, err)
+		}
+		if writes, err := open(b, ""); writes != 2 || reconnectRetryAfter(err) != 120*time.Second {
+			t.Fatalf("B during subscription Retry-After: writes=%d err=%v, want REGISTER only", writes, err)
+		}
+		if writes, err := open(a, ""); writes != 0 || reconnectRetryAfter(err) != 120*time.Second {
+			t.Fatalf("rediscovered A after failed SUBSCRIBE: writes=%d err=%v", writes, err)
+		}
+		time.Sleep(120 * time.Second)
+		if writes, err := open(b, ""); writes != 3 || err != nil {
+			t.Fatalf("B after subscription Retry-After: writes=%d err=%v", writes, err)
 		}
 	})
 }
@@ -102,7 +113,7 @@ func TestPCSCFRetryDeadlines(t *testing.T) {
 		t.Fatalf("available = %v, %v; want C", got, err)
 	}
 	_, err := state.available([]net.IP{b, a}, now)
-	unavailable, ok := errors.AsType[*pcscfUnavailable](err)
+	unavailable, ok := errors.AsType[*retryDeadline](err)
 	if !ok || !unavailable.until.Equal(now.Add(time.Minute)) {
 		t.Fatalf("all unavailable: %v", err)
 	}

@@ -4067,7 +4067,7 @@ func TestMaintainRefreshesOnInterval(t *testing.T) {
 func TestMaintainRefreshesRegistrationEventSubscription(t *testing.T) {
 	transport := newUDPTransport(5062, 5060)
 	svc := newTestService(t, Config{}, transport, stubCard{})
-	svc.setSubscribeExpires(2 * time.Second)
+	svc.subscribeExpires = 2 * time.Second
 
 	refreshed := make(chan struct{}, 1)
 	transport.onWrite = func(data []byte) {
@@ -4099,7 +4099,7 @@ func TestMaintainRefreshesRegistrationEventSubscription(t *testing.T) {
 func TestMaintainIgnoresRegistrationEventSubscriptionRefreshError(t *testing.T) {
 	transport := newUDPTransport(5062, 5060)
 	svc := newTestService(t, Config{}, transport, stubCard{})
-	svc.setSubscribeExpires(2 * time.Second)
+	svc.subscribeExpires = 2 * time.Second
 
 	attempted := make(chan struct{}, 1)
 	transport.onWrite = func(data []byte) {
@@ -4702,6 +4702,62 @@ func TestSubscribeRefreshUsesEstablishedDialog(t *testing.T) {
 	}
 }
 
+func TestSubscribeRefreshReceivesNotifyBeforeResponse(t *testing.T) {
+	for _, state := range []string{"active;expires=5", "terminated;reason=timeout"} {
+		t.Run(state, func(t *testing.T) {
+			transport := newTCPTransport(5062, 5060)
+			svc := newTestService(t, Config{}, transport, stubCard{})
+			closeRegistrarAfterTest(t, svc)
+			const route = "<sip:notify-proxy.example.com;lr>"
+			const target = "sip:notifier.example.com"
+			transport.onWrite = func(data []byte) {
+				req := mustParseMessage(t, data)
+				if req.Method() != "SUBSCRIBE" {
+					return
+				}
+				if sip.HeaderTag(req.Header("To")) != "" {
+					notify := sip.NewRequest("NOTIFY", sip.AddressURI(req.Header("Contact")))
+					notify.Headers = sip.Headers{
+						{Name: "Via", Value: "SIP/2.0/TCP 127.0.0.1:5060;branch=z9hG4bK-notify"},
+						{Name: "From", Value: req.Header("To")},
+						{Name: "To", Value: req.Header("From")},
+						{Name: "Call-ID", Value: req.Header("Call-ID")},
+						{Name: "CSeq", Value: "1 NOTIFY"},
+						{Name: "Contact", Value: "<" + target + ">"},
+						{Name: "Record-Route", Value: route},
+						{Name: "Event", Value: regEventPackage},
+						{Name: "Subscription-State", Value: state},
+					}
+					transport.queue(notify)
+				}
+				transport.queue(newResponse(req, 200, "OK", sip.Header{Name: "Expires", Value: "120"}))
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			if err := svc.Subscribe(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.Subscribe(ctx); err != nil {
+				t.Fatal(err)
+			}
+			dialog := svc.currentSubscription()
+			if state == "terminated;reason=timeout" {
+				if dialog.active {
+					t.Fatal("refresh response restored terminated subscription")
+				}
+				return
+			}
+			if got := svc.currentSubscribeExpires(); got != 5*time.Second {
+				t.Fatalf("subscription lifetime = %s, want 5s from NOTIFY", got)
+			}
+			next := svc.buildSubscribeWithDialog(dialog)
+			if sip.RequestURI(next) != target || !slices.Equal(next.HeaderList("Route"), []string{route}) {
+				t.Fatalf("next refresh target = %q, route = %v", sip.RequestURI(next), next.HeaderList("Route"))
+			}
+		})
+	}
+}
+
 func TestSubscribeRefreshUsesDialogCSeqAndEmptyRouteSet(t *testing.T) {
 	transport := newTCPTransport(5062, 5060)
 	svc := newTestService(t, Config{}, transport, stubCard{})
@@ -5024,16 +5080,27 @@ func TestNotifyStaleRemoteCSeqGets500(t *testing.T) {
 		return notify
 	}
 
-	transport.onWrite = nil
 	if _, err := svc.HandleRequest(t.Context(), session.Request{Message: buildNotify("2"), Transport: transport}); err != nil {
 		t.Fatalf("HandleRequest() first error = %v", err)
 	}
-	if _, err := svc.HandleRequest(t.Context(), session.Request{Message: buildNotify("1"), Transport: transport}); err != nil {
+	if got := lastWrite(t, transport).StatusCode(); got != 200 {
+		t.Fatalf("initial NOTIFY status = %d, want 200", got)
+	}
+	if err := svc.Subscribe(t.Context()); err != nil {
+		t.Fatalf("Subscribe(refresh) error = %v", err)
+	}
+	expiresAt := svc.subscriptionExpiration()
+	stale := buildNotify("1")
+	stale.Headers.Set("Subscription-State", "active;expires=0")
+	if _, err := svc.HandleRequest(t.Context(), session.Request{Message: stale, Transport: transport}); err != nil {
 		t.Fatalf("HandleRequest() second error = %v", err)
 	}
 	resp := lastWrite(t, transport)
 	if got := resp.StatusCode(); got != 500 {
 		t.Fatalf("status = %d, want 500", got)
+	}
+	if got := svc.subscriptionExpiration(); got != expiresAt {
+		t.Fatalf("stale NOTIFY changed expiry from %v to %v", expiresAt, got)
 	}
 	if !svc.currentSubscription().active {
 		t.Fatal("subscription active = false, want stale NOTIFY ignored")

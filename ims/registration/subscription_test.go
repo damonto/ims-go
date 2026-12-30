@@ -3,6 +3,7 @@ package registration
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/damonto/ims-go/ims/session"
 	"github.com/damonto/ims-go/ims/sip"
@@ -90,6 +91,29 @@ func TestRegInfoRewrittenContactKeepsBindingIdentity(t *testing.T) {
 			state := State{registrationID: 1}
 			if got := contactMatchesCurrentBinding(contact, state, contactURI, "register-call", 2); got != tt.want {
 				t.Fatalf("contactMatchesCurrentBinding() = %t, want %t", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSubscriptionStateExpiry(t *testing.T) {
+	for _, tc := range []struct {
+		value   string
+		want    time.Duration
+		present bool
+	}{
+		{"000", 0, true},
+		{"0002", 2 * time.Second, true},
+		{"4294967296", 4294967295 * time.Second, true},
+		{"+2", 0, false},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			var state subscriptionStateHeader
+			if err := state.UnmarshalText([]byte("active;expires=" + tc.value)); err != nil {
+				t.Fatal(err)
+			}
+			if state.expires != tc.want || state.hasExpires != tc.present {
+				t.Errorf("expires = (%v, %t), want (%v, %t)", state.expires, state.hasExpires, tc.want, tc.present)
 			}
 		})
 	}

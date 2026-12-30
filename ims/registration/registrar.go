@@ -155,14 +155,13 @@ type Registrar struct {
 	lastRegisterCallID  string
 	lastRegisterCSeq    int64
 
-	subscribeExpires      time.Duration
-	subscriptionExpiresAt time.Time
-	subscribeUnsupported  bool
-	subscription          subscriptionDialog
-	pendingSubscription   *pendingSubscription
-	regInfoVersion        int
-	regInfoVersionSet     bool
-	regInfoRegistrations  map[string]regInfoRegistrationEntry
+	subscribeExpires     time.Duration
+	subscribeUnsupported bool
+	subscription         subscriptionDialog
+	pendingSubscription  *pendingSubscription
+	regInfoVersion       int
+	regInfoVersionSet    bool
+	regInfoRegistrations map[string]regInfoRegistrationEntry
 
 	registrationEvents          chan error
 	subscribeRefreshRequests    chan struct{}

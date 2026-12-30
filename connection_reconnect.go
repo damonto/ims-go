@@ -99,7 +99,7 @@ func reconnectRetryAfter(err error) time.Duration {
 		Unwrap() []error
 	}](err)
 	if !ok {
-		if unavailable, ok := errors.AsType[*pcscfUnavailable](err); ok {
+		if unavailable, ok := errors.AsType[*retryDeadline](err); ok {
 			return max(0, time.Until(unavailable.until))
 		}
 		delay, _ := registration.RetryAfterDelay(err)

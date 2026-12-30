@@ -267,7 +267,7 @@ func (s *Registrar) subscriptionExpiration() time.Time {
 	if !s.subscription.active {
 		return time.Time{}
 	}
-	return s.subscriptionExpiresAt
+	return s.subscription.expiresAt
 }
 
 // TS 24.229 §5.1.1.4.1 allows the UE to retain the flow for a short 503

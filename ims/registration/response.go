@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -19,12 +20,24 @@ type refreshRegisterState struct {
 	flow            Flow
 }
 
-func parsePositiveSeconds(value string) (time.Duration, bool) {
-	seconds, err := strconv.Atoi(strings.TrimSpace(value))
-	if err != nil || seconds <= 0 {
+// RFC 3261 delta-seconds is 1*DIGIT. Saturate values beyond the local
+// duration range so a large Retry-After cannot wrap to a short wait.
+func parseDeltaSeconds(value string) (time.Duration, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" || strings.Trim(value, "0123456789") != "" {
 		return 0, false
 	}
+	seconds, err := strconv.ParseUint(value, 10, 64)
+	if err != nil || seconds > uint64(math.MaxInt64/int64(time.Second)) {
+		return time.Duration(math.MaxInt64), true
+	}
 	return time.Duration(seconds) * time.Second, true
+}
+
+func parseExpires(value string) (time.Duration, bool) {
+	expires, ok := parseDeltaSeconds(value)
+	// RFC 3261 §10.3 permits treating larger expirations as 2^32-1.
+	return min(expires, math.MaxUint32*time.Second), ok
 }
 
 func retryAfterDelay(msg sip.Message) (time.Duration, bool) {
@@ -35,7 +48,8 @@ func retryAfterDelay(msg sip.Message) (time.Duration, bool) {
 	if cut := strings.IndexAny(value, ";("); cut >= 0 {
 		value = value[:cut]
 	}
-	return parsePositiveSeconds(value)
+	delay, ok := parseDeltaSeconds(value)
+	return delay, ok && delay > 0
 }
 
 func statusClass(status int) int {
@@ -142,11 +156,11 @@ func (s *Registrar) adjustRegisterExpiresFrom423(resp sip.Message, adjusted *boo
 	if *adjusted {
 		return errors.New("repeated 423 response")
 	}
-	minExpires, err := minExpiresSeconds(resp.Header("Min-Expires"))
-	if err != nil {
-		return err
+	minExpires, ok := parseExpires(resp.Header("Min-Expires"))
+	if !ok {
+		return errors.New("invalid Min-Expires in 423 response")
 	}
-	s.setRegisterExpires(max(s.currentRegisterExpires(), time.Duration(minExpires)*time.Second))
+	s.setRegisterExpires(max(s.currentRegisterExpires(), minExpires))
 	*adjusted = true
 	return nil
 }
@@ -243,15 +257,4 @@ func pcscfReselectionRequiredError(resp sip.Message) error {
 	delay, _ := retryAfterDelay(resp)
 	failure := &responseRecovery{ResponseError: sip.NewResponseError(resp), delay: delay, reselect: true}
 	return fmt.Errorf("p-cscf reselection required after %w", failure)
-}
-
-func minExpiresSeconds(value string) (int, error) {
-	seconds, err := strconv.Atoi(strings.TrimSpace(value))
-	if err != nil {
-		return 0, fmt.Errorf("parsing min-expires: %w", err)
-	}
-	if seconds < 0 {
-		return 0, fmt.Errorf("parsing min-expires: negative value %d", seconds)
-	}
-	return seconds, nil
 }

@@ -90,7 +90,7 @@ func (c *Client) openIMS(ctx context.Context, setup *connectSetup) error {
 		return err
 	}
 	c.connectionStage(setup.progressAttempt, stageIMSStarting)
-	if err := reg.Subscribe(ctx); err != nil {
+	if err := c.subscribeRegistration(ctx, reg, peer); err != nil {
 		return err
 	}
 
@@ -128,6 +128,31 @@ func (c *Client) openIMS(ctx context.Context, setup *connectSetup) error {
 	}
 	setup.ims.voice = voice
 	return nil
+}
+
+// TS 24.229 §5.1.2.2 defers a rejected initial reg-event SUBSCRIBE even
+// when the subscriber has since registered through another P-CSCF.
+func (c *Client) subscribeRegistration(ctx context.Context, reg *registration.Registrar, peer net.IP) error {
+	c.state.mu.Lock()
+	until := c.state.initialSubscribeAfter
+	c.state.mu.Unlock()
+	if time.Now().Before(until) {
+		return &retryDeadline{operation: "initial reg-event SUBSCRIBE", until: until}
+	}
+
+	err := reg.Subscribe(ctx)
+	if delay, ok := registration.RetryAfterDelay(err); ok {
+		until = time.Now().Add(delay)
+		c.state.mu.Lock()
+		if until.After(c.state.initialSubscribeAfter) {
+			c.state.initialSubscribeAfter = until
+		}
+		c.state.mu.Unlock()
+		if pcscfFailoverRequired(err, c.cfg.IMS.SIPTimers.TF) {
+			c.pcscfRetry.deferAddress(peer, until)
+		}
+	}
+	return err
 }
 
 func pcscfCandidateIPs(info swutunnel.Info) []net.IP {
