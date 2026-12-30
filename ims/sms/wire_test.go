@@ -27,6 +27,9 @@ func TestSMSDeliver8BitUserData(t *testing.T) {
 			if err := got.UnmarshalBinary(data); err != nil {
 				t.Fatalf("UnmarshalBinary() error = %v", err)
 			}
+			if info, err := got.Message.Concat(); err != nil || info != nil {
+				t.Fatalf("Concat() = %+v, %v, want nil, nil", info, err)
+			}
 			if !bytes.Equal(got.Message.UserData, tt.part.userData) {
 				t.Fatalf("UserData = %x, want %x", got.Message.UserData, tt.part.userData)
 			}
@@ -530,6 +533,10 @@ func TestEncodeDecodeMultipartSMS(t *testing.T) {
 				if deliver.Concat == nil {
 					t.Fatalf("deliver.Concat(part %d) = nil", i)
 				}
+				info, err := deliver.Message.Concat()
+				if err != nil || info == nil || *info != *deliver.Concat {
+					t.Fatalf("Concat(part %d) = %+v, %v, want %+v", i, info, err, deliver.Concat)
+				}
 				if i == 0 {
 					reference = deliver.Concat.Reference
 					sixteenBit = deliver.Concat.SixteenBit
@@ -542,6 +549,13 @@ func TestEncodeDecodeMultipartSMS(t *testing.T) {
 				t.Fatalf("assembled text length = %d, want %d", len(assembled.String()), len(tt.text))
 			}
 		})
+	}
+}
+
+func TestIncomingConcatTruncatedHeader(t *testing.T) {
+	msg := Incoming{UserDataHeader: []byte{5, 0, 3, 7}}
+	if info, err := msg.Concat(); err == nil || info != nil {
+		t.Fatalf("Concat() = %+v, %v, want nil and an error", info, err)
 	}
 }
 
@@ -560,6 +574,10 @@ func TestDecodeMultipartSMS16BitReference(t *testing.T) {
 	}
 	if deliver.Concat == nil || !deliver.Concat.SixteenBit || deliver.Concat.Reference != 0x1234 || deliver.Concat.Total != 2 || deliver.Concat.Sequence != 1 {
 		t.Fatalf("deliver.Concat = %+v", deliver.Concat)
+	}
+	info, err := deliver.Message.Concat()
+	if err != nil || info == nil || *info != *deliver.Concat {
+		t.Fatalf("Concat() = %+v, %v, want %+v", info, err, deliver.Concat)
 	}
 	if deliver.Message.Text != text {
 		t.Fatalf("deliver.Message.Text = %q, want %q", deliver.Message.Text, text)
