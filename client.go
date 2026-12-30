@@ -42,7 +42,8 @@ type Client struct {
 	logger          *slog.Logger
 	interfaceByName func(string) (*net.Interface, error)
 
-	state clientState
+	state      clientState
+	pcscfRetry pcscfRetryState
 
 	events           eventHub
 	sms              SMSClient

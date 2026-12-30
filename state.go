@@ -89,23 +89,24 @@ type ClientState struct {
 }
 
 type clientState struct {
-	terminalID    string
-	done          chan struct{}
-	mu            sync.Mutex
-	status        ClientStatus
-	lastErr       error
-	progress      ConnectionProgress
-	closed        bool
-	connecting    bool
-	closingAccess bool
-	reconnecting  bool
-	active        *activeConn
-	closeWG       sync.WaitGroup
-	closeOnce     sync.Once
-	closeErr      error // Published by closeOnce to all concurrent Close callers.
-	swuBackoff    swuBackoffGate
-	swuPDNTypes   swuPDNTypeRestrictionGate
-	reconnectSeq  atomic.Uint64
+	initialSubscribeAfter time.Time
+	terminalID            string
+	done                  chan struct{}
+	mu                    sync.Mutex
+	status                ClientStatus
+	lastErr               error
+	progress              ConnectionProgress
+	closed                bool
+	connecting            bool
+	closingAccess         bool
+	reconnecting          bool
+	active                *activeConn
+	closeWG               sync.WaitGroup
+	closeOnce             sync.Once
+	closeErr              error // Published by closeOnce to all concurrent Close callers.
+	swuBackoff            swuBackoffGate
+	swuPDNTypes           swuPDNTypeRestrictionGate
+	reconnectSeq          atomic.Uint64
 }
 
 // State returns the current connection state, including during initial SIM setup.

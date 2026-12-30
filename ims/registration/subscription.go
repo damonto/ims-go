@@ -19,6 +19,8 @@ type subscriptionDialog struct {
 	sessionID    string
 	cseq         int64
 	remoteCSeq   int64
+	expiresCSeq  int64
+	expiresAt    time.Time
 	localHeader  string
 	remoteHeader string
 	localTag     string
@@ -120,7 +122,8 @@ func (s *Registrar) subscribe(ctx context.Context, retried bool) error {
 	if resp.StatusCode() == sipStatusServiceUnavailable {
 		if retryAfter, ok := retryAfterDelay(resp); ok {
 			s.registrationCommitMu.Unlock()
-			return fmt.Errorf("%w after %w", &subscriptionRetryAfter{retryAfter: retryAfter}, sip.NewResponseError(resp))
+			failure := &responseRecovery{ResponseError: sip.NewResponseError(resp), delay: retryAfter}
+			return fmt.Errorf("registration event subscription retry after %w", failure)
 		}
 	}
 	if resp.StatusCode() != sipStatusOK {
@@ -128,8 +131,7 @@ func (s *Registrar) subscribe(ctx context.Context, retried bool) error {
 		return fmt.Errorf("expected 200, got %w", sip.NewResponseError(resp))
 	}
 	s.setSubscribeUnsupported(false)
-	s.applySubscribeExpires(resp)
-	s.applySubscribeDialog(msg, resp)
+	s.applySubscribeDialog(msg, resp, subscription)
 	s.registrationCommitMu.Unlock()
 	s.logger.Info("registration event subscription active", "expires", s.currentSubscribeExpires())
 	return nil
@@ -199,13 +201,9 @@ func (s *Registrar) currentSubscribeExpires() time.Duration {
 	return defaultIMSExpires
 }
 
-func (s *Registrar) setSubscribeExpires(expires time.Duration) {
-	if expires <= 0 {
-		return
-	}
-	s.mu.Lock()
+func (s *Registrar) setSubscribeExpiresLocked(expires time.Duration) {
+	s.subscription.expiresAt = time.Now().Add(expires)
 	s.subscribeExpires = expires
-	s.mu.Unlock()
 }
 
 func (s *Registrar) subscribeRefreshInterval() time.Duration {
@@ -263,36 +261,41 @@ func (s *Registrar) applySubscribeRequestCSeq(req sip.Message) {
 	s.mu.Unlock()
 }
 
-func (s *Registrar) applySubscribeDialog(req, resp sip.Message) {
+func (s *Registrar) applySubscribeDialog(req, resp sip.Message, previous subscriptionDialog) {
 	localHeader := req.Header("From")
 	remoteHeader := resp.Header("To")
 	remoteTag := sip.HeaderTag(remoteHeader)
 	if remoteTag == "" {
-		s.resetSubscription()
 		s.logger.Debug("registration event subscription response missing remote tag")
 		return
 	}
-	targetURI := firstAddressURI(resp.HeadersByName("Contact"))
-	if targetURI == "" {
-		targetURI = sip.AddressURI(remoteHeader)
-	}
-	if targetURI == "" {
-		targetURI = sip.RequestURI(req)
-	}
+	callID := req.Header("Call-ID")
+	localTag := sip.HeaderTag(localHeader)
+	target := firstAddressURI(resp.HeadersByName("Contact"))
+	expires, hasExpires := parseExpires(resp.Header("Expires"))
+
 	s.mu.Lock()
-	s.subscription = subscriptionDialog{
-		active:       true,
-		callID:       req.Header("Call-ID"),
-		sessionID:    req.Header("Session-ID"),
-		cseq:         sip.CSeqNumber(req.Header("CSeq")),
-		localHeader:  localHeader,
-		remoteHeader: remoteHeader,
-		localTag:     sip.HeaderTag(localHeader),
-		remoteTag:    remoteTag,
-		targetURI:    targetURI,
-		routeSet:     reverseHeaderValues(resp.HeaderList("Record-Route")),
+	defer s.mu.Unlock()
+	dialog := &s.subscription
+	if dialog.active && dialog.callID == callID && dialog.localTag == localTag && dialog.remoteTag == remoteTag {
+		// A refresh can change the remote target, but the route set and the
+		// peer's CSeq belong to the established dialog (RFC 3261 §12.2).
+		if target != "" {
+			dialog.targetURI = target
+		}
+	} else {
+		if previous.active {
+			// The dialog ended while this refresh was in flight.
+			return
+		}
+		*dialog = newSubscriptionDialog(req, remoteHeader, target, reverseHeaderValues(resp.HeaderList("Record-Route")))
 	}
-	s.mu.Unlock()
+	dialog.cseq = sip.CSeqNumber(req.Header("CSeq"))
+	// A NOTIFY received during the exchange supplies the authoritative
+	// remaining lifetime (RFC 6665 §4.1.3).
+	if hasExpires && dialog.expiresCSeq <= previous.remoteCSeq {
+		s.setSubscribeExpiresLocked(expires)
+	}
 }
 
 func (s *Registrar) publishRegistrationEvent(err error) {
@@ -355,14 +358,6 @@ func refreshIntervalFor(expires time.Duration) time.Duration {
 	return interval
 }
 
-func (s *Registrar) applySubscribeExpires(msg sip.Message) {
-	expires, ok := parsePositiveSeconds(msg.Header("Expires"))
-	if !ok {
-		return
-	}
-	s.setSubscribeExpires(expires)
-}
-
 func (s *Registrar) notifyMatchesSubscription(msg sip.Message) bool {
 	s.mu.Lock()
 	subscription := s.subscription
@@ -387,9 +382,8 @@ func pendingSubscriptionMatches(req, notify sip.Message) bool {
 		sip.HeaderTag(req.Header("From")) == sip.HeaderTag(notify.Header("To"))
 }
 
-func (s *Registrar) preparePendingSubscriptionNotify(msg sip.Message) (*pendingSubscription, bool) {
-	var state subscriptionStateHeader
-	if err := state.UnmarshalText([]byte(msg.Header("Subscription-State"))); err != nil {
+func (s *Registrar) preparePendingSubscriptionNotify(msg sip.Message, state subscriptionStateHeader) (*pendingSubscription, bool) {
+	if state.state == "" {
 		return nil, false
 	}
 	s.mu.Lock()
@@ -398,36 +392,38 @@ func (s *Registrar) preparePendingSubscriptionNotify(msg sip.Message) (*pendingS
 	if pending == nil || pending.completed || !pendingSubscriptionMatches(pending.request, msg) {
 		return nil, false
 	}
-	accepted := !strings.EqualFold(state.state, subscriptionStateTerminated)
-	if !accepted {
-		return pending, false
+	accepted := !state.terminated()
+	if !accepted || s.subscription.active {
+		return pending, accepted
 	}
-	localHeader := msg.Header("To")
 	remoteHeader := msg.Header("From")
-	remoteTag := sip.HeaderTag(remoteHeader)
-	if remoteTag == "" {
+	if sip.HeaderTag(remoteHeader) == "" {
 		return nil, false
 	}
-	targetURI := firstAddressURI(msg.HeadersByName("Contact"))
-	if targetURI == "" {
-		targetURI = sip.AddressURI(remoteHeader)
+	s.subscription = newSubscriptionDialog(pending.request, remoteHeader, firstAddressURI(msg.HeadersByName("Contact")), nil)
+	return pending, true
+}
+
+func newSubscriptionDialog(req sip.Message, remoteHeader, target string, routes []string) subscriptionDialog {
+	if target == "" {
+		target = sip.AddressURI(remoteHeader)
 	}
-	if targetURI == "" {
-		targetURI = sip.RequestURI(pending.request)
+	if target == "" {
+		target = sip.RequestURI(req)
 	}
-	s.subscription = subscriptionDialog{
+	localHeader := req.Header("From")
+	return subscriptionDialog{
 		active:       true,
-		callID:       pending.request.Header("Call-ID"),
-		sessionID:    pending.request.Header("Session-ID"),
-		cseq:         sip.CSeqNumber(pending.request.Header("CSeq")),
+		callID:       req.Header("Call-ID"),
+		sessionID:    req.Header("Session-ID"),
+		cseq:         sip.CSeqNumber(req.Header("CSeq")),
 		localHeader:  localHeader,
 		remoteHeader: remoteHeader,
 		localTag:     sip.HeaderTag(localHeader),
-		remoteTag:    remoteTag,
-		targetURI:    targetURI,
-		routeSet:     append([]string(nil), msg.HeaderList("Record-Route")...),
+		remoteTag:    sip.HeaderTag(remoteHeader),
+		targetURI:    target,
+		routeSet:     routes,
 	}
-	return pending, true
 }
 
 func (s *Registrar) completePendingSubscription(pending *pendingSubscription, accepted bool) {
@@ -444,35 +440,32 @@ func (s *Registrar) completePendingSubscription(pending *pendingSubscription, ac
 	close(pending.done)
 }
 
-func (s *Registrar) recordNotifyCSeq(msg sip.Message) (int, string) {
-	if !s.currentSubscription().active {
-		return 0, ""
-	}
-	cseq := sip.CSeqNumber(msg.Header("CSeq"))
-	if cseq <= 0 || !strings.EqualFold(sip.CSeqMethod(msg.Header("CSeq")), "NOTIFY") {
-		return sipStatusBadRequest, "Bad Request"
-	}
+func (s *Registrar) applyNotifyDialog(msg sip.Message, state subscriptionStateHeader) (int, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if cseq <= s.subscription.remoteCSeq {
-		return sipStatusServerInternalError, "Server Internal Error"
+	dialog := &s.subscription
+	if dialog.active {
+		cseq := sip.CSeqNumber(msg.Header("CSeq"))
+		if cseq <= 0 || !strings.EqualFold(sip.CSeqMethod(msg.Header("CSeq")), "NOTIFY") {
+			return sipStatusBadRequest, "Bad Request"
+		}
+		if cseq <= dialog.remoteCSeq {
+			return sipStatusServerInternalError, "Server Internal Error"
+		}
+		if dialog.remoteCSeq == 0 {
+			// The first NOTIFY establishes the route set (RFC 6665 §4.4.1).
+			dialog.routeSet = msg.HeaderList("Record-Route")
+		}
+		if target := firstAddressURI(msg.HeadersByName("Contact")); target != "" {
+			dialog.targetURI = target
+		}
+		dialog.remoteCSeq = cseq
 	}
-	s.subscription.remoteCSeq = cseq
+	if state.hasExpires && !state.terminated() {
+		s.setSubscribeExpiresLocked(state.expires)
+		dialog.expiresCSeq = dialog.remoteCSeq
+	}
 	return 0, ""
-}
-
-func (s *Registrar) applySubscriptionStateFromNotify(msg sip.Message) bool {
-	if !strings.EqualFold(strings.TrimSpace(msg.Header("Event")), regEventPackage) {
-		return false
-	}
-	var subscription subscriptionStateHeader
-	if err := subscription.UnmarshalText([]byte(msg.Header("Subscription-State"))); err != nil {
-		return false
-	}
-	if subscription.expires > 0 {
-		s.setSubscribeExpires(subscription.expires)
-	}
-	return strings.EqualFold(subscription.state, subscriptionStateTerminated)
 }
 
 func (s *Registrar) applyRegInfoNotify(msg sip.Message) error {
@@ -505,8 +498,13 @@ func (s *Registrar) applyRegInfoNotify(msg sip.Message) error {
 const subscriptionStateTerminated = "terminated"
 
 type subscriptionStateHeader struct {
-	state   string
-	expires time.Duration
+	hasExpires bool
+	state      string
+	expires    time.Duration
+}
+
+func (h subscriptionStateHeader) terminated() bool {
+	return strings.EqualFold(h.state, subscriptionStateTerminated)
 }
 
 func (h *subscriptionStateHeader) UnmarshalText(text []byte) error {
@@ -515,8 +513,8 @@ func (h *subscriptionStateHeader) UnmarshalText(text []byte) error {
 	if state == "" {
 		return errors.New("parsing Subscription-State: state is empty")
 	}
-	expires, _ := parsePositiveSeconds(sip.HeaderParam(params, "expires"))
-	*h = subscriptionStateHeader{state: state, expires: expires}
+	expires, ok := parseExpires(sip.HeaderParam(params, "expires"))
+	*h = subscriptionStateHeader{state: state, expires: expires, hasExpires: ok}
 	return nil
 }
 

@@ -45,12 +45,13 @@ func registerResponseExpires(msg sip.Message, binding registerBinding) (time.Dur
 			if !contactMatchesRegisterBinding(part, binding) {
 				continue
 			}
-			if expires, ok := parsePositiveSeconds(sip.HeaderParam(params, "expires")); ok {
+			if expires, ok := parseExpires(sip.HeaderParam(params, "expires")); ok && expires > 0 {
 				return expires, true
 			}
 		}
 	}
-	return parsePositiveSeconds(msg.Header("Expires"))
+	expires, ok := parseExpires(msg.Header("Expires"))
+	return expires, ok && expires > 0
 }
 
 func contactMatchesRegisterBinding(value string, binding registerBinding) bool {
@@ -363,16 +364,8 @@ func (s *Registrar) setRegisterExpires(expires time.Duration) {
 	s.mu.Unlock()
 }
 
-func (s *Registrar) registerExpiresSeconds() int {
-	return expiresSeconds(s.currentRegisterExpires())
-}
-
-func expiresSeconds(expires time.Duration) int {
-	seconds := int(expires / time.Second)
-	if seconds < 1 {
-		return 1
-	}
-	return seconds
+func expiresSeconds(expires time.Duration) int64 {
+	return max(1, int64(expires/time.Second))
 }
 
 func (s *Registrar) refreshInterval() time.Duration {

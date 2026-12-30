@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"time"
 
 	imssession "github.com/damonto/ims-go/ims/session"
 	imsvoice "github.com/damonto/ims-go/ims/voice"
@@ -16,14 +17,15 @@ import (
 )
 
 type voLTEAccess struct {
-	mu         sync.Mutex
-	info       lte.PDNInfo
-	network    voLTENetwork
-	sipLocalIP net.IP
-	pdn        lte.PDNSession
-	ipsec      *lteipsec.Session
-	netstack   *ipsectransport.Netstack
-	logger     *slog.Logger
+	mu           sync.Mutex
+	info         lte.PDNInfo
+	network      voLTENetwork
+	sipLocalIP   net.IP
+	currentPCSCF net.IP
+	pdn          lte.PDNSession
+	ipsec        *lteipsec.Session
+	netstack     *ipsectransport.Netstack
+	logger       *slog.Logger
 }
 
 func (c *Client) openVoLTEAccess(ctx context.Context, setup *connectSetup) (*voLTEAccess, error) {
@@ -69,11 +71,27 @@ func (c *Client) openVoLTEAccess(ctx context.Context, setup *connectSetup) (*voL
 
 func (a *voLTEAccess) OpenIMS(ctx context.Context, cfg accessIMSConfig) (imsAccess, error) {
 	a.mu.Lock()
-	route, ok := a.info.RouteToPCSCF()
+	info := a.info
 	a.mu.Unlock()
+	candidates := info.PCSCFAddresses()
+	routable := candidates[:0]
+	for _, ip := range candidates {
+		if _, ok := info.RouteTo(ip); ok {
+			routable = append(routable, ip)
+		}
+	}
+	candidates, err := cfg.pcscfRetry.available(routable, time.Now())
+	if err != nil {
+		return imsAccess{}, err
+	}
+	info.PCSCFIPs = candidates
+	route, ok := info.RouteToPCSCF()
 	if !ok {
 		return imsAccess{}, errors.New("opening IMS over VoLTE: IMS PDN route to P-CSCF is unavailable")
 	}
+	a.mu.Lock()
+	a.currentPCSCF = route.RemoteIP
+	a.mu.Unlock()
 	transport, err := a.openSIPTransportTo(ctx, cfg, route)
 	if err != nil {
 		return imsAccess{}, err
@@ -268,7 +286,11 @@ func (a *voLTEAccess) PCSCFCandidateCount() int {
 
 func (a *voLTEAccess) SelectNextPCSCF() error {
 	a.mu.Lock()
-	next, ok := a.info.WithNextPCSCF()
+	peer := a.currentPCSCF
+	if len(peer) == 0 {
+		peer = a.info.DefaultPCSCFIP()
+	}
+	next, ok := a.info.WithNextPCSCFAfter(peer)
 	if !ok {
 		a.mu.Unlock()
 		return errors.New("selecting next P-CSCF: no alternate P-CSCF")
@@ -284,6 +306,7 @@ func (a *voLTEAccess) SelectNextPCSCF() error {
 	}
 	a.mu.Lock()
 	a.info = next
+	a.currentPCSCF = nil
 	a.mu.Unlock()
 	return nil
 }

@@ -12,6 +12,7 @@ import (
 func (s *Registrar) Register(ctx context.Context) (retErr error) {
 	defer func() {
 		if retErr != nil {
+			s.reportRegisterRetryAfter(retErr)
 			retErr = fmt.Errorf("registering IMS: %w", retErr)
 		}
 	}()

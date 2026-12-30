@@ -34,7 +34,7 @@ func (s *Registrar) buildRegisterForFlowWithAuthorizationHeader(auth *security.A
 	if auth == nil {
 		legacyAuthorization = s.initialAuthorizationValue()
 	}
-	return s.buildRegisterRequestForFlow(auth, legacyAuthorization, verify, flow, s.registerContactValueForFlow(flow, contactPort), s.registerExpiresSeconds(), viaPort, authorizationHeader)
+	return s.buildRegisterRequestForFlow(auth, legacyAuthorization, verify, flow, s.registerContactValueForFlow(flow, contactPort), expiresSeconds(s.currentRegisterExpires()), viaPort, authorizationHeader)
 }
 
 func (s *Registrar) buildDeregister(auth *security.Authorization, verify *security.Param) sip.Message {
@@ -111,7 +111,7 @@ func (s *Registrar) resetRegisterTransaction() {
 	s.mu.Unlock()
 }
 
-func (s *Registrar) buildRegisterRequestForFlow(auth *security.Authorization, legacyAuthorization string, verify *security.Param, flow Flow, contact string, expiresSeconds, viaPort int, authorizationHeader string) sip.Message {
+func (s *Registrar) buildRegisterRequestForFlow(auth *security.Authorization, legacyAuthorization string, verify *security.Param, flow Flow, contact string, expiresSeconds int64, viaPort int, authorizationHeader string) sip.Message {
 	_, _, _, branch := sip.NewTransaction()
 	state := s.State()
 	cseq, callID, sessionID, tag := s.nextRegisterTransaction()
@@ -129,7 +129,7 @@ func (s *Registrar) buildRegisterRequestForFlow(auth *security.Authorization, le
 	msg := sip.NewRequest("REGISTER", state.RegisterURI)
 	msg.Headers.Add("To", fmt.Sprintf("<%s>", state.PublicIdentity))
 	msg.Headers.Add("From", fmt.Sprintf("<%s>;tag=%s", state.PublicIdentity, tag))
-	msg.Headers.Add("Expires", strconv.Itoa(expiresSeconds))
+	msg.Headers.Add("Expires", strconv.FormatInt(expiresSeconds, 10))
 	if registerUsesIPSec(auth, verify, authorizationAlgorithm(legacyAuthorization, s.cfg.AuthAlgorithm)) {
 		verifyValue := securityVerifyValueForFlow(flow, verify)
 		sip.SecurityAgreement{Verify: verifyValue, Required: true}.Apply(&msg)
@@ -327,7 +327,7 @@ func (s *Registrar) buildSubscribeWithDialog(subscription subscriptionDialog) si
 	}
 	msg := sip.NewRequest("SUBSCRIBE", requestURI)
 	msg.Headers.Add("Accept", regInfoContentType)
-	msg.Headers.Add("Expires", strconv.Itoa(expiresSeconds(s.currentSubscribeExpires())))
+	msg.Headers.Add("Expires", strconv.FormatInt(expiresSeconds(s.currentSubscribeExpires()), 10))
 	msg.Headers.Add("Event", regEventPackage)
 	msg.Headers.Add("From", subscribeHeaderWithTag(subscription.localHeader, publicID, localTag))
 	msg.Headers.Add("To", subscribeHeaderWithTag(subscription.remoteHeader, publicID, subscription.remoteTag))

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"time"
 
 	"github.com/damonto/ims-go/ims/registration"
 	imssession "github.com/damonto/ims-go/ims/session"
@@ -21,6 +22,7 @@ func (c *Client) openIMS(ctx context.Context, setup *connectSetup) error {
 	c.connectionStage(setup.progressAttempt, stagePCSCF)
 	accessIMS, err := setup.access.OpenIMS(ctx, accessIMSConfig{
 		Transport:     setup.imsCfg.Transport,
+		pcscfRetry:    &c.pcscfRetry,
 		SIPServerPort: setup.imsCfg.SIPServerPort,
 	})
 	if err != nil {
@@ -28,6 +30,11 @@ func (c *Client) openIMS(ctx context.Context, setup *connectSetup) error {
 	}
 	if accessIMS.SIP == nil {
 		return errors.New("opening IMS: SIP transport is nil")
+	}
+	// Check the actual peer too: a transport may have resolved a default address.
+	peer := pcscfIPFromAddr(accessIMS.SIP.RemoteAddr())
+	if _, err := c.pcscfRetry.available([]net.IP{peer}, time.Now()); err != nil {
+		return errors.Join(err, accessIMS.SIP.Close())
 	}
 	if setup.imsCfg.AccessNetworkInfo == "" && accessIMS.AccessNetworkInfo != "" {
 		setup.imsCfg.AccessNetworkInfo = accessIMS.AccessNetworkInfo
@@ -45,6 +52,9 @@ func (c *Client) openIMS(ctx context.Context, setup *connectSetup) error {
 	setup.ims.sip = imsSession
 
 	regConfig := c.buildRegistrationConfig(setup.imsCfg, accessIMS.Security)
+	regConfig.OnRegisterRetryAfter = func(delay time.Duration) {
+		c.pcscfRetry.deferAddress(peer, time.Now().Add(delay))
+	}
 	regConfig.OnRegistrationChange = c.notifyRegistrationChange
 	progressAttempt := setup.progressAttempt
 	regConfig.OnRegisterStage = func(stage registration.RegisterStage) {
@@ -80,7 +90,7 @@ func (c *Client) openIMS(ctx context.Context, setup *connectSetup) error {
 		return err
 	}
 	c.connectionStage(setup.progressAttempt, stageIMSStarting)
-	if err := reg.Subscribe(ctx); err != nil {
+	if err := c.subscribeRegistration(ctx, reg, peer); err != nil {
 		return err
 	}
 
@@ -118,6 +128,31 @@ func (c *Client) openIMS(ctx context.Context, setup *connectSetup) error {
 	}
 	setup.ims.voice = voice
 	return nil
+}
+
+// TS 24.229 §5.1.2.2 defers a rejected initial reg-event SUBSCRIBE even
+// when the subscriber has since registered through another P-CSCF.
+func (c *Client) subscribeRegistration(ctx context.Context, reg *registration.Registrar, peer net.IP) error {
+	c.state.mu.Lock()
+	until := c.state.initialSubscribeAfter
+	c.state.mu.Unlock()
+	if time.Now().Before(until) {
+		return &retryDeadline{operation: "initial reg-event SUBSCRIBE", until: until}
+	}
+
+	err := reg.Subscribe(ctx)
+	if delay, ok := registration.RetryAfterDelay(err); ok {
+		until = time.Now().Add(delay)
+		c.state.mu.Lock()
+		if until.After(c.state.initialSubscribeAfter) {
+			c.state.initialSubscribeAfter = until
+		}
+		c.state.mu.Unlock()
+		if pcscfFailoverRequired(err, c.cfg.IMS.SIPTimers.TF) {
+			c.pcscfRetry.deferAddress(peer, until)
+		}
+	}
+	return err
 }
 
 func pcscfCandidateIPs(info swutunnel.Info) []net.IP {

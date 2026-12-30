@@ -111,11 +111,15 @@ func (s *Registrar) HandleRequest(ctx context.Context, req session.Request) (boo
 			return true, s.writeUnsupportedRegInfoMediaType(ctx, req)
 		}
 	}
-	pending, pendingAccepted := s.preparePendingSubscriptionNotify(req.Message)
-	if status, reason := s.recordNotifyCSeq(req.Message); status != 0 {
+	// Some peers omit Subscription-State. Process their reginfo without
+	// changing the subscription lifetime in that case.
+	var state subscriptionStateHeader
+	_ = state.UnmarshalText([]byte(req.Message.Header("Subscription-State")))
+	pending, pendingAccepted := s.preparePendingSubscriptionNotify(req.Message, state)
+	if status, reason := s.applyNotifyDialog(req.Message, state); status != 0 {
 		return true, s.sess.WriteStatus(ctx, req, status, reason)
 	}
-	subscriptionTerminated := s.applySubscriptionStateFromNotify(req.Message)
+	subscriptionTerminated := state.terminated()
 	notifyErr := s.applyRegInfoNotify(req.Message)
 	networkDeregistered := errors.Is(notifyErr, errNetworkDeregistered)
 	if networkDeregistered {

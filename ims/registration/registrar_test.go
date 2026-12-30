@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/damonto/ims-go/ims/pidf"
@@ -2514,6 +2515,26 @@ func TestRegisterSynchronizationFailureSendsAUTSAndContinues(t *testing.T) {
 	}
 }
 
+func TestRegisterSynchronizationFailureRetryAfter(t *testing.T) {
+	transport := newTCPTransport(5062, 5060)
+	svc := newTestService(t, Config{}, transport, &sequenceAKACard{
+		results: []usim.AKAResult{{AUTS: make([]byte, 14)}},
+	})
+	transport.onWrite = func(data []byte) {
+		req := mustParseMessage(t, data)
+		if countWrites(transport) == 1 {
+			transport.queue(newUnauthorizedRegisterResponse(req, testNonce, 4062))
+			return
+		}
+		transport.queue(newResponse(req, 503, "Service Unavailable", sip.Header{Name: "Retry-After", Value: "120"}))
+	}
+
+	err := svc.Register(t.Context())
+	if delay, ok := RetryAfterDelay(err); !ok || delay != 120*time.Second || InitialRegistrationRequired(err) {
+		t.Fatalf("Register() = %v, delay %v, want 120s without initial registration", err, delay)
+	}
+}
+
 func TestBuildRegisterViaIncludesRFC6223Keep(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -3150,6 +3171,150 @@ func TestRefreshRequiresInitialRegistrationOnRestartStatus(t *testing.T) {
 			}
 			if got := countWrites(transport); got != 3 {
 				t.Fatalf("write count = %d, want one refresh attempt after registration", got)
+			}
+		})
+	}
+}
+
+func TestMaintainShortRegisterRetryAfter(t *testing.T) {
+	tests := []struct {
+		name, expires string
+		cancel        bool
+		wantRefreshes int
+		wantElapsed   time.Duration
+	}{
+		{"subscription valid", "60", false, 2, 10 * time.Second},
+		{"subscription expires during wait", "5", false, 1, 10 * time.Second},
+		{"subscription already expired", "0", false, 1, 10 * time.Second},
+		{"unknown subscription lifetime", "", false, 1, 0},
+		{"stop while waiting", "60", true, 1, time.Second},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				transport := newTCPTransport(5062, 5060)
+				svc := newTestService(t, Config{}, transport, stubCard{})
+				defer svc.sess.Close()
+				defer svc.Close()
+				registerService(t, svc, transport)
+				var refreshes int
+				transport.onWrite = func(data []byte) {
+					req := mustParseMessage(t, data)
+					resp := newResponse(req, 200, "OK")
+					if req.Method() == "SUBSCRIBE" {
+						if tt.expires != "" {
+							resp.Headers.Add("Expires", tt.expires)
+						}
+					} else {
+						refreshes++
+						if refreshes == 1 {
+							resp = newResponse(req, 503, "Service Unavailable", sip.Header{Name: "Retry-After", Value: "10"})
+						}
+					}
+					transport.queue(resp)
+				}
+				if err := svc.Subscribe(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if tt.cancel {
+					timer := time.AfterFunc(time.Second, cancel)
+					defer timer.Stop()
+				}
+				start := time.Now()
+				err := svc.maintainRegistration(ctx)
+				if elapsed := time.Since(start); elapsed != tt.wantElapsed || refreshes != tt.wantRefreshes {
+					t.Fatalf("elapsed=%v refreshes=%d err=%v", elapsed, refreshes, err)
+				}
+				switch {
+				case tt.cancel:
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("want cancellation, got %v", err)
+					}
+				case tt.expires == "5" || tt.expires == "0":
+					if !InitialRegistrationRequired(err) {
+						t.Fatalf("want initial registration, got %v", err)
+					}
+					if _, ok := RetryAfterDelay(err); ok {
+						t.Fatal("elapsed Retry-After returned again")
+					}
+				case tt.expires == "":
+					if delay, ok := RetryAfterDelay(err); !ok || delay != 10*time.Second {
+						t.Fatalf("missing delay: %v", err)
+					}
+				default:
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestRefreshRetryAfter(t *testing.T) {
+	transport := newTCPTransport(5062, 5060)
+	svc := newTestService(t, Config{}, transport, stubCard{})
+	registerService(t, svc, transport)
+	transport.onWrite = func(data []byte) {
+		req := mustParseMessage(t, data)
+		transport.queue(newResponse(req, 503, "Service Unavailable", sip.Header{Name: "Retry-After", Value: "10"}))
+	}
+
+	err := svc.Refresh(t.Context())
+	if delay, ok := RetryAfterDelay(err); !ok || delay != 10*time.Second || InitialRegistrationRequired(err) {
+		t.Fatalf("Refresh() = %v, delay %v, want 10s without initial registration", err, delay)
+	}
+	if resp, ok := errors.AsType[*sip.ResponseError](err); !ok || resp.StatusCode != 503 {
+		t.Fatalf("Refresh() = %v, want SIP 503", err)
+	}
+}
+
+func TestRefreshSynchronizationFailureResponse(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		status   int
+		initial  bool
+		reselect bool
+	}{
+		{"use proxy", 305, false, true},
+		{"forbidden", 403, true, false},
+		{"service unavailable", 503, false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			transport := newTCPTransport(5062, 5060)
+			card := &sequenceAKACard{}
+			svc := newTestService(t, Config{}, transport, card)
+			closeRegistrarAfterTest(t, svc)
+			registerService(t, svc, transport)
+			card.results = []usim.AKAResult{{AUTS: make([]byte, 14)}}
+			transport.onWrite = func(data []byte) {
+				req := mustParseMessage(t, data)
+				switch countWrites(transport) {
+				case 3:
+					transport.queue(newUnauthorizedRegisterResponse(req, testNonce, 4600))
+				case 4:
+					if !strings.Contains(req.Header("Authorization"), "auts=") {
+						t.Fatal("expected an AUTS REGISTER")
+					}
+					transport.queue(newResponse(req, tt.status, tt.name, sip.Header{Name: "Retry-After", Value: "10"}))
+				default:
+					t.Fatal("unexpected REGISTER after AUTS response")
+				}
+			}
+			err := svc.Refresh(t.Context())
+			if resp, ok := errors.AsType[*sip.ResponseError](err); !ok || resp.StatusCode != tt.status {
+				t.Fatalf("Refresh() = %v, want SIP %d", err, tt.status)
+			}
+			if delay, ok := RetryAfterDelay(err); !ok || delay != 10*time.Second {
+				t.Errorf("RetryAfterDelay() = %v, %v, want 10s, true", delay, ok)
+			}
+			if got := InitialRegistrationRequired(err); got != tt.initial {
+				t.Errorf("InitialRegistrationRequired() = %v, want %v", got, tt.initial)
+			}
+			if got := PCSCFReselectionRequired(err); got != tt.reselect {
+				t.Errorf("PCSCFReselectionRequired() = %v, want %v", got, tt.reselect)
 			}
 		})
 	}
@@ -3902,7 +4067,7 @@ func TestMaintainRefreshesOnInterval(t *testing.T) {
 func TestMaintainRefreshesRegistrationEventSubscription(t *testing.T) {
 	transport := newUDPTransport(5062, 5060)
 	svc := newTestService(t, Config{}, transport, stubCard{})
-	svc.setSubscribeExpires(2 * time.Second)
+	svc.subscribeExpires = 2 * time.Second
 
 	refreshed := make(chan struct{}, 1)
 	transport.onWrite = func(data []byte) {
@@ -3934,7 +4099,7 @@ func TestMaintainRefreshesRegistrationEventSubscription(t *testing.T) {
 func TestMaintainIgnoresRegistrationEventSubscriptionRefreshError(t *testing.T) {
 	transport := newUDPTransport(5062, 5060)
 	svc := newTestService(t, Config{}, transport, stubCard{})
-	svc.setSubscribeExpires(2 * time.Second)
+	svc.subscribeExpires = 2 * time.Second
 
 	attempted := make(chan struct{}, 1)
 	transport.onWrite = func(data []byte) {
@@ -4537,6 +4702,62 @@ func TestSubscribeRefreshUsesEstablishedDialog(t *testing.T) {
 	}
 }
 
+func TestSubscribeRefreshReceivesNotifyBeforeResponse(t *testing.T) {
+	for _, state := range []string{"active;expires=5", "terminated;reason=timeout"} {
+		t.Run(state, func(t *testing.T) {
+			transport := newTCPTransport(5062, 5060)
+			svc := newTestService(t, Config{}, transport, stubCard{})
+			closeRegistrarAfterTest(t, svc)
+			const route = "<sip:notify-proxy.example.com;lr>"
+			const target = "sip:notifier.example.com"
+			transport.onWrite = func(data []byte) {
+				req := mustParseMessage(t, data)
+				if req.Method() != "SUBSCRIBE" {
+					return
+				}
+				if sip.HeaderTag(req.Header("To")) != "" {
+					notify := sip.NewRequest("NOTIFY", sip.AddressURI(req.Header("Contact")))
+					notify.Headers = sip.Headers{
+						{Name: "Via", Value: "SIP/2.0/TCP 127.0.0.1:5060;branch=z9hG4bK-notify"},
+						{Name: "From", Value: req.Header("To")},
+						{Name: "To", Value: req.Header("From")},
+						{Name: "Call-ID", Value: req.Header("Call-ID")},
+						{Name: "CSeq", Value: "1 NOTIFY"},
+						{Name: "Contact", Value: "<" + target + ">"},
+						{Name: "Record-Route", Value: route},
+						{Name: "Event", Value: regEventPackage},
+						{Name: "Subscription-State", Value: state},
+					}
+					transport.queue(notify)
+				}
+				transport.queue(newResponse(req, 200, "OK", sip.Header{Name: "Expires", Value: "120"}))
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			if err := svc.Subscribe(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.Subscribe(ctx); err != nil {
+				t.Fatal(err)
+			}
+			dialog := svc.currentSubscription()
+			if state == "terminated;reason=timeout" {
+				if dialog.active {
+					t.Fatal("refresh response restored terminated subscription")
+				}
+				return
+			}
+			if got := svc.currentSubscribeExpires(); got != 5*time.Second {
+				t.Fatalf("subscription lifetime = %s, want 5s from NOTIFY", got)
+			}
+			next := svc.buildSubscribeWithDialog(dialog)
+			if sip.RequestURI(next) != target || !slices.Equal(next.HeaderList("Route"), []string{route}) {
+				t.Fatalf("next refresh target = %q, route = %v", sip.RequestURI(next), next.HeaderList("Route"))
+			}
+		})
+	}
+}
+
 func TestSubscribeRefreshUsesDialogCSeqAndEmptyRouteSet(t *testing.T) {
 	transport := newTCPTransport(5062, 5060)
 	svc := newTestService(t, Config{}, transport, stubCard{})
@@ -4859,16 +5080,27 @@ func TestNotifyStaleRemoteCSeqGets500(t *testing.T) {
 		return notify
 	}
 
-	transport.onWrite = nil
 	if _, err := svc.HandleRequest(t.Context(), session.Request{Message: buildNotify("2"), Transport: transport}); err != nil {
 		t.Fatalf("HandleRequest() first error = %v", err)
 	}
-	if _, err := svc.HandleRequest(t.Context(), session.Request{Message: buildNotify("1"), Transport: transport}); err != nil {
+	if got := lastWrite(t, transport).StatusCode(); got != 200 {
+		t.Fatalf("initial NOTIFY status = %d, want 200", got)
+	}
+	if err := svc.Subscribe(t.Context()); err != nil {
+		t.Fatalf("Subscribe(refresh) error = %v", err)
+	}
+	expiresAt := svc.subscriptionExpiration()
+	stale := buildNotify("1")
+	stale.Headers.Set("Subscription-State", "active;expires=0")
+	if _, err := svc.HandleRequest(t.Context(), session.Request{Message: stale, Transport: transport}); err != nil {
 		t.Fatalf("HandleRequest() second error = %v", err)
 	}
 	resp := lastWrite(t, transport)
 	if got := resp.StatusCode(); got != 500 {
 		t.Fatalf("status = %d, want 500", got)
+	}
+	if got := svc.subscriptionExpiration(); got != expiresAt {
+		t.Fatalf("stale NOTIFY changed expiry from %v to %v", expiresAt, got)
 	}
 	if !svc.currentSubscription().active {
 		t.Fatal("subscription active = false, want stale NOTIFY ignored")
