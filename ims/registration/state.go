@@ -485,6 +485,7 @@ func (s *Registrar) resetRegistrationState() {
 	s.lastRegisterCallID = ""
 	s.lastRegisterCSeq = 0
 	s.subscribeExpires = 0
+	s.subscriptionExpiresAt = time.Time{}
 	s.subscribeUnsupported = false
 	s.subscription = subscriptionDialog{}
 	s.regInfoVersion = 0

@@ -265,20 +265,28 @@ func (i PDNInfo) PCSCFCandidateCount() int {
 // WithNextPCSCF returns a copy with the current P-CSCF removed, making the next
 // usable address the preferred candidate. The receiver is not modified.
 func (i PDNInfo) WithNextPCSCF() (PDNInfo, bool) {
+	return i.WithNextPCSCFAfter(i.DefaultPCSCFIP())
+}
+
+// WithNextPCSCFAfter removes the peer actually attempted. Temporarily
+// unavailable addresses may have been skipped when choosing that peer.
+func (i PDNInfo) WithNextPCSCFAfter(peer net.IP) (PDNInfo, bool) {
 	candidates := i.pcscfCandidateIPs()
-	current, ok := i.RouteToPCSCF()
-	if !ok || i.PCSCFCandidateCount() < 2 {
+	currentIndex := slices.IndexFunc(candidates, peer.Equal)
+	if currentIndex < 0 {
 		return i, false
 	}
-	currentIndex := slices.IndexFunc(candidates, current.RemoteIP.Equal)
 	remaining := make([]net.IP, 0, len(candidates)-1)
 	for offset := 1; offset < len(candidates); offset++ {
 		next := (currentIndex + offset) % len(candidates)
 		remaining = append(remaining, candidates[next])
 	}
-	i.PCSCFIPs = cloneIPs(remaining)
-	_, ok = i.RouteToPCSCF()
-	return i, ok
+	next := i
+	next.PCSCFIPs = cloneIPs(remaining)
+	if _, ok := next.RouteToPCSCF(); ok {
+		return next, true
+	}
+	return i, false
 }
 
 // PCSCFAddresses returns the configured or modem-provided P-CSCF addresses.

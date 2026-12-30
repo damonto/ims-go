@@ -201,10 +201,11 @@ func (s *Registrar) currentSubscribeExpires() time.Duration {
 }
 
 func (s *Registrar) setSubscribeExpires(expires time.Duration) {
-	if expires <= 0 {
+	if expires < 0 {
 		return
 	}
 	s.mu.Lock()
+	s.subscriptionExpiresAt = time.Now().Add(expires)
 	s.subscribeExpires = expires
 	s.mu.Unlock()
 }
@@ -236,6 +237,7 @@ func (s *Registrar) currentSubscription() subscriptionDialog {
 func (s *Registrar) resetSubscription() {
 	s.mu.Lock()
 	s.subscription = subscriptionDialog{}
+	s.subscriptionExpiresAt = time.Time{}
 	s.mu.Unlock()
 }
 
@@ -357,11 +359,9 @@ func refreshIntervalFor(expires time.Duration) time.Duration {
 }
 
 func (s *Registrar) applySubscribeExpires(msg sip.Message) {
-	expires, ok := parsePositiveSeconds(msg.Header("Expires"))
-	if !ok {
-		return
+	if expires, ok := subscriptionLifetime(msg.Header("Expires")); ok {
+		s.setSubscribeExpires(expires)
 	}
-	s.setSubscribeExpires(expires)
 }
 
 func (s *Registrar) notifyMatchesSubscription(msg sip.Message) bool {
@@ -470,7 +470,7 @@ func (s *Registrar) applySubscriptionStateFromNotify(msg sip.Message) bool {
 	if err := subscription.UnmarshalText([]byte(msg.Header("Subscription-State"))); err != nil {
 		return false
 	}
-	if subscription.expires > 0 {
+	if subscription.hasExpires {
 		s.setSubscribeExpires(subscription.expires)
 	}
 	return strings.EqualFold(subscription.state, subscriptionStateTerminated)
@@ -505,9 +505,17 @@ func (s *Registrar) applyRegInfoNotify(msg sip.Message) error {
 
 const subscriptionStateTerminated = "terminated"
 
+func subscriptionLifetime(value string) (time.Duration, bool) {
+	if strings.TrimSpace(value) == "0" {
+		return 0, true
+	}
+	return parsePositiveSeconds(value)
+}
+
 type subscriptionStateHeader struct {
-	state   string
-	expires time.Duration
+	hasExpires bool
+	state      string
+	expires    time.Duration
 }
 
 func (h *subscriptionStateHeader) UnmarshalText(text []byte) error {
@@ -516,8 +524,8 @@ func (h *subscriptionStateHeader) UnmarshalText(text []byte) error {
 	if state == "" {
 		return errors.New("parsing Subscription-State: state is empty")
 	}
-	expires, _ := parsePositiveSeconds(sip.HeaderParam(params, "expires"))
-	*h = subscriptionStateHeader{state: state, expires: expires}
+	expires, ok := subscriptionLifetime(sip.HeaderParam(params, "expires"))
+	*h = subscriptionStateHeader{state: state, expires: expires, hasExpires: ok}
 	return nil
 }
 

@@ -44,6 +44,7 @@ type pcscfReselectingAccess interface {
 }
 
 type accessIMSConfig struct {
+	pcscfRetry    *pcscfRetryState
 	Transport     string
 	SIPServerPort int
 }

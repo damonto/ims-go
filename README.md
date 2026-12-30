@@ -44,6 +44,11 @@ The client opens a session on connect and releases it on disconnect.
 and `Client.Close` to disconnect and release the reader. See the
 [Go API reference](https://pkg.go.dev/github.com/damonto/ims-go).
 
+The client remembers REGISTER `Retry-After` deadlines per P-CSCF address
+across reconnects for its lifetime. During registration refresh, a 503 with
+a positive delay at or below SIP Timer F can be retried on the same flow
+when the registration-event subscription is still valid after the wait.
+
 Service availability depends on carrier provisioning and hardware. Voice
 applications provide their own audio capture and playback.
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"time"
 
 	imssession "github.com/damonto/ims-go/ims/session"
 	imsvoice "github.com/damonto/ims-go/ims/voice"
@@ -43,7 +44,10 @@ func (a *voWiFiAccess) OpenIMS(ctx context.Context, cfg accessIMSConfig) (imsAcc
 	a.mu.Lock()
 	info := a.info
 	a.mu.Unlock()
-	pcscfIPs := pcscfCandidateIPs(info)
+	pcscfIPs, err := cfg.pcscfRetry.available(pcscfCandidateIPs(info), time.Now())
+	if err != nil {
+		return imsAccess{}, err
+	}
 	associations := ipsectransport.NewSecurityAssociations()
 	transport, selectedPCSCF, err := a.openSIPTransport(ctx, cfg, pcscfIPs)
 	if err != nil {

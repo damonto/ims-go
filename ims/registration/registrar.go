@@ -70,6 +70,9 @@ type Config struct {
 	OnRegistrationChange func()
 	// OnRegisterStage observes initial registration synchronously and must return promptly.
 	OnRegisterStage func(RegisterStage)
+	// OnRegisterRetryAfter reports a network delay on a failed REGISTER for this
+	// registrar's peer. It runs synchronously and must return promptly.
+	OnRegisterRetryAfter func(time.Duration)
 
 	DialSecureTCP   func(ctx context.Context, cfg session.SecureTCPConfig) (session.Transport, error)
 	DialSecureUDP   func(ctx context.Context, cfg session.SecureUDPConfig) (session.Transport, error)
@@ -152,13 +155,14 @@ type Registrar struct {
 	lastRegisterCallID  string
 	lastRegisterCSeq    int64
 
-	subscribeExpires     time.Duration
-	subscribeUnsupported bool
-	subscription         subscriptionDialog
-	pendingSubscription  *pendingSubscription
-	regInfoVersion       int
-	regInfoVersionSet    bool
-	regInfoRegistrations map[string]regInfoRegistrationEntry
+	subscribeExpires      time.Duration
+	subscriptionExpiresAt time.Time
+	subscribeUnsupported  bool
+	subscription          subscriptionDialog
+	pendingSubscription   *pendingSubscription
+	regInfoVersion        int
+	regInfoVersionSet     bool
+	regInfoRegistrations  map[string]regInfoRegistrationEntry
 
 	registrationEvents          chan error
 	subscribeRefreshRequests    chan struct{}

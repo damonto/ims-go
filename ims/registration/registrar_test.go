@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/damonto/ims-go/ims/pidf"
@@ -3171,6 +3172,83 @@ func TestRefreshRequiresInitialRegistrationOnRestartStatus(t *testing.T) {
 			if got := countWrites(transport); got != 3 {
 				t.Fatalf("write count = %d, want one refresh attempt after registration", got)
 			}
+		})
+	}
+}
+
+func TestMaintainShortRegisterRetryAfter(t *testing.T) {
+	tests := []struct {
+		name, expires string
+		cancel        bool
+		wantRefreshes int
+		wantElapsed   time.Duration
+	}{
+		{"subscription valid", "60", false, 2, 10 * time.Second},
+		{"subscription expires during wait", "5", false, 1, 10 * time.Second},
+		{"subscription already expired", "0", false, 1, 10 * time.Second},
+		{"unknown subscription lifetime", "", false, 1, 0},
+		{"stop while waiting", "60", true, 1, time.Second},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				transport := newTCPTransport(5062, 5060)
+				svc := newTestService(t, Config{}, transport, stubCard{})
+				defer svc.sess.Close()
+				defer svc.Close()
+				registerService(t, svc, transport)
+				var refreshes int
+				transport.onWrite = func(data []byte) {
+					req := mustParseMessage(t, data)
+					resp := newResponse(req, 200, "OK")
+					if req.Method() == "SUBSCRIBE" {
+						if tt.expires != "" {
+							resp.Headers.Add("Expires", tt.expires)
+						}
+					} else {
+						refreshes++
+						if refreshes == 1 {
+							resp = newResponse(req, 503, "Service Unavailable", sip.Header{Name: "Retry-After", Value: "10"})
+						}
+					}
+					transport.queue(resp)
+				}
+				if err := svc.Subscribe(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if tt.cancel {
+					timer := time.AfterFunc(time.Second, cancel)
+					defer timer.Stop()
+				}
+				start := time.Now()
+				err := svc.maintainRegistration(ctx)
+				if elapsed := time.Since(start); elapsed != tt.wantElapsed || refreshes != tt.wantRefreshes {
+					t.Fatalf("elapsed=%v refreshes=%d err=%v", elapsed, refreshes, err)
+				}
+				switch {
+				case tt.cancel:
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("want cancellation, got %v", err)
+					}
+				case tt.expires == "5" || tt.expires == "0":
+					if !InitialRegistrationRequired(err) {
+						t.Fatalf("want initial registration, got %v", err)
+					}
+					if _, ok := RetryAfterDelay(err); ok {
+						t.Fatal("elapsed Retry-After returned again")
+					}
+				case tt.expires == "":
+					if delay, ok := RetryAfterDelay(err); !ok || delay != 10*time.Second {
+						t.Fatalf("missing delay: %v", err)
+					}
+				default:
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+			})
 		})
 	}
 }

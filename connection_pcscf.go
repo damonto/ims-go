@@ -5,12 +5,73 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/damonto/ims-go/ims/registration"
 	imssession "github.com/damonto/ims-go/ims/session"
 	swutunnel "github.com/damonto/ims-go/swu/tunnel"
 )
+
+// A Client has one subscriber and access configuration. Keep Retry-After
+// deadlines across access sessions (TS 24.229 §§5.1.1.2.1, 5.1.1.4.1).
+type pcscfRetryState struct {
+	mu    sync.Mutex
+	until map[string]time.Time
+}
+
+func (s *pcscfRetryState) deferAddress(ip net.IP, until time.Time) {
+	if len(ip) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.until == nil {
+		s.until = make(map[string]time.Time)
+	}
+	key := ip.String()
+	if until.After(s.until[key]) {
+		s.until[key] = until
+	}
+}
+
+type pcscfUnavailable struct{ until time.Time }
+
+func (e *pcscfUnavailable) Error() string {
+	return "all P-CSCF addresses unavailable until " + e.until.Format(time.RFC3339Nano)
+}
+
+// available preserves discovery order and, if all candidates are blocked,
+// reports when the first can be used again.
+func (s *pcscfRetryState) available(ips []net.IP, now time.Time) ([]net.IP, error) {
+	if s == nil {
+		return ips, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key, until := range s.until {
+		if !now.Before(until) {
+			delete(s.until, key)
+		}
+	}
+	if len(s.until) == 0 || len(ips) == 0 {
+		return ips, nil
+	}
+	allowed := make([]net.IP, 0, len(ips))
+	var earliest time.Time
+	for _, ip := range ips {
+		until, blocked := s.until[ip.String()]
+		if !blocked {
+			allowed = append(allowed, ip)
+		} else if earliest.IsZero() || until.Before(earliest) {
+			earliest = until
+		}
+	}
+	if len(allowed) == 0 {
+		return nil, &pcscfUnavailable{until: earliest}
+	}
+	return allowed, nil
+}
 
 func (c *Client) openIMSWithPCSCFFailover(ctx context.Context, setup *connectSetup) error {
 	reselector, ok := setup.access.(pcscfReselectingAccess)

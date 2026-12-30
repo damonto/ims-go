@@ -96,6 +96,14 @@ func RetryAfterDelay(err error) (time.Duration, bool) {
 	return recovery.delay, true
 }
 
+func (s *Registrar) reportRegisterRetryAfter(err error) {
+	if s.cfg.OnRegisterRetryAfter != nil {
+		if delay, ok := RetryAfterDelay(err); ok {
+			s.cfg.OnRegisterRetryAfter(delay)
+		}
+	}
+}
+
 func InitialRegistrationRequired(err error) bool {
 	_, ok := errors.AsType[*initialRegistrationRequired](err)
 	return ok

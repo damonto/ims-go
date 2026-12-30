@@ -187,6 +187,7 @@ func (s *Registrar) reauthenticateRefresh(ctx context.Context, challengeResp sip
 func (s *Registrar) Refresh(ctx context.Context) (retErr error) {
 	defer func() {
 		if retErr != nil {
+			s.reportRegisterRetryAfter(retErr)
 			retErr = fmt.Errorf("refreshing IMS registration: %w", retErr)
 		}
 	}()
@@ -260,6 +261,45 @@ func hasJoinedErrors(err error) bool {
 	return ok
 }
 
+func (s *Registrar) subscriptionExpiration() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.subscription.active {
+		return time.Time{}
+	}
+	return s.subscriptionExpiresAt
+}
+
+// TS 24.229 §5.1.1.4.1 allows the UE to retain the flow for a short 503
+// and reregister after Retry-After if the reg-event subscription is still valid.
+func (s *Registrar) maintainRegistration(ctx context.Context) error {
+	for {
+		err := s.Refresh(ctx)
+		response, recovery := firstResponseRecovery(err)
+		if recovery == nil || response.StatusCode != sipStatusServiceUnavailable ||
+			recovery.delay <= 0 || recovery.delay > s.sess.TransactionTimers().TF ||
+			hasJoinedErrors(err) || s.subscriptionExpiration().IsZero() {
+			return err
+		}
+		timer := time.NewTimer(recovery.delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-s.registrationMaintenanceStop:
+			timer.Stop()
+			return errRegistrationStopped
+		case err := <-s.registrationEvents:
+			timer.Stop()
+			return err
+		case <-timer.C:
+		}
+		if !time.Now().Before(s.subscriptionExpiration()) {
+			return initialRegistrationRequiredAfterError(errors.New("registration event subscription expired during Retry-After"))
+		}
+	}
+}
+
 func (s *Registrar) Maintain(ctx context.Context) error {
 	registerTimer := time.NewTimer(s.refreshInterval())
 	defer registerTimer.Stop()
@@ -294,7 +334,7 @@ func (s *Registrar) Maintain(ctx context.Context) error {
 			s.refreshSubscription(ctx)
 			resetTimer(subscribeTimer, s.subscribeRefreshInterval())
 		case <-registerTimerC:
-			if err := s.Refresh(ctx); err != nil {
+			if err := s.maintainRegistration(ctx); err != nil {
 				if hasJoinedErrors(err) {
 					return err
 				}
