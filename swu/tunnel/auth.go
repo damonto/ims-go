@@ -54,6 +54,7 @@ type akaAuthFlow struct {
 	akaPrimeKDFOffer                 []uint16
 
 	akaAuthenticated         bool
+	requestedIdentityType    byte
 	protectedSuccessExpected bool
 	protectedSuccessReceived bool
 	ipmsIndication           bool

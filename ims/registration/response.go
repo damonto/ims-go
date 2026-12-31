@@ -57,14 +57,14 @@ func statusClass(status int) int {
 }
 
 // InitialRegistrationRetryAfter returns the Retry-After delay carried by an
-// initial registration error. The caller owns scheduling; registration only
-// reports the protocol constraint.
+// initial registration error or the remaining probation period from reginfo.
 func InitialRegistrationRetryAfter(err error) (time.Duration, bool) {
 	initial, ok := errors.AsType[*initialRegistrationRequired](err)
-	if !ok || initial.retryAfter <= 0 {
+	if !ok {
 		return 0, false
 	}
-	return initial.retryAfter, true
+	delay := max(initial.retryAfter, time.Until(initial.retryAt))
+	return delay, delay > 0
 }
 
 // responseRecovery keeps the instructions from a failed response with that
@@ -101,9 +101,13 @@ func registerResponseError(resp sip.Message) error {
 	return err
 }
 
-// RetryAfterDelay reports the positive Retry-After for the first SIP response in err.
+// RetryAfterDelay reports the positive Retry-After for the first SIP response
+// in err, or the remaining reginfo probation period when there is no response.
 func RetryAfterDelay(err error) (time.Duration, bool) {
-	_, recovery := firstResponseRecovery(err)
+	response, recovery := firstResponseRecovery(err)
+	if response == nil {
+		return InitialRegistrationRetryAfter(err)
+	}
 	if recovery == nil || recovery.delay <= 0 {
 		return 0, false
 	}

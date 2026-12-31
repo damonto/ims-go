@@ -31,20 +31,10 @@ func (c *Call) handleSessionRefresh(ctx context.Context, req session.Request) er
 	if minSE, tooSmall := incomingSessionTimerTooSmall(req.Message, c.endpoint.cfg); tooSmall {
 		return c.endpoint.writeSessionIntervalTooSmall(ctx, req, minSE)
 	}
-	answer, media, hold, ok, err := c.sessionRefreshAnswer(req.Message)
+	answer, media, err := c.applySessionRefresh(ctx, req.Message)
 	if err != nil {
 		body, _ := sdpBody(req.Message)
 		return c.endpoint.writeSDPFailure(ctx, req, body, err)
-	}
-	if ok {
-		c.mu.Lock()
-		c.media = media
-		c.mu.Unlock()
-		if err := c.openMedia(ctx); err != nil {
-			return c.endpoint.writeStatus(ctx, req, sipStatusNotAcceptableHere, "Not Acceptable Here")
-		}
-		c.restartMediaInactivityWatch()
-		c.setHoldState(hold, callActionRemoteSessionModification)
 	}
 	resp := c.buildSessionRefreshOK(req.Message)
 	if len(answer) != 0 {
@@ -100,20 +90,10 @@ func (c *Call) handleReINVITE(ctx context.Context, req session.Request) error {
 	if minSE, tooSmall := incomingSessionTimerTooSmall(req.Message, c.endpoint.cfg); tooSmall {
 		return c.endpoint.writeSessionIntervalTooSmall(ctx, req, minSE)
 	}
-	answer, media, hold, ok, err := c.sessionRefreshAnswer(req.Message)
+	answer, _, err := c.applySessionRefresh(ctx, req.Message)
 	if err != nil {
 		body, _ := sdpBody(req.Message)
 		return c.endpoint.writeSDPFailure(ctx, req, body, err)
-	}
-	if ok {
-		c.mu.Lock()
-		c.media = media
-		c.mu.Unlock()
-		if err := c.openMedia(ctx); err != nil {
-			return c.endpoint.writeStatus(ctx, req, sipStatusNotAcceptableHere, "Not Acceptable Here")
-		}
-		c.restartMediaInactivityWatch()
-		c.setHoldState(hold, callActionRemoteSessionModification)
 	}
 	resp := c.buildSessionRefreshOK(req.Message)
 	if len(answer) != 0 {
@@ -207,14 +187,9 @@ func (c *Call) refreshSession() {
 		c.refreshGlareRetried = false
 		c.mu.Unlock()
 		if req.Method() == "INVITE" {
-			if err := c.acknowledgeSessionRefreshINVITE(ctx, resp); err != nil {
-				c.endpoint.emitError(err)
-				c.terminateAfterSessionRefreshFailure()
-				return
-			}
 			c.updateRemoteTargetFromResponse(resp)
-			if err := c.applySessionRefreshINVITEAnswer(resp); err != nil {
-				c.endpoint.emitError(err)
+			if err := c.applyMediaReINVITEAnswer(ctx, req.Body, resp); err != nil {
+				c.endpoint.emitError(fmt.Errorf("refreshing session timer: %w", err))
 				c.terminateAfterSessionRefreshFailure()
 				return
 			}
@@ -275,12 +250,30 @@ func (c *Call) retrySessionRefreshAfterGlare() {
 func (c *Call) exchangeSessionRefresh(ctx context.Context, req sip.Message) (sip.Message, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.endpoint.timers.TF+c.endpoint.timers.T1)
 	defer cancel()
-	resp, err := c.endpoint.sess.Exchange(ctx, req)
+	var opts session.ExchangeOptions
+	var ack sip.Message
+	if req.Method() == "INVITE" {
+		c.mu.Lock()
+		snap := c.dialogSnapshot()
+		c.mu.Unlock()
+		opts.OnInviteAccepted = func(resp sip.Message) {
+			ack = snap.buildACKForSessionRefreshINVITE(resp)
+			c.endpoint.rememberInviteACK(resp, ack)
+		}
+	}
+	resp, err := c.endpoint.sess.ExchangeWithOptions(ctx, req, opts)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return sip.Message{}, err
 		}
 		return sip.Message{}, fmt.Errorf("sending %s session refresh: %w", req.Method(), err)
+	}
+	if ack.StartLine != "" {
+		ackCtx, stop := context.WithTimeout(ctx, callReleaseTimeout)
+		defer stop()
+		if err := c.endpoint.sess.Send(ackCtx, ack); err != nil {
+			return sip.Message{}, fmt.Errorf("acknowledging session refresh re-INVITE: %w", err)
+		}
 	}
 	return resp, nil
 }
@@ -340,50 +333,6 @@ func (c *Call) sessionRefreshRetryRequest(req sip.Message, minSE int) sip.Messag
 	}
 	retry.Headers.Set("Session-Expires", sessionExpires.String())
 	return retry
-}
-
-func (c *Call) acknowledgeSessionRefreshINVITE(ctx context.Context, resp sip.Message) error {
-	c.mu.Lock()
-	snap := c.dialogSnapshot()
-	c.mu.Unlock()
-	ack := snap.buildACKForSessionRefreshINVITE(resp)
-	ctx, cancel := context.WithTimeout(ctx, callReleaseTimeout)
-	defer cancel()
-	if err := c.endpoint.sess.Send(ctx, ack); err != nil {
-		return fmt.Errorf("acknowledging session refresh re-INVITE: %w", err)
-	}
-	return nil
-}
-
-func (c *Call) applySessionRefreshINVITEAnswer(resp sip.Message) error {
-	body, ok := sdpBody(resp)
-	if !ok {
-		return errors.New("refreshing session timer: missing re-INVITE SDP answer")
-	}
-	var answer sdpOffer
-	if err := answer.UnmarshalText(body); err != nil {
-		return fmt.Errorf("refreshing session timer: parsing re-INVITE SDP answer: %w", err)
-	}
-	negotiated, ok := chooseCodec(answer, c.endpoint.cfg.Codecs)
-	if !ok {
-		return errors.New("refreshing session timer: no compatible re-INVITE answer codec")
-	}
-	if err := c.acceptRemotePayloadMappings(answer); err != nil {
-		return fmt.Errorf("refreshing session timer: invalid re-INVITE SDP answer: %w", err)
-	}
-	dtmf, hasDTMF := chooseTelephoneEventForClock(answer, c.endpoint.cfg.Codecs, negotiated.ClockRate)
-	c.mu.Lock()
-	current := c.media
-	c.media = negotiatedMedia(answer, negotiated, nonZeroDuration(answer.PTime, current.PTime), nonZeroDuration(answer.MaxPTime, current.MaxPTime, c.endpoint.cfg.MaxPTime), dtmf, hasDTMF)
-	c.mu.Unlock()
-
-	ctx, cancel := c.endpoint.timeoutContext(callReleaseTimeout)
-	defer cancel()
-	if err := c.openMedia(ctx); err != nil {
-		return fmt.Errorf("refreshing session timer: %w", err)
-	}
-	c.restartMediaInactivityWatch()
-	return nil
 }
 
 func (c *Call) applySessionTimerUACResponse(resp sip.Message, allowFallback bool) error {
@@ -568,17 +517,17 @@ func (c *Call) markLocalINVITEPending(method string) func() {
 	}
 }
 
-func (c *Call) sessionRefreshAnswer(msg sip.Message) ([]byte, NegotiatedMedia, CallHoldState, bool, error) {
+func (c *Call) applySessionRefresh(ctx context.Context, msg sip.Message) ([]byte, NegotiatedMedia, error) {
 	if len(msg.Body) == 0 {
-		return nil, NegotiatedMedia{}, "", false, nil
+		return nil, NegotiatedMedia{}, nil
 	}
 	body, ok := sdpBody(msg)
 	if !ok {
-		return nil, NegotiatedMedia{}, "", false, errors.New("handling re-INVITE: missing SDP offer")
+		return nil, NegotiatedMedia{}, errors.New("handling re-INVITE: missing SDP offer")
 	}
 	var offer sdpOffer
 	if err := offer.UnmarshalText(body); err != nil {
-		return nil, NegotiatedMedia{}, "", false, err
+		return nil, NegotiatedMedia{}, err
 	}
 	c.mu.Lock()
 	localPort := c.localPort
@@ -591,7 +540,7 @@ func (c *Call) sessionRefreshAnswer(msg sip.Message) ([]byte, NegotiatedMedia, C
 		localQoSStatus: qosStatusNone,
 	})
 	if err != nil {
-		return nil, NegotiatedMedia{}, "", false, err
+		return nil, NegotiatedMedia{}, err
 	}
 	if localQoSStatus := c.confirmedQoSStatus(media); localQoSStatus != qosStatusNone {
 		answer, media, err = buildSDPAnswerWithState(cfg, c.endpoint.localIP(), localPort, offer, MediaOffer{}, sdpAnswerState{
@@ -599,13 +548,24 @@ func (c *Call) sessionRefreshAnswer(msg sip.Message) ([]byte, NegotiatedMedia, C
 			localQoSStatus: localQoSStatus,
 		})
 		if err != nil {
-			return nil, NegotiatedMedia{}, "", false, err
+			return nil, NegotiatedMedia{}, err
 		}
 	}
-	if err := c.acceptRemotePayloadMappings(offer); err != nil {
-		return nil, NegotiatedMedia{}, "", false, fmt.Errorf("handling re-INVITE: %w", err)
+	c.mu.Lock()
+	err = validateRemotePayloadMappings(c.remotePayloads, offer)
+	c.mu.Unlock()
+	if err != nil {
+		return nil, NegotiatedMedia{}, fmt.Errorf("handling re-INVITE: %w", err)
 	}
-	return answer, media, setRemoteHold(currentHold, remoteHoldFromDirection(offer.Direction)), true, nil
+	if err := c.applyRemoteMedia(ctx, answer, media); err != nil {
+		return nil, NegotiatedMedia{}, err
+	}
+	c.mu.Lock()
+	c.remotePayloads = mergeRemotePayloadMappings(c.remotePayloads, offer)
+	c.mu.Unlock()
+	c.restartMediaInactivityWatch()
+	c.setHoldState(setRemoteHold(currentHold, remoteHoldFromDirection(offer.Direction)), callActionRemoteSessionModification)
+	return answer, media, nil
 }
 
 func (c *Call) updateIncomingPreconditions(msg sip.Message, media NegotiatedMedia) *incomingUPDATEFollowup {

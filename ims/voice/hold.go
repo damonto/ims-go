@@ -61,18 +61,14 @@ func (c *Call) modifyLocalHold(ctx context.Context, hold bool) error {
 		c.restoreHoldModification(previous)
 		return fmt.Errorf("%s: expected 2xx, got %w", action, sip.NewResponseError(resp))
 	}
-	if err := c.acknowledgeSessionRefreshINVITE(ctx, resp); err != nil {
-		c.restoreHoldModification(previous)
-		return err
-	}
 	c.updateRemoteTargetFromResponse(resp)
-	if err := c.applyMediaReINVITEAnswer(ctx, resp); err != nil {
-		c.restoreHoldModification(previous)
-		return fmt.Errorf("%s: %w", action, err)
+	// The 2xx was already acknowledged. An unusable answer or bearer
+	// cannot be rolled back locally while the peer uses the new SDP.
+	if err := c.applyMediaReINVITEAnswer(ctx, req.Body, resp); err != nil {
+		return fmt.Errorf("%s: %w", action, c.releaseAcknowledgedInviteFailure(err, reasonMediaBearerReleased))
 	}
 	if err := c.applySessionTimerUACResponse(resp, false); err != nil {
-		c.restoreHoldModification(previous)
-		return fmt.Errorf("%s: %w", action, err)
+		return fmt.Errorf("%s: %w", action, c.releaseAcknowledgedInviteFailure(err, reasonMediaBearerReleased))
 	}
 
 	nextHold := setLocalHold(previous.hold, hold)
@@ -261,7 +257,7 @@ func (c *Call) restoreHoldModification(previous localHoldSnapshot) {
 	c.restartMediaInactivityWatch()
 }
 
-func (c *Call) applyMediaReINVITEAnswer(ctx context.Context, resp sip.Message) error {
+func (c *Call) applyMediaReINVITEAnswer(ctx context.Context, offer []byte, resp sip.Message) error {
 	body, ok := sdpBody(resp)
 	if !ok {
 		return errors.New("missing re-INVITE SDP answer")
@@ -270,17 +266,15 @@ func (c *Call) applyMediaReINVITEAnswer(ctx context.Context, resp sip.Message) e
 	if err := answer.UnmarshalText(body); err != nil {
 		return fmt.Errorf("parsing re-INVITE SDP answer: %w", err)
 	}
-	negotiated, ok := chooseCodec(answer, c.endpoint.cfg.Codecs)
+	media, ok := negotiateSDPAnswer(offer, answer)
 	if !ok {
 		return errors.New("no compatible re-INVITE answer codec")
 	}
 	if err := c.acceptRemotePayloadMappings(answer); err != nil {
 		return fmt.Errorf("applying re-INVITE SDP answer: %w", err)
 	}
-	dtmf, hasDTMF := chooseTelephoneEventForClock(answer, c.endpoint.cfg.Codecs, negotiated.ClockRate)
 	c.mu.Lock()
-	current := c.media
-	c.media = negotiatedMedia(answer, negotiated, nonZeroDuration(answer.PTime, current.PTime), nonZeroDuration(answer.MaxPTime, current.MaxPTime, c.endpoint.cfg.MaxPTime), dtmf, hasDTMF)
+	c.media = media
 	c.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(ctx, callReleaseTimeout)

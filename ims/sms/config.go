@@ -15,6 +15,7 @@ func DefaultDeliveryReportTimeout() time.Duration {
 }
 
 func normalizeConfig(cfg Config) (Config, error) {
+	cfg.RetryPolicy = cfg.RetryPolicy.Clone()
 	cfg.ServiceCenter = strings.TrimSpace(cfg.ServiceCenter)
 	if cfg.SubmitReportTimeout < 0 {
 		return Config{}, errors.New("creating SMS endpoint: submit report timeout must be >= 0")

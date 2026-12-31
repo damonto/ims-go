@@ -18,7 +18,7 @@ func (s *Registrar) Register(ctx context.Context) (retErr error) {
 	}()
 
 	s.reportRegisterStage(StageRegistrationSlot)
-	s.logger.Info("waiting for IMS registration slot", "public_identity", s.State().PublicIdentity)
+	s.logger.Info("waiting for IMS registration slot")
 	release, err := s.beginRegistration(ctx)
 	if err != nil {
 		return err
@@ -30,7 +30,7 @@ func (s *Registrar) Register(ctx context.Context) (retErr error) {
 		release()
 	}()
 
-	s.logger.Info("registering IMS", "public_identity", s.State().PublicIdentity)
+	s.logger.Info("registering IMS")
 	challengeMsg, err := s.awaitRegisterChallenge(ctx)
 	if err != nil {
 		return err
@@ -75,7 +75,7 @@ func (s *Registrar) Register(ctx context.Context) (retErr error) {
 		return err
 	}
 	state := s.State()
-	s.logger.Info("IMS registration established", "public_identity", state.PublicIdentity, "register_expires", state.RegisterExpires, "service_routes", len(state.ServiceRoutes))
+	s.logger.Info("IMS registration established", "register_expires", state.RegisterExpires, "service_routes", len(state.ServiceRoutes))
 	return nil
 }
 

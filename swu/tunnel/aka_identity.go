@@ -4,16 +4,21 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/damonto/ims-go/eapaka"
 	usim "github.com/damonto/wwan-go/sim"
 )
 
-// Temporary identities are usable only when they can also be invalidated or
-// replaced, so reading and writing the state are one capability.
-type akaIdentityStateStorage interface {
-	AKAIdentityState() usim.AKAIdentityState
-	SetAKAIdentityState(usim.AKAIdentityState)
+// TimedAKAIdentityStorage lets a Card persist the state and its issue time
+// together across restarts. A zero or future issue time invalidates fast
+// reauthentication. Pseudonyms have a separate lifetime (RFC 4187 §4.1.1.10).
+// Implementations must copy mutable key material and protect it at rest.
+// Cards without this capability use full authentication. The issuance time
+// belongs to the card, even when a new tunnel config is used on reconnect.
+type TimedAKAIdentityStorage interface {
+	AKAIdentityStateWithTime() (usim.AKAIdentityState, time.Time)
+	SetAKAIdentityStateWithTime(usim.AKAIdentityState, time.Time)
 }
 
 type akaIdentityType uint8
@@ -62,12 +67,23 @@ func cloneAKAIdentityState(state usim.AKAIdentityState) usim.AKAIdentityState {
 	}
 }
 
-func loadAKAIdentityState(card Card) usim.AKAIdentityState {
-	storage, ok := card.(akaIdentityStateStorage)
+func loadAKAIdentityState(card Card, lifetime time.Duration) usim.AKAIdentityState {
+	storage, ok := card.(TimedAKAIdentityStorage)
 	if !ok {
 		return usim.AKAIdentityState{}
 	}
-	return cloneAKAIdentityState(storage.AKAIdentityState())
+	state, issued := storage.AKAIdentityStateWithTime()
+	age := time.Since(issued)
+	if state.HasReauth() && !issued.IsZero() && age >= 0 && age < lifetime {
+		return cloneAKAIdentityState(state)
+	}
+	// Discard expired or incomplete reauthentication material, while
+	// retaining a usable pseudonym for full authentication (RFC 4187 §4.1.1.8).
+	if state.ReauthIdentity != "" || state.Counter != 0 || len(state.MK)+len(state.KEncr)+len(state.KAut) != 0 || !issued.IsZero() {
+		state = withoutAKAReauthState(state)
+		storage.SetAKAIdentityStateWithTime(state, time.Time{})
+	}
+	return state
 }
 
 func normalizedAKAReauthIdentity(state usim.AKAIdentityState, realm string) (string, bool) {
@@ -95,22 +111,20 @@ func akaPermanentIdentity(card Card, realm string, eapType byte) string {
 }
 
 func storeAKAIdentityState(card Card, state usim.AKAIdentityState) bool {
-	storage, ok := card.(akaIdentityStateStorage)
+	storage, ok := card.(TimedAKAIdentityStorage)
 	if !ok {
 		return false
 	}
-	storage.SetAKAIdentityState(cloneAKAIdentityState(state))
+	var issued time.Time
+	if state.HasReauth() {
+		issued = time.Now()
+	}
+	storage.SetAKAIdentityStateWithTime(cloneAKAIdentityState(state), issued)
 	return true
 }
 
 func withoutAKAReauthState(state usim.AKAIdentityState) usim.AKAIdentityState {
-	state = cloneAKAIdentityState(state)
-	state.ReauthIdentity = ""
-	state.Counter = 0
-	state.MK = nil
-	state.KEncr = nil
-	state.KAut = nil
-	return state
+	return usim.AKAIdentityState{Pseudonym: state.Pseudonym}
 }
 
 func discardStoredAKAReauthState(card Card, state usim.AKAIdentityState) bool {
@@ -167,13 +181,13 @@ func normalizedPLMNDigits(card Card) (string, string, error) {
 	return mcc, mnc, nil
 }
 
-func selectInitialAKAIdentity(card Card) (akaIdentitySelection, error) {
+func selectInitialAKAIdentity(card Card, lifetime time.Duration) (akaIdentitySelection, error) {
 	mcc, mnc, err := normalizedPLMNDigits(card)
 	if err != nil {
 		return akaIdentitySelection{}, err
 	}
 	realm := fmt.Sprintf("nai.epc.mnc%s.mcc%s.3gppnetwork.org", mnc, mcc)
-	state := loadAKAIdentityState(card)
+	state := loadAKAIdentityState(card, lifetime)
 	if identity, ok := normalizedAKAReauthIdentity(state, realm); ok {
 		return akaIdentitySelection{
 			identity:     identity,

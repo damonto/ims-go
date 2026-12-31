@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/damonto/ims-go/ims/registration"
@@ -512,9 +513,8 @@ func TestValidateNetworkInitiatedInboundInfoMarkerRules(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:    "request without language rejected",
-			msg:     Message{Text: "Enter PIN", Request: true},
-			wantErr: true,
+			name: "request without language accepted",
+			msg:  Message{Text: "Enter PIN", Request: true},
 		},
 		{
 			name:    "request and notify rejected",
@@ -522,9 +522,8 @@ func TestValidateNetworkInitiatedInboundInfoMarkerRules(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:    "notify string rejected in request dialog",
-			msg:     Message{Text: "Done", Language: "en", Notify: true},
-			wantErr: true,
+			name: "notify accepted in request dialog",
+			msg:  Message{Text: "Done", Language: "en", Notify: true},
 		},
 		{
 			name: "error only accepted",
@@ -540,9 +539,8 @@ func TestValidateNetworkInitiatedInboundInfoMarkerRules(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:    "zero error does not bypass language",
+			name:    "zero error permits missing language",
 			rawBody: `<ussd-data><error-code>0</error-code><ussd-string>Enter PIN</ussd-string><anyExt><UnstructuredSS-Request/></anyExt></ussd-data>`,
-			wantErr: true,
 		},
 	}
 	for _, tt := range tests {
@@ -806,9 +804,9 @@ func TestHandleByeUSSDPayload(t *testing.T) {
 			want: Message{Language: "en-US", Text: "Request accepted", Final: true},
 		},
 		{
-			name: "zero error without language ignored", headerContentType: xmlContentType,
+			name: "zero error without language accepted", headerContentType: xmlContentType,
 			body:       []byte(`<ussd-data><error-code>0</error-code><ussd-string>Done</ussd-string></ussd-data>`),
-			wantStatus: 200, wantClosed: true,
+			wantStatus: 200, wantClosed: true, wantMessage: true, want: Message{Text: "Done", Final: true},
 		},
 		{
 			name: "duplicate error ignored", headerContentType: xmlContentType,
@@ -2064,14 +2062,14 @@ func TestUSSDSessionInfoExchangeStateTransitions(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			us := &Session{state: tt.start}
-			err := us.beginInfoExchange(sessionActionReplyUSSD)
+			err := us.beginInfoExchange(sessionActionReplyUSSD, 1)
 			if gotErr := err != nil; gotErr != tt.wantBeginErr {
 				t.Fatalf("beginInfoExchange() error = %v, wantErr %t", err, tt.wantBeginErr)
 			}
 			if us.state != tt.wantBegin {
 				t.Fatalf("state after begin = %v, want %v", us.state, tt.wantBegin)
 			}
-			us.releaseInfoExchange()
+			us.releaseInfoExchange(0)
 			if us.state != tt.wantRelease {
 				t.Fatalf("state after release = %v, want %v", us.state, tt.wantRelease)
 			}
@@ -2102,6 +2100,36 @@ func TestUSSDSessionACKStateTransitions(t *testing.T) {
 				t.Fatalf("state after ACK = %v, want %v", us.state, tt.want)
 			}
 		})
+	}
+}
+
+func TestFinalBYEMessageSurvivesFullEventBuffer(t *testing.T) {
+	transport := newTransport()
+	stack, reg := registeredService(t, transport)
+	endpoint, err := New(Config{Logger: testLogger(), NetworkInitiatedSupported: true}, stack, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeServiceAfterTest(t, endpoint, reg, stack)
+	invite := buildNetworkUSSDInvite(t)
+	dialog := endpoint.newIncomingSession(invite, Message{})
+	for range maxPendingMessages + 1 {
+		dialog.emit(Message{Text: "notice"})
+	}
+	bye := newDialogRequest("BYE", "sip:user@example.com", invite.Header("From"), invite.Header("To"), dialog.callID, "2 BYE")
+	bye.Headers.Set("Content-Type", xmlContentType)
+	bye.Body = []byte("<ussd-data><ussd-string>balance</ussd-string></ussd-data>")
+	if err := dialog.handleBye(t.Context(), session.Request{Message: bye, Transport: transport}); err != nil {
+		t.Fatal(err)
+	}
+	var last Message
+	count := 0
+	for message := range dialog.Events() {
+		count++
+		last = message
+	}
+	if count != maxPendingMessages+1 || !last.Final || last.Text != "balance" {
+		t.Fatalf("got %d messages ending with %+v", count, last)
 	}
 }
 
@@ -2624,4 +2652,137 @@ func mustParseUSSDMessage(t *testing.T, data []byte) sip.Message {
 		t.Fatalf("ParseMessage() error = %v", err)
 	}
 	return msg
+}
+
+func TestNetworkNotificationConfirmedAfterACK(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		reject    bool
+		timeout   bool
+		wantError int
+	}{
+		{name: "automatic confirmation"},
+		{name: "application rejects notification", reject: true, wantError: ErrorCodeUSSDBusy},
+		{name: "unanswered confirmation closes dialog", timeout: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tr := newTransport()
+				sess, reg := registeredService(t, tr)
+				cfg := Config{Logger: testLogger(), NetworkInitiatedSupported: true}
+				if tt.reject {
+					cfg.OnIncoming = func(us *Session, _ Message) {
+						if err := us.ReplyError(t.Context(), ErrorCodeUSSDBusy); err != nil {
+							t.Errorf("reject notification: %v", err)
+						}
+					}
+				}
+				svc, err := New(cfg, sess, reg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				closeServiceAfterTest(t, svc, reg, sess)
+				confirmations := []Message{}
+				tr.onWrite = func(data []byte) {
+					msg := mustParseUSSDMessage(t, data)
+					if msg.Method() == "INFO" {
+						var body xmlBody
+						if err := body.UnmarshalText(msg.Body); err != nil {
+							t.Error(err)
+						}
+						confirmations = append(confirmations, body.Message)
+						if !tt.timeout {
+							tr.queue(newUSSDResponse(msg, 200, "OK", nil))
+						}
+					}
+				}
+				invite := buildNetworkUSSDInvite(t)
+				invite.Body = []byte(strings.ReplaceAll(string(invite.Body), "UnstructuredSS-Request", "UnstructuredSS-Notify"))
+				send := func(msg sip.Message) {
+					t.Helper()
+					if ok, err := svc.HandleRequest(t.Context(), session.Request{Message: msg, Transport: tr}); !ok || err != nil {
+						t.Fatalf("handled %t err %v", ok, err)
+					}
+				}
+				send(invite)
+				us := svc.lookupSessionByCallID(invite.Header("Call-ID"))
+				if us == nil {
+					t.Fatal("missing dialog")
+				}
+				if len(confirmations) != 0 {
+					t.Fatal("early confirmation")
+				}
+				ack := newDialogRequest("ACK", us.targetURI, invite.Header("From"), sip.WithTag(invite.Header("To"), "", us.localTag), invite.Header("Call-ID"), "1 ACK")
+				send(ack)
+				send(ack)
+				synctest.Wait()
+				if len(confirmations) != 1 {
+					t.Fatalf("got %d confirmations after duplicate ACK, want 1", len(confirmations))
+				}
+				got := confirmations[0]
+				if !got.Notify || got.Request || got.Text != "" || got.ErrorCode != tt.wantError {
+					t.Errorf("confirmation %+v, want Notify with error-code %d", got, tt.wantError)
+				}
+				if tt.timeout {
+					time.Sleep(sess.TransactionTimers().TF + defaultQueuedRequestTimeout)
+					synctest.Wait()
+					if svc.hasActiveSession() {
+						t.Fatal("unanswered INFO still blocks new USSD sessions")
+					}
+					<-us.Events() // initial notification
+					select {
+					case _, ok := <-us.Events():
+						if ok {
+							t.Fatal("unexpected event after timeout")
+						}
+					default:
+						t.Fatal("session events still open after timeout")
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestLateConfirmationFailurePreservesNextInfo(t *testing.T) {
+	us := new(Session)
+	if err := us.beginInfoExchange(sessionActionConfirmUSSD, 1); err != nil {
+		t.Fatal(err)
+	}
+	us.releaseInfoExchange(0) // inbound INFO arrived before the response
+	if err := us.beginInfoExchange(sessionActionReplyUSSD, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := us.finishError(false, 1); err != nil {
+		t.Fatal(err)
+	}
+	us.releaseInfoExchange(1)
+	if us.state != sessionStateInfoInFlight || us.infoCSeq != 2 {
+		t.Fatalf("stale response changed state to %v, INFO CSeq %d", us.state, us.infoCSeq)
+	}
+}
+
+func TestNonIMSDomainRejectsNetworkInitiatedUSSD(t *testing.T) {
+	for _, domain := range []Domain{DomainCS, DomainDisabled} {
+		t.Run(string(domain), func(t *testing.T) {
+			tr := newTransport()
+			sess, reg := registeredService(t, tr)
+			svc, err := New(Config{Domain: domain, NetworkInitiatedSupported: true, Logger: testLogger()}, sess, reg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			closeServiceAfterTest(t, svc, reg, sess)
+			var status int
+			tr.onWrite = func(data []byte) {
+				status = mustParseUSSDMessage(t, data).StatusCode()
+			}
+			req := session.Request{Message: buildNetworkUSSDInvite(t), Transport: tr}
+			if ok, err := svc.HandleRequest(t.Context(), req); !ok || err != nil {
+				t.Fatalf("INVITE handled = %t, err = %v", ok, err)
+			}
+			if status != sipStatusNotFound || svc.hasActiveSession() {
+				t.Fatalf("INVITE got %d, want 404 without a dialog", status)
+			}
+		})
+	}
 }

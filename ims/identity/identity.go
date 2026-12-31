@@ -10,7 +10,10 @@ import (
 
 // MSISDN extracts an MSISDN-like number from a SIP name-addr, SIP URI, or TEL URI.
 func MSISDN(value string) string {
-	uri := strings.TrimSpace(sip.AddressURI(value))
+	uri := strings.TrimSpace(value)
+	if strings.Contains(uri, "<") {
+		uri = sip.AddressURI(uri)
+	}
 	lower := strings.ToLower(uri)
 	switch {
 	case strings.HasPrefix(lower, "tel:"):
@@ -24,8 +27,11 @@ func MSISDN(value string) string {
 	}
 }
 
+var phoneSeparators = strings.NewReplacer("-", "", ".", "", "(", "", ")", "")
+
 func msisdnFromTELUser(value string) string {
-	number := msisdnFromUser(value)
+	// RFC 3966 §5.1.1 visual separators have no dialing significance.
+	number := phoneSeparators.Replace(msisdnFromUser(value))
 	if !isMSISDN(number) {
 		return ""
 	}
@@ -33,7 +39,10 @@ func msisdnFromTELUser(value string) string {
 }
 
 func msisdnFromSIPUser(value string) string {
-	if before, _, ok := strings.Cut(value, "@"); ok {
+	if before, host, ok := strings.Cut(value, "@"); ok {
+		if strings.EqualFold(sip.HeaderParam(host, "user"), "phone") {
+			return msisdnFromTELUser(before)
+		}
 		value = before
 	}
 	number := msisdnFromUser(value)

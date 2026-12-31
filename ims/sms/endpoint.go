@@ -30,6 +30,7 @@ func New(cfg Config, sess *session.Stack, reg *registration.Registrar, card Card
 		card:                        card,
 		logger:                      logger.With("component", "ims-sms"),
 		done:                        make(chan struct{}),
+		submitChanged:               make(chan struct{}, 1),
 		rpRefs:                      make(map[byte]struct{}),
 		pending:                     make(map[string]pendingEntry),
 		submitted:                   make(map[string]submittedEntry),

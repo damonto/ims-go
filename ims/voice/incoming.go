@@ -240,7 +240,7 @@ func (c *Call) completeIncomingInitial(done <-chan struct{}, req *session.Reques
 	preconditions := c.preconditions
 	remote := c.remoteOffer
 	c.mu.Unlock()
-	if preconditions || c.endpoint.cfg.WaitMediaReady != nil {
+	if preconditions || c.endpoint.cfg.WaitMediaReady != nil || c.endpoint.cfg.WaitMediaBearer != nil {
 		if err := c.confirmMediaResources(ctx, media); err != nil {
 			c.failIncomingMedia(ctx, req, err, preconditions)
 			return
@@ -275,7 +275,12 @@ func (c *Call) incomingResourcesReadyLocked() bool {
 	if !c.incomingMediaReady || c.incomingConfirmations != 0 {
 		return false
 	}
-	if c.preconditions || c.endpoint.cfg.WaitMediaReady != nil {
+	// With a delayed offer in the final 200 there is no peer flow to
+	// confirm until the ACK carries its answer (RFC 3261 §13.2.1).
+	if c.delayedOffer && !c.prackAnsweredOffer {
+		return true
+	}
+	if c.preconditions || c.endpoint.cfg.WaitMediaReady != nil || c.endpoint.cfg.WaitMediaBearer != nil {
 		if normalizedQoSStatus(c.localQoSStatus) != qosStatusSendRecv {
 			return false
 		}
@@ -567,7 +572,10 @@ func (s *Endpoint) addAccessNetworkInfo(resp *sip.Message) {
 	if !responseCanCarryAccessNetworkInfo(*resp) {
 		return
 	}
-	if value := strings.TrimSpace(state.AccessNetworkInfo); value != "" && strings.TrimSpace(resp.Header("P-Access-Network-Info")) == "" {
+	if strings.TrimSpace(resp.Header("P-Access-Network-Info")) != "" {
+		return
+	}
+	if value := strings.TrimSpace(s.reg.CurrentAccessNetworkInfo()); value != "" {
 		resp.Headers.Add("P-Access-Network-Info", value)
 	}
 }

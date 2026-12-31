@@ -174,7 +174,6 @@ func deregisterRegistrar(reg *registration.Registrar) error {
 func (c *Client) closeIMS(active *activeConn) error {
 	stack := c.state.detachIMS(active)
 	c.notifyRegistrationChange()
-	c.clearUSSDSessionBindings()
 	return stack.close()
 }
 

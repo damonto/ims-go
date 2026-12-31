@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/damonto/ims-go/ims/registration"
+	"github.com/damonto/ims-go/wfcsetup"
 )
 
 type connectionRunner struct {
@@ -106,6 +107,17 @@ func (r *connectionRunner) runIMS() (bool, error) {
 	runCtx, cancel := r.active.scope.context()
 	defer cancel()
 
+	var refreshDone chan struct{}
+	if !r.client.nextWFCRefresh().IsZero() {
+		refreshDone = make(chan struct{})
+		go func() {
+			defer close(refreshDone)
+			r.client.runWFCRefresh(runCtx, func(ctx context.Context) error {
+				cfg := r.client.cfg
+				return r.client.checkWFCSetup(ctx, &cfg, r.client.card, wfcsetup.PurposeActivationRecheck)
+			})
+		}()
+	}
 	results := make(chan imsRunResult, 2)
 	go func() {
 		results <- imsRunResult{task: imsTaskRunSession, err: stack.sip.Run(runCtx)}
@@ -125,6 +137,9 @@ func (r *connectionRunner) runIMS() (bool, error) {
 	}
 	cancel()
 	second := <-results
+	if refreshDone != nil {
+		<-refreshDone
+	}
 	started := stack.sip.WaitStarted(runCtx) == nil
 
 	return started, errors.Join(first.failure(), second.failure())

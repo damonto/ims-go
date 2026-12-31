@@ -98,64 +98,37 @@ func (s *Endpoint) Dial(ctx context.Context, req DialRequest) (*Call, error) {
 		return nil, errors.Join(err, closeErr)
 	}
 	if call.State() == CallStateEnding {
-		if err := call.releaseCancelledInvite2xx(resp); err != nil {
+		if err := call.releaseCancelledInvite2xx(); err != nil {
 			call.finish(CallStateFailed, err.Error())
 			return nil, fmt.Errorf("dialing call: %w", err)
 		}
 		call.finish(CallStateEnded, "cancelled")
 		return nil, errors.New("dialing call: cancelled")
 	}
-	answer, ok, err := call.answerFromFinalResponse(resp)
-	if err != nil {
-		closeErr := call.closeMedia()
-		s.removeCall(start.callID)
-		call.setState(CallStateFailed, err.Error())
-		return nil, errors.Join(fmt.Errorf("dialing call: %w", err), closeErr)
-	}
-	if !ok {
-		closeErr := call.closeMedia()
-		s.removeCall(start.callID)
-		err := errors.New("dialing call: missing answer sdp")
-		call.setState(CallStateFailed, err.Error())
-		return nil, errors.Join(err, closeErr)
-	}
-	negotiated, ok := chooseCodec(answer, s.cfg.Codecs)
-	if !ok {
-		closeErr := call.closeMedia()
-		s.removeCall(start.callID)
-		err := errors.New("dialing call: no compatible answer codec")
-		call.setState(CallStateFailed, err.Error())
-		return nil, errors.Join(err, closeErr)
-	}
-	if err := call.acceptRemotePayloadMappings(answer); err != nil {
-		closeErr := call.closeMedia()
-		s.removeCall(start.callID)
-		call.setState(CallStateFailed, err.Error())
-		return nil, errors.Join(fmt.Errorf("dialing call: %w", err), closeErr)
-	}
-	dtmf, hasDTMF := chooseTelephoneEventForClock(answer, s.cfg.Codecs, negotiated.ClockRate)
-	answerMedia := negotiatedMedia(answer, negotiated, nonZeroDuration(answer.PTime, start.media.PTime), nonZeroDuration(answer.MaxPTime, start.media.MaxPTime, s.cfg.MaxPTime), dtmf, hasDTMF)
-
+	answer, answerMedia, answerErr := call.negotiateFinalResponse(resp)
+	// Even an unusable answer creates a confirmed dialog (RFC 3261
+	// section 13.2.2.4). ACK its own branch before releasing it with BYE.
 	call.mu.Lock()
-	call.remoteTag = sip.HeaderTag(resp.Header("To"))
-	call.remoteTo = nonEmpty(resp.Header("To"), call.remoteTo)
-	call.remoteAllow = nonEmpty(resp.Header("Allow"), call.remoteAllow)
-	call.remoteURI = nonEmpty(sip.AddressURI(resp.Header("Contact")), sip.AddressURI(resp.Header("To")), call.remoteURI)
-	call.targetURI = call.remoteURI
-	call.routeSet = reverseValues(resp.HeaderList("Record-Route"))
-	call.media = answerMedia
+	if answerErr == nil {
+		call.media = answerMedia
+	}
 	call.earlyDialogs = nil
-	snap := call.dialogSnapshot()
-	ack := snap.buildACK()
-	call.inviteACK = ack
+	ack := call.inviteACK
 	call.mu.Unlock()
-	if err := call.refreshDialogRegistration(); err != nil {
-		if ackErr := s.sess.Send(ctx, ack); ackErr != nil {
-			call.finish(CallStateFailed, ackErr.Error())
-			return nil, fmt.Errorf("dialing call: %w", ackErr)
+	dialogErr := call.refreshDialogRegistration()
+	if answerErr != nil || dialogErr != nil {
+		err := errors.Join(answerErr, dialogErr)
+		ackCtx, cancel := s.timeoutContext(callReleaseTimeout)
+		defer cancel()
+		if ackErr := s.sess.Send(ackCtx, ack); ackErr != nil {
+			err = errors.Join(err, ackErr)
+			return nil, errors.Join(fmt.Errorf("dialing call: %w", err), call.finishError(CallStateFailed, err.Error()))
 		}
-		call.releaseAcknowledgedInviteFailure(err, reasonMediaBearerReleased)
-		return nil, fmt.Errorf("dialing call: %w", err)
+		reason := reasonMediaBearerReleased
+		if answerErr != nil {
+			reason = `SIP;cause=488;text="Not Acceptable Here"`
+		}
+		return nil, fmt.Errorf("dialing call: %w", call.releaseAcknowledgedInviteFailure(err, reason))
 	}
 	if err := s.sess.Send(ctx, ack); err != nil {
 		call.finish(CallStateFailed, err.Error())
@@ -163,20 +136,22 @@ func (s *Endpoint) Dial(ctx context.Context, req DialRequest) (*Call, error) {
 	}
 	if s.cfg.Preconditions && answer.Preconditions && call.confirmedQoSStatus(answerMedia) != qosStatusSendRecv {
 		err := errors.New("dialing call: media resources for final response are not confirmed")
-		call.releaseAcknowledgedInviteFailure(err, reasonMediaBearerReleased)
+		err = call.releaseAcknowledgedInviteFailure(err, reasonMediaBearerReleased)
 		return nil, err
 	}
 
 	if err := call.openMedia(ctx); err != nil {
-		call.releaseAcknowledgedInviteFailure(err, reasonMediaBearerReleased)
+		err = call.releaseAcknowledgedInviteFailure(err, reasonMediaBearerReleased)
 		return nil, fmt.Errorf("dialing call: %w", err)
 	}
 	call.startMediaInactivityWatch()
 	if err := call.applySessionTimerUACResponse(resp, true); err != nil {
-		call.releaseAcknowledgedInviteFailure(err, reasonMediaBearerReleased)
+		err = call.releaseAcknowledgedInviteFailure(err, reasonMediaBearerReleased)
 		return nil, fmt.Errorf("dialing call: %w", err)
 	}
-	call.setState(CallStateConfirmed, "")
+	if err := call.establishMedia(CallStateConfirmed); err != nil {
+		return nil, fmt.Errorf("dialing call: %w", call.releaseAcknowledgedInviteFailure(err, reasonMediaBearerReleased))
+	}
 	return call, nil
 }
 
@@ -209,6 +184,7 @@ func (s *Endpoint) exchangeCallInvite(ctx context.Context, call *Call, invite si
 	resultCh := make(chan inviteExchangeResult, 1)
 	go func() {
 		resp, err := s.sess.ExchangeWithOptions(exchangeCtx, invite, session.ExchangeOptions{
+			OnInviteAccepted: call.acceptInviteDialog,
 			OnProvisional: func(sip.Message) {
 				stopTimer()
 			},
@@ -259,7 +235,7 @@ func (s *Endpoint) exchangeCallInvite(ctx context.Context, call *Call, invite si
 
 func (c *Call) completeCancelledInvite(result inviteExchangeResult) {
 	if result.err == nil && result.resp.StatusCode() >= sipStatusOK && result.resp.StatusCode() < sipStatusMultipleChoices {
-		if err := c.releaseCancelledInvite2xx(result.resp); err != nil {
+		if err := c.releaseCancelledInvite2xx(); err != nil {
 			c.endpoint.emitError(fmt.Errorf("cleaning up cancelled INVITE: %w", err))
 			c.finish(CallStateFailed, err.Error())
 			return
@@ -454,4 +430,34 @@ func (s *Endpoint) initialInviteTarget(req DialRequest) (string, error) {
 		return "", fmt.Errorf("dialing emergency call: invalid service urn %q", target)
 	}
 	return target, nil
+}
+
+func (c *Call) negotiateInviteAnswer(answer sdpOffer) (NegotiatedMedia, bool) {
+	// The latest local SDP can already refer to a precondition UPDATE.
+	c.mu.Lock()
+	invite := c.inviteRequest
+	c.mu.Unlock()
+	body, ok := sdpBody(invite)
+	if !ok {
+		return NegotiatedMedia{}, false
+	}
+	return negotiateSDPAnswer(body, answer)
+}
+
+func (c *Call) negotiateFinalResponse(resp sip.Message) (sdpOffer, NegotiatedMedia, error) {
+	answer, ok, err := c.answerFromFinalResponse(resp)
+	if err != nil {
+		return sdpOffer{}, NegotiatedMedia{}, err
+	}
+	if !ok {
+		return sdpOffer{}, NegotiatedMedia{}, errors.New("missing answer sdp")
+	}
+	media, ok := c.negotiateInviteAnswer(answer)
+	if !ok {
+		return sdpOffer{}, NegotiatedMedia{}, errors.New("no compatible answer codec")
+	}
+	if err := c.acceptRemotePayloadMappings(answer); err != nil {
+		return sdpOffer{}, NegotiatedMedia{}, err
+	}
+	return answer, media, nil
 }

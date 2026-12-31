@@ -19,6 +19,7 @@ type Config struct {
 	SubmitReportTimeout   time.Duration
 	DeliveryReportTimeout time.Duration
 	RequestStatusReport   bool
+	RetryPolicy           RetryPolicy
 	// AcceptIncoming synchronously persists or accepts an incoming RP-DATA.
 	// Returning an *RPError sends the corresponding negative delivery report.
 	AcceptIncoming func(context.Context, Incoming) error
@@ -44,8 +45,9 @@ type Endpoint struct {
 	logger     *slog.Logger
 	attachment session.Attachment
 
-	done chan struct{}
-	bgWG sync.WaitGroup
+	done          chan struct{}
+	submitChanged chan struct{}
+	bgWG          sync.WaitGroup
 
 	mu                          sync.Mutex
 	cseq                        int64
@@ -120,6 +122,7 @@ type SubmissionUpdate struct {
 	State         SubmissionState
 	RPCause       byte
 	HasRPCause    bool
+	RetryAdvice   RetryAdvice
 	SubmitReport  *SubmitReport
 	At            time.Time
 }
@@ -144,7 +147,6 @@ type outboundSegment struct {
 	to          string
 	recipient   string
 	smscAddress string
-	target      string
 	part        userDataPart
 	rpRef       byte
 	tpRef       byte
@@ -181,8 +183,9 @@ type submittedEntry struct {
 }
 
 type submitResponse struct {
-	statusCode   int
-	reasonPhrase string
+	reportDeadline time.Time
+	statusCode     int
+	reasonPhrase   string
 }
 
 type concatState struct {

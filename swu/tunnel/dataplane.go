@@ -18,7 +18,8 @@ import (
 type innerWriteState struct {
 	connected      bool
 	codec          esp.Codec
-	outer          *net.UDPAddr
+	outer          net.Addr
+	conn           net.PacketConn
 	seq            uint32
 	protectedBytes uint64
 }
@@ -60,14 +61,21 @@ func (s *Session) prepareInnerWrite(pkt packet.InnerPacket, payloadLen int) (inn
 		s.discardChildSecurityAssociations(errChildSAExpired)
 		return innerWriteState{}, fmt.Errorf("writing packet: %w", errChildSAExpired)
 	}
-	outer := cloneUDPAddr(s.outerNAT)
+	// RFC 7296 §2.23 requires UDP encapsulation when NAT is detected.
+	// Both transports use the same Child SA, sequence and byte counters.
+	var outer net.Addr = cloneUDPAddr(s.outerNAT)
+	conn := s.conn
+	if s.nativeESP != nil && !s.natDetected {
+		conn = s.nativeESP
+		outer = &net.IPAddr{IP: append(net.IP(nil), s.outerRemote.IP...), Zone: s.outerRemote.Zone}
+	}
 	seq, ok := esp.NextSequence(&s.espSeq)
 	s.mu.Unlock()
 	if !ok {
 		s.failSecurityAssociations(errors.New("esp sequence number overflow"))
 		return innerWriteState{}, errors.New("writing packet: esp sequence number overflow")
 	}
-	return innerWriteState{connected: true, codec: codec, outer: outer, seq: seq, protectedBytes: protectedBytes}, nil
+	return innerWriteState{connected: true, codec: codec, outer: outer, conn: conn, seq: seq, protectedBytes: protectedBytes}, nil
 }
 
 func sealInnerPacket(state innerWriteState, innerPacket []byte, nextHeader byte) ([]byte, error) {
@@ -88,7 +96,7 @@ func (s *Session) writeInner(ctx context.Context, pkt packet.InnerPacket, innerP
 		return fmt.Errorf("writing packet: %w", err)
 	}
 	s.logger.Debug("writing outer ESP packet", "remote_addr", state.outer, "packet_len", len(sealed))
-	if err := s.writeOuter(ctx, sealed, state.outer); err != nil {
+	if err := s.writePacket(ctx, state.conn, sealed, state.outer); err != nil {
 		return err
 	}
 	now := time.Now()
@@ -111,30 +119,33 @@ func (s *Session) WriteInnerPacket(ctx context.Context, pkt packet.InnerPacket) 
 	return s.writeInner(ctx, pkt, wire, nextHeader)
 }
 
-func (s *Session) readLoop() {
+func (s *Session) readLoop(conn net.PacketConn, handle func([]byte, net.Addr)) {
 	defer s.wg.Done()
 	buf := make([]byte, maxUDPPacketSize)
 	for {
-		packet, addr, ok := s.readLoopPacket(buf)
+		packet, addr, ok := s.readLoopPacket(conn, buf)
 		if !ok {
 			return
 		}
 		if packet == nil {
 			continue
 		}
-		s.handleOuterPacket(packet, addr)
+		handle(packet, addr)
 	}
 }
 
-func (s *Session) readLoopPacket(buf []byte) ([]byte, net.Addr, bool) {
+func (s *Session) readLoopPacket(conn net.PacketConn, buf []byte) ([]byte, net.Addr, bool) {
 	if s.isClosed() {
 		return nil, nil, false
 	}
-	if err := s.conn.SetReadDeadline(time.Now().Add(outerReadPollDelay)); err != nil {
+	if err := conn.SetReadDeadline(time.Now().Add(outerReadPollDelay)); err != nil {
+		if s.isClosed() {
+			return nil, nil, false
+		}
 		s.failSecurityAssociations(fmt.Errorf("reading packet: setting read deadline: %w", err))
 		return nil, nil, false
 	}
-	n, addr, err := s.conn.ReadFrom(buf)
+	n, addr, err := conn.ReadFrom(buf)
 	if err != nil {
 		if errors.Is(err, net.ErrClosed) || s.isClosed() {
 			return nil, nil, false
@@ -151,32 +162,57 @@ func (s *Session) readLoopPacket(buf []byte) ([]byte, net.Addr, bool) {
 	return append([]byte(nil), buf[:n]...), addr, true
 }
 
+func (s *Session) handleNativeESP(packet []byte, addr net.Addr) {
+	peer, ok := addr.(*net.IPAddr)
+	if !ok || peer == nil || !peer.IP.Equal(s.outerRemote.IP) || peer.Zone != s.outerRemote.Zone {
+		return
+	}
+	s.handleESPPacket(packet)
+}
+
 func (s *Session) handleOuterPacket(packet []byte, addr net.Addr) {
 	s.logger.Debug("read outer packet", "packet_len", len(packet))
 	if isNATKeepalive(packet) {
 		s.logger.Debug("ignoring NAT keepalive")
 		return
 	}
-	if hasNonESPMarker(packet) {
-		s.handleNonESPPacket(packet[nonESPMarkerLen:], addr)
+	peer, _ := addr.(*net.UDPAddr)
+	if !sameUDPHost(peer, s.outerRemote) {
 		return
 	}
-	s.handleESPPacket(packet)
+	s.mu.RLock()
+	useNATT := s.useNATT
+	s.mu.RUnlock()
+	// Framing follows the SA, not the translated source port. A plain
+	// IKE SPI can itself start with four zero bytes (RFC 3948 §2).
+	if useNATT {
+		if hasNonESPMarker(packet) {
+			if !s.handleNonESPPacket(packet[nonESPMarkerLen:], addr) {
+				s.logger.Debug("ignoring unexpected non-ESP marker packet", "peer", addr, "bytes", len(packet))
+			}
+			return
+		}
+	} else if s.handleNonESPPacket(packet, addr) {
+		return
+	}
+	if sameUDPAddr(peer, s.outerNAT) {
+		s.handleESPPacket(packet)
+	}
 }
 
-func (s *Session) handleNonESPPacket(packet []byte, addr net.Addr) {
+func (s *Session) handleNonESPPacket(packet []byte, addr net.Addr) bool {
 	handled, err := s.handleIKEPacket(packet, addr)
 	if err != nil {
 		s.logger.Debug("handling IKE packet failed", "err", err)
 	}
 	if handled {
-		return
+		return true
 	}
 	if header, ok := decodeIKEHeader(packet); ok && header.ExchangeType == exchangeTypeInformational && header.Flags&flagResponse != 0 {
-		s.logger.Debug("ignoring unmatched informational response", "message_id", header.MessageID, "initiator_spi", header.InitiatorSPI, "responder_spi", header.ResponderSPI)
-		return
+		s.logger.Debug("ignoring unmatched informational response", "message_id", header.MessageID,
+			"initiator_spi", header.InitiatorSPI, "responder_spi", header.ResponderSPI)
 	}
-	s.logger.Debug("ignoring unexpected non-ESP marker packet")
+	return false
 }
 
 type inboundESPContext struct {
@@ -233,9 +269,9 @@ func (s *Session) handleESPPacket(data []byte) {
 	}
 	if err != nil {
 		if len(data) <= 16 {
-			s.logger.Debug("decoding ESP packet failed", "err", err, "packet_hex", shortPacketHex(data))
+			s.logger.Debug("decoding ESP packet failed", "err", err, "bytes", len(data), "packet_hex", hex.EncodeToString(data))
 		} else {
-			s.logger.Debug("decoding ESP packet failed", "err", err)
+			s.logger.Debug("decoding ESP packet failed", "err", err, "bytes", len(data))
 		}
 		return
 	}
@@ -435,12 +471,4 @@ func hasNonESPMarker(data []byte) bool {
 
 func isNATKeepalive(data []byte) bool {
 	return len(data) == 1 && data[0] == 0xff
-}
-
-func shortPacketHex(packet []byte) string {
-	const maxBytes = 16
-	if len(packet) <= maxBytes {
-		return hex.EncodeToString(packet)
-	}
-	return hex.EncodeToString(packet[:maxBytes]) + "..."
 }

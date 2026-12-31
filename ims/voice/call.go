@@ -186,16 +186,18 @@ func byeReleaseError(action callAction, resp sip.Message, err error) error {
 	return fmt.Errorf("%s: expected BYE termination response, got %w", action, sip.NewResponseError(resp))
 }
 
-func (c *Call) releaseAcknowledgedInviteFailure(err error, reason string) {
+func (c *Call) releaseAcknowledgedInviteFailure(err error, reason string) error {
 	err = errors.Join(err, c.closeMedia())
 	releaseCtx, cancel := c.endpoint.timeoutContext(callReleaseTimeout)
 	defer cancel()
 
 	resp, releaseErr := c.endpoint.sess.Exchange(releaseCtx, c.buildBYE(reason))
 	if !byeReleaseCompleted(resp, releaseErr) {
-		c.endpoint.emitError(byeReleaseError(callActionReleaseAcknowledgedFailure, resp, releaseErr))
+		failure := byeReleaseError(callActionReleaseAcknowledgedFailure, resp, releaseErr)
+		c.endpoint.emitError(failure)
+		err = errors.Join(err, failure)
 	}
-	c.finish(CallStateFailed, err.Error())
+	return errors.Join(err, c.finishError(CallStateFailed, err.Error()))
 }
 
 func (c *Call) cancelOutgoingInvite(ctx context.Context) error {
@@ -228,8 +230,7 @@ func (c *Call) cancelOutgoingInvite(ctx context.Context) error {
 	}
 	// Commit the cancellation intent and state together so Dial cannot
 	// accept a final INVITE response in between the two updates.
-	c.state = CallStateEnding
-	event := CallEvent{Call: c, CallID: c.id, State: CallStateEnding, Hold: normalizeHoldState(c.hold), Cause: "cancelled", At: time.Now()}
+	event := c.setStateLocked(CallStateEnding, "cancelled")
 	c.mu.Unlock()
 
 	c.endpoint.emit(event)
@@ -255,6 +256,28 @@ func (c *Call) exchangeCancel(ctx context.Context, cancel sip.Message) error {
 	return nil
 }
 
+// Check for loss and transfer ownership to the bearer watcher under the
+// same lock. A loss during ACK processing must not leave a live dialog.
+func (c *Call) establishMedia(state CallState) error {
+	c.mu.Lock()
+	if c.closed || !callCanTransition(c.state, state) {
+		c.mu.Unlock()
+		return errors.New("call ended during media setup")
+	}
+	if err := bearerStatus(c.bearerLost); err != nil {
+		c.mu.Unlock()
+		return err
+	}
+	if c.state == state {
+		c.mu.Unlock()
+		return nil
+	}
+	event := c.setStateLocked(state, "")
+	c.mu.Unlock()
+	c.endpoint.emit(event)
+	return nil
+}
+
 func (c *Call) setState(state CallState, cause string) {
 	c.mu.Lock()
 	if c.state == state && cause == "" {
@@ -268,11 +291,16 @@ func (c *Call) setState(state CallState, cause string) {
 		c.endpoint.logger.Warn("ignoring invalid call state transition", "call_id", id, "from", from, "to", state, "cause", cause)
 		return
 	}
-	c.state = state
-	id := c.id
-	hold := normalizeHoldState(c.hold)
+	event := c.setStateLocked(state, cause)
 	c.mu.Unlock()
-	c.endpoint.emit(CallEvent{Call: c, CallID: id, State: state, Hold: hold, Cause: cause, At: time.Now()})
+	c.endpoint.emit(event)
+}
+
+// The caller validates the transition while holding c.mu and delivers the
+// resulting snapshot only after releasing the lock.
+func (c *Call) setStateLocked(state CallState, cause string) CallEvent {
+	c.state = state
+	return CallEvent{Call: c, CallID: c.id, State: state, Hold: normalizeHoldState(c.hold), Cause: cause, At: time.Now()}
 }
 
 func callCanTransition(from, to CallState) bool {
@@ -318,10 +346,8 @@ func (c *Call) finishError(state CallState, cause string) error {
 		return nil
 	}
 	c.closed = true
-	id := c.id
 	emit := c.state != state || cause != ""
-	c.state = state
-	hold := normalizeHoldState(c.hold)
+	event := c.setStateLocked(state, cause)
 	attachment := c.dialogAttachment
 	stop := c.inviteOKStop
 	ringbackStop := c.ringbackStop
@@ -387,9 +413,9 @@ func (c *Call) finishError(state CallState, cause string) error {
 		closeErr = errors.Join(closeErr, attachment.Close())
 	}
 	closeErr = errors.Join(closeErr, c.closeMedia())
-	c.endpoint.removeCall(id)
+	c.endpoint.removeCall(event.CallID)
 	if emit {
-		c.endpoint.emit(CallEvent{Call: c, CallID: id, State: state, Hold: hold, Cause: cause, At: time.Now()})
+		c.endpoint.emit(event)
 	}
 	return closeErr
 }
@@ -408,7 +434,9 @@ func resetTimer(timer *time.Timer, timeout time.Duration) {
 
 func (c *Call) startInviteOKRetransmit(req session.Request, resp sip.Message) {
 	c.mu.Lock()
-	if c.inviteOKStop != nil || c.closed {
+	// A fast ACK can arrive during the initial 200 write.
+	initial := c.direction == CallDirectionIncoming && sip.CSeqNumber(req.Message.Header("CSeq")) == c.inviteSeq
+	if c.inviteOKStop != nil || c.closed || initial && c.state != CallStateAnswering {
 		c.mu.Unlock()
 		return
 	}

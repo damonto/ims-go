@@ -13,16 +13,9 @@ func samePLMNDigits(profileMCC, profileMNC, cardMCC, cardMNC string, cardMNCLeng
 	if profileMNC == cardMNC {
 		return true
 	}
-	if sameZeroPaddedMNC(profileMNC, cardMNC) {
-		return true
-	}
-	if cardMNCLength == 2 && len(profileMNC) == 3 && profileMNC[0] == '0' {
-		return strings.TrimLeft(profileMNC, "0") == cardMNC
-	}
-	if cardMNCLength == 3 && len(profileMNC) == 2 {
-		return cardMNC == "0"+profileMNC
-	}
-	return false
+	// A known three-digit MNC is a distinct operator. With no EF-AD
+	// length accept both representations used by legacy SIM readers.
+	return cardMNCLength != 3 && sameZeroPaddedMNC(profileMNC, cardMNC)
 }
 
 func sameZeroPaddedMNC(a, b string) bool {

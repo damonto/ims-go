@@ -1,10 +1,12 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"slices"
 	"strings"
@@ -4236,5 +4238,45 @@ func TestInviteTransactionDefaultTimerDUsesIMSProfile(t *testing.T) {
 	tx := newClientTransaction(sess, transport, newRequest("INVITE", "call-d", "1 INVITE"), ExchangeOptions{})
 	if got := tx.timerD(); got != 32*time.Second {
 		t.Fatalf("timerD() = %v, want 32s", got)
+	}
+}
+
+func TestSIPTraceOnlyAtDebug(t *testing.T) {
+	for _, level := range []slog.Level{slog.LevelInfo, slog.LevelDebug} {
+		t.Run(level.String(), func(t *testing.T) {
+			var buf bytes.Buffer
+			transport := newStubTransport(5062, 5060)
+			logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: level}))
+			sess, err := Open(Config{Logger: logger}, transport)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := sess.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			req := newRequest("MESSAGE", "call-privacy", "1 MESSAGE")
+			req.StartLine = "MESSAGE sip:private-user@example.test SIP/2.0"
+			req.Body = []byte("private-text")
+			resp := newResponse(req, 200, "OK")
+			resp.Headers.Add("P-Associated-URI", "<tel:private-phone>")
+			// Preserve spaces on the wire, even though ParseMessage trims them.
+			wire := bytes.Replace(marshalSIPMessageForTest(resp), []byte("P-Associated-URI:"), []byte("P-Associated-URI  :"), 1)
+			transport.readCh <- wire
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			if _, err := sess.Exchange(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+			if err := sess.WriteResponse(ctx, Request{Message: req, Transport: transport}, resp); err != nil {
+				t.Fatal(err)
+			}
+			for _, field := range []string{"direction=send", "direction=recv", "target_addr=", "sip_message=", "private-user", "private-text", "private-phone", "P-Associated-URI  :"} {
+				if strings.Contains(buf.String(), field) != (level == slog.LevelDebug) {
+					t.Errorf("unexpected visibility of %q at %v", field, level)
+				}
+			}
+		})
 	}
 }

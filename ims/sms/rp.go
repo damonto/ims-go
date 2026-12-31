@@ -26,6 +26,7 @@ const (
 	rpCauseUnassignedNumber                     = 1
 	rpCauseOperatorDeterminedBarring            = 8
 	rpCauseCallBarred                           = 10
+	rpCauseReserved                             = 11
 	rpCauseShortMessageTransferRejected         = 21
 	rpCauseMemoryCapacityExceeded               = 22
 	rpCauseDestinationOutOfOrder                = 27

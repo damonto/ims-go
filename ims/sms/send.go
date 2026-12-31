@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/damonto/ims-go/ims/session"
 	"github.com/damonto/ims-go/ims/sip"
 )
 
@@ -126,18 +127,18 @@ func (s *Endpoint) notifyMemoryAvailableAttempt(ctx context.Context, target stri
 	}
 	defer s.removePending(callID)
 
-	resp, err := s.sess.Exchange(ctx, msg)
+	resp, deadline, err := s.exchangeRelay(ctx, msg)
 	if err != nil {
 		return false, fmt.Errorf("notifying SMS memory available: %w", err)
 	}
 	if status := resp.StatusCode(); status != sipStatusOK && status != sipStatusAccepted {
 		return false, fmt.Errorf("notifying SMS memory available: unexpected response: %w", sip.NewResponseError(resp))
 	}
-	return s.waitMemoryAvailableReport(ctx, rpRef, reportCh)
+	return s.waitMemoryAvailableReport(ctx, rpRef, reportCh, deadline)
 }
 
-func (s *Endpoint) waitMemoryAvailableReport(ctx context.Context, rpRef byte, reportCh <-chan rpMessage) (bool, error) {
-	timer := time.NewTimer(s.submitReportTimeout())
+func (s *Endpoint) waitMemoryAvailableReport(ctx context.Context, rpRef byte, reportCh <-chan rpMessage, deadline time.Time) (bool, error) {
+	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 	select {
 	case report := <-reportCh:
@@ -292,7 +293,6 @@ func (s *Endpoint) buildOutboundSegment(to string, sc serviceCenter, part userDa
 		to:          to,
 		recipient:   tpDestination,
 		smscAddress: sc.address,
-		target:      sc.target,
 		part:        part,
 		rpRef:       rpRef,
 		tpRef:       tpRef,
@@ -318,7 +318,7 @@ func isSIPURI(uri string) bool {
 }
 
 func (s *Endpoint) exchangeSegment(ctx context.Context, segment outboundSegment) (submitResponse, error) {
-	resp, err := s.sess.Exchange(ctx, segment.msg)
+	resp, deadline, err := s.exchangeRelay(ctx, segment.msg)
 	if err != nil {
 		s.removePending(segment.callID)
 		s.releaseReference(segment.rpRef)
@@ -329,5 +329,20 @@ func (s *Endpoint) exchangeSegment(ctx context.Context, segment outboundSegment)
 		s.releaseReference(segment.rpRef)
 		return submitResponse{}, fmt.Errorf("sending SMS: unexpected response: %w", sip.NewResponseError(resp))
 	}
-	return submitResponseFromMessage(resp), nil
+	response := submitResponseFromMessage(resp)
+	response.reportDeadline = deadline
+	return response, nil
+}
+
+// TS 24.341 section 5.3.1.1: TR1M starts when the RP message goes out,
+// not on SIP acceptance. Keep the ordinary 32s Timer F ceiling for SMS
+// even when the IMS profile uses the longer UE timers for other requests.
+func (s *Endpoint) exchangeRelay(ctx context.Context, msg sip.Message) (sip.Message, time.Time, error) {
+	var deadline time.Time
+	tr1 := s.submitReportTimeout()
+	response, err := s.sess.ExchangeWithOptions(ctx, msg, session.ExchangeOptions{
+		TimerFLimit: min(32*time.Second, tr1-time.Nanosecond),
+		OnSent:      func(sent time.Time) { deadline = sent.Add(tr1) },
+	})
+	return response, deadline, err
 }

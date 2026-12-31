@@ -196,7 +196,7 @@ func (s informationalState) initiatorHeader(messageID uint32) ike.Header {
 }
 
 func (s informationalState) sealInitiatorRequest(messageID uint32, payloads []ike.Payload) ([][]byte, error) {
-	return sealIKEPackets(s.ike, s.initiatorHeader(messageID), payloads, s.localInitiator, s.ikeFragmentationSupported)
+	return s.ike.SealIKEFragments(s.initiatorHeader(messageID), payloads, s.localInitiator, ikeFragmentSize(s.peer, s.useNATT, s.ikeFragmentationSupported))
 }
 
 func (s informationalState) peerInitiator() bool {

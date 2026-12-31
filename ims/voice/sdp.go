@@ -195,11 +195,17 @@ type sdpPreconditionUpdateState struct {
 }
 
 func buildSDPPreconditionUpdate(cfg Config, state sdpPreconditionUpdateState) ([]byte, error) {
-	selected, ok := chooseCodec(state.answer, cfg.Codecs)
-	if !ok {
+	// A QoS update must retain the negotiated format even if the peer
+	// also listed codecs outside this call's offer.
+	if !state.media.Negotiated {
 		return nil, errors.New("building voice precondition SDP update: no compatible codec")
 	}
-	dtmf, hasDTMF := chooseTelephoneEventForClock(state.answer, cfg.Codecs, selected.ClockRate)
+	selected := audioCodecConfig(state.media.AudioFormat)
+	var dtmf AudioCodecConfig
+	hasDTMF := state.media.DTMF != nil
+	if hasDTMF {
+		dtmf = audioCodecConfig(*state.media.DTMF)
+	}
 	localIP := state.localIP
 	if localIP == nil || localIP.IsUnspecified() {
 		localIP = net.IPv4(0, 0, 0, 0)
@@ -527,6 +533,49 @@ func appendRejectedMediaLine(b *strings.Builder, media sdpMediaLine) {
 func appendRTCPBandwidth(b *strings.Builder, rs int, rr int) {
 	fmt.Fprintf(b, "b=RS:%d\r\n", rs)
 	fmt.Fprintf(b, "b=RR:%d\r\n", rr)
+}
+
+// negotiateSDPAnswer matches against the actual offer for this exchange.
+// RFC 3264 §§6.1, 7 allow extra formats and different dynamic payload
+// numbers in the answer, but only a common format can be sent.
+func negotiateSDPAnswer(localSDP []byte, answer sdpOffer) (NegotiatedMedia, bool) {
+	var offer sdpOffer
+	if err := offer.UnmarshalText(localSDP); err != nil || !strings.EqualFold(offer.Profile, answer.Profile) {
+		return NegotiatedMedia{}, false
+	}
+	codecs := make([]AudioCodecConfig, 0, len(offer.Codecs))
+	for _, payload := range offer.Payloads {
+		if codec, ok := offer.Codecs[payload]; ok {
+			codecs = append(codecs, codec)
+		}
+	}
+	for _, payload := range answer.Payloads {
+		remote, ok := answer.Codecs[payload]
+		if !ok || remote.Name == CodecTelephoneEvent {
+			continue
+		}
+		// When the peer reuses an offered AMR payload number, it must
+		// keep that payload's layout and any explicit mode-set.
+		candidates := codecs
+		if offered, mapped := offer.Codecs[payload]; mapped && (remote.Name == CodecAMR || remote.Name == CodecAMRWB) {
+			candidates = []AudioCodecConfig{offered}
+		}
+		for _, local := range candidates {
+			selected, ok := negotiateAudioCodec(local, remote)
+			if !ok {
+				continue
+			}
+			if selected.Name == CodecAMR || selected.Name == CodecAMRWB {
+				if local.OctetAlign != remote.OctetAlign || local.ModeSet != "" && local.ModeSet != remote.ModeSet {
+					continue
+				}
+			}
+			selected.PayloadTypes = []int{payload}
+			dtmf, hasDTMF := chooseTelephoneEventForClock(answer, codecs, selected.ClockRate)
+			return negotiatedMedia(answer, selected, nonZeroDuration(answer.PTime, offer.PTime), nonZeroDuration(answer.MaxPTime, offer.MaxPTime), dtmf, hasDTMF), true
+		}
+	}
+	return NegotiatedMedia{}, false
 }
 
 func negotiatedMedia(remote sdpOffer, selected AudioCodecConfig, ptime, maxptime time.Duration, dtmf AudioCodecConfig, hasDTMF bool) NegotiatedMedia {

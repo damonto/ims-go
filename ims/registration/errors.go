@@ -20,6 +20,7 @@ var (
 
 type initialRegistrationRequired struct {
 	retryAfter time.Duration
+	retryAt    time.Time // absolute probation deadline from reginfo
 }
 
 func (e *initialRegistrationRequired) Error() string {

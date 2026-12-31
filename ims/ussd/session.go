@@ -11,6 +11,10 @@ import (
 	"github.com/damonto/ims-go/ims/sip"
 )
 
+const maxPendingMessages = 16
+
+// Events delivers dialog messages in order and closes on termination. A slow
+// reader can miss intermediate messages. A final message has its own slot.
 func (s *Session) Events() <-chan Message {
 	return s.events
 }
@@ -20,39 +24,31 @@ func (s *Session) CloseLocal() {
 }
 
 func (s *Session) Reply(ctx context.Context, text string) error {
-	if err := s.ensureActive(); err != nil {
-		return fmt.Errorf("replying USSD: %w", err)
-	}
-	payload, err := s.marshalDialogPayload(Message{Text: text, Language: s.currentLanguage()})
-	if err != nil {
-		return fmt.Errorf("replying USSD: encoding XML payload: %w", err)
-	}
-	msg := s.buildDialogRequest("INFO", payload)
-	msg.Headers.Add("Info-Package", infoPackage)
-	msg.Headers.Add("Content-Disposition", infoPackageDisposition)
-	msg.Headers.Add("Content-Type", xmlContentType)
-	if queued, err := s.queueInitialRequest(ctx, msg, sessionActionReplyUSSD, false); queued || err != nil {
-		return err
-	}
-	return s.exchange(ctx, msg, sessionActionReplyUSSD)
+	return s.reply(ctx, Message{Text: text})
 }
 
 func (s *Session) ReplyError(ctx context.Context, errorCode int) error {
+	return s.reply(ctx, Message{ErrorCode: normalizeErrorCode(errorCode)})
+}
+
+func (s *Session) reply(ctx context.Context, reply Message) error {
 	if err := s.ensureActive(); err != nil {
 		return fmt.Errorf("replying USSD: %w", err)
 	}
-	payload, err := (xmlBody{Message: Message{Language: s.currentLanguage(), ErrorCode: normalizeErrorCode(errorCode)}}).MarshalText()
+	reply.Language = s.currentLanguage()
+	payload, err := s.marshalDialogPayload(reply)
 	if err != nil {
-		return fmt.Errorf("replying USSD: encoding error payload: %w", err)
+		return fmt.Errorf("replying USSD: encoding XML payload: %w", err)
 	}
+	return s.sendOrQueue(ctx, s.buildInfo(payload), sessionActionReplyUSSD)
+}
+
+func (s *Session) buildInfo(payload []byte) sip.Message {
 	msg := s.buildDialogRequest("INFO", payload)
 	msg.Headers.Add("Info-Package", infoPackage)
 	msg.Headers.Add("Content-Disposition", infoPackageDisposition)
 	msg.Headers.Add("Content-Type", xmlContentType)
-	if queued, err := s.queueInitialRequest(ctx, msg, sessionActionReplyUSSD, false); queued || err != nil {
-		return err
-	}
-	return s.exchange(ctx, msg, sessionActionReplyUSSD)
+	return msg
 }
 
 func (s *Session) End(ctx context.Context, text string) error {
@@ -71,14 +67,7 @@ func (s *Session) End(ctx context.Context, text string) error {
 	if len(payload) > 0 {
 		msg.Headers.Add("Content-Type", xmlContentType)
 	}
-	if queued, err := s.queueInitialRequest(ctx, msg, sessionActionEndUSSD, true); queued || err != nil {
-		return err
-	}
-	if err := s.exchange(ctx, msg, sessionActionEndUSSD); err != nil {
-		return err
-	}
-	s.finish(false)
-	return nil
+	return s.sendOrQueue(ctx, msg, sessionActionEndUSSD)
 }
 
 func (s *Session) EndError(ctx context.Context, errorCode int) error {
@@ -91,33 +80,12 @@ func (s *Session) EndError(ctx context.Context, errorCode int) error {
 	}
 	msg := s.buildDialogRequest("BYE", payload)
 	msg.Headers.Add("Content-Type", xmlContentType)
-	if queued, err := s.queueInitialRequest(ctx, msg, sessionActionEndUSSD, true); queued || err != nil {
-		return err
-	}
-	if err := s.exchange(ctx, msg, sessionActionEndUSSD); err != nil {
-		return err
-	}
-	s.finish(false)
-	return nil
+	return s.sendOrQueue(ctx, msg, sessionActionEndUSSD)
 }
 
-func (s *Session) endDirect(ctx context.Context, text string) error {
-	var payload []byte
-	if strings.TrimSpace(text) != "" {
-		encoded, err := s.marshalDialogPayload(Message{Text: text, Language: s.currentLanguage(), Final: true})
-		if err != nil {
-			return fmt.Errorf("ending USSD: encoding XML payload: %w", err)
-		}
-		payload = encoded
-	}
-	msg := s.buildDialogRequest("BYE", payload)
-	if len(payload) > 0 {
-		msg.Headers.Add("Content-Type", xmlContentType)
-	}
-	if err := s.exchange(ctx, msg, sessionActionEndUSSD); err != nil {
-		return err
-	}
-	return nil
+// Discard an unaccepted outgoing dialog without queuing an application reply.
+func (s *Session) endDirect(ctx context.Context) error {
+	return s.exchange(ctx, s.buildDialogRequest("BYE", nil), sessionActionEndUSSD)
 }
 
 func (s *Session) marshalDialogPayload(msg Message) ([]byte, error) {
@@ -197,48 +165,48 @@ func (s *Session) waitForACK(ctx context.Context) error {
 }
 
 func (s *Session) exchange(ctx context.Context, msg sip.Message, action sessionAction) error {
-	releaseInfo := false
-	if strings.EqualFold(msg.Method(), "INFO") {
-		if err := s.beginInfoExchange(action); err != nil {
+	var infoCSeq int64
+	if msg.Method() == "INFO" {
+		infoCSeq = sip.CSeqNumber(msg.Header("CSeq"))
+		if err := s.beginInfoExchange(action, infoCSeq); err != nil {
 			return err
 		}
-		releaseInfo = true
-		defer func() {
-			if releaseInfo {
-				s.releaseInfoExchange()
-			}
-		}()
 	}
 	if err := s.waitForACK(ctx); err != nil {
+		if infoCSeq != 0 {
+			s.releaseInfoExchange(infoCSeq)
+		}
 		return fmt.Errorf("%s: %w", action, err)
 	}
 	// RFC 3261 section 15.1.1 terminates the session when BYE is handed
 	// to the client transaction, independently of the eventual response.
-	if strings.EqualFold(msg.Method(), "BYE") {
+	if msg.Method() == "BYE" {
 		s.finish(false)
 	}
 	resp, err := s.endpoint.sess.Exchange(ctx, msg)
-	if err != nil {
-		if imssession.TransactionTimerExpired(err, "B") || imssession.TransactionTimerExpired(err, "F") {
-			s.finish(false)
+	status := resp.StatusCode()
+	if err == nil {
+		if status >= 200 && status < 300 {
+			return nil // Only the next incoming INFO releases the gate.
 		}
-		return fmt.Errorf("%s: %w", action, err)
+		err = fmt.Errorf("unexpected response: %w", sip.NewResponseError(resp))
 	}
-	if resp.StatusCode() < 200 || resp.StatusCode() >= 300 {
-		if ussdDialogTerminatedByResponse(resp.StatusCode()) {
-			s.finish(false)
+	if infoCSeq != 0 {
+		// An automatic confirmation has no caller that can retry it.
+		if action == sessionActionConfirmUSSD || ussdDialogTerminatedByResponse(status) || imssession.TransactionTimerExpired(err, "F") {
+			err = errors.Join(err, s.finishError(false, infoCSeq))
+		} else {
+			s.releaseInfoExchange(infoCSeq)
 		}
-		return fmt.Errorf("%s: unexpected response: %w", action, sip.NewResponseError(resp))
 	}
-	releaseInfo = false
-	return nil
+	return fmt.Errorf("%s: %w", action, err)
 }
 
 func ussdDialogTerminatedByResponse(status int) bool {
 	return status == sipStatusCallTransactionDoesNotExist || status == sipStatusRequestTimeout
 }
 
-func (s *Session) beginInfoExchange(action sessionAction) error {
+func (s *Session) beginInfoExchange(action sessionAction, seq int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch s.state {
@@ -251,18 +219,25 @@ func (s *Session) beginInfoExchange(action sessionAction) error {
 	default:
 		s.state = sessionStateInfoInFlight
 	}
+	s.infoCSeq = seq
 	return nil
 }
 
-func (s *Session) releaseInfoExchange() {
+// A peer may advance the dialog before the previous INFO gets its response.
+// Only a peer request (seq == 0) may release a different exchange.
+func (s *Session) releaseInfoExchange(seq int64) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if seq != 0 && seq != s.infoCSeq {
+		return
+	}
+	s.infoCSeq = 0
 	switch s.state {
 	case sessionStateInfoInFlight:
 		s.state = sessionStateActive
 	case sessionStateWaitingACKInfoInFlight:
 		s.state = sessionStateWaitingACK
 	}
-	s.mu.Unlock()
 }
 
 func (s *Session) buildACK() sip.Message {
@@ -310,37 +285,42 @@ func (s *Session) emit(msg Message) {
 		s.mu.Unlock()
 		return
 	}
-	dropped := false
-	select {
-	case s.events <- msg:
-	default:
-		dropped = true
+	// Senders serialize under mu. Reserve the extra slot for the BYE body.
+	if len(s.events) < cap(s.events) && (msg.Final || len(s.events) < maxPendingMessages) {
+		s.events <- msg
+		s.mu.Unlock()
+		return
 	}
 	s.mu.Unlock()
-	if dropped {
-		s.endpoint.logger.Debug("dropping USSD event", "call_id", s.callID, "text", msg.Text)
-	}
+	s.endpoint.logger.Debug("dropping USSD event", "call_id", s.callID)
 }
 
-func (s *Session) markACK() *queuedRequest {
+func (s *Session) markACK() (pending *queuedRequest, confirm bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.acked {
-		return nil
+	if s.acked || s.state == sessionStateClosed {
+		return nil, false
 	}
 	s.acked = true
+	if s.inviteOKStop != nil {
+		close(s.inviteOKStop)
+		s.inviteOKStop = nil
+	}
 	switch s.state {
 	case sessionStateWaitingACK:
 		s.state = sessionStateActive
 	case sessionStateWaitingACKInfoInFlight:
 		s.state = sessionStateInfoInFlight
 	}
-	pending := s.pendingInitial
+	pending = s.pendingInitial
 	s.pendingInitial = nil
 	if s.ackCh != nil {
 		close(s.ackCh)
 	}
-	return pending
+	// TS 24.390 section 4.5.5.2 gives the application a chance to
+	// reject the notification before we send a default confirmation.
+	confirm = pending == nil && s.networkInitiated && s.responseKind == dialogKindNotify && s.state == sessionStateActive
+	return pending, confirm
 }
 
 func (s *Session) setDialogKind(payload Message) {
@@ -354,14 +334,14 @@ func (s *Session) setDialogKind(payload Message) {
 }
 
 func (s *Session) finish(fromNetwork bool) {
-	if err := s.finishError(fromNetwork); err != nil {
+	if err := s.finishError(fromNetwork, 0); err != nil {
 		s.endpoint.logger.Warn("closing USSD session resources failed", "call_id", s.callID, "err", err)
 	}
 }
 
-func (s *Session) finishError(fromNetwork bool) error {
+func (s *Session) finishError(fromNetwork bool, infoCSeq int64) error {
 	s.mu.Lock()
-	if s.state == sessionStateClosed {
+	if s.state == sessionStateClosed || (infoCSeq != 0 && infoCSeq != s.infoCSeq) {
 		s.mu.Unlock()
 		return nil
 	}
@@ -383,7 +363,7 @@ func (s *Session) finishError(fromNetwork bool) error {
 		closeErr = s.dialogAttachment.Close()
 		s.dialogAttachment = nil
 	}
-	s.endpoint.removeSession(s.sessionKey())
+	s.endpoint.removeSession(s)
 	s.closeEvents()
 	s.endpoint.logger.Debug("ended USSD session", "call_id", s.callID, "from_network", fromNetwork)
 	return closeErr
@@ -399,7 +379,14 @@ func (s *Session) setDeliveringInvite(active bool) {
 	s.mu.Unlock()
 }
 
-func (s *Session) queueInitialRequest(ctx context.Context, msg sip.Message, action sessionAction, final bool) (bool, error) {
+func (s *Session) sendOrQueue(ctx context.Context, msg sip.Message, action sessionAction) error {
+	if queued, err := s.queueInitialRequest(ctx, msg, action); queued || err != nil {
+		return err
+	}
+	return s.exchange(ctx, msg, action)
+}
+
+func (s *Session) queueInitialRequest(ctx context.Context, msg sip.Message, action sessionAction) (bool, error) {
 	timeout, err := queuedRequestTimeout(ctx)
 	if err != nil {
 		return false, fmt.Errorf("%s: %w", action, err)
@@ -418,7 +405,6 @@ func (s *Session) queueInitialRequest(ctx context.Context, msg sip.Message, acti
 	s.pendingInitial = &queuedRequest{
 		msg:     msg,
 		action:  action,
-		final:   final,
 		timeout: timeout,
 	}
 	return true, nil
@@ -524,7 +510,12 @@ func (s *Session) handleRequest(ctx context.Context, req imssession.Request) err
 			s.endpoint.logger.Debug("ignoring ACK with mismatched CSeq", "call_id", s.callID, "cseq", req.Message.Header("CSeq"), "invite_cseq", s.inviteSeq)
 			return nil
 		}
-		s.handleACK()
+		pending, confirm := s.markACK()
+		if pending != nil {
+			s.sendQueued(pending)
+		} else if confirm {
+			return s.confirmNotification()
+		}
 		return nil
 	case "INFO":
 		return s.handleInfo(ctx, req)
@@ -562,33 +553,27 @@ func (s *Session) recordRemoteCSeq(msg sip.Message) (bool, int, string) {
 	return false, 0, ""
 }
 
-func (s *Session) handleACK() {
-	s.stopInviteOKRetransmit()
-	pending := s.markACK()
-	if pending == nil {
-		return
+func (s *Session) confirmNotification() error {
+	body, err := (xmlBody{Message: Message{Language: s.currentLanguage(), Notify: true}}).MarshalText()
+	if err != nil {
+		return err
 	}
+	s.sendQueued(&queuedRequest{
+		msg:     s.buildInfo(body),
+		action:  sessionActionConfirmUSSD,
+		timeout: s.endpoint.sess.TransactionTimers().TF,
+	})
+	return nil
+}
+
+func (s *Session) sendQueued(pending *queuedRequest) {
 	s.endpoint.startBackgroundTask(func(done <-chan struct{}) {
 		ctx, cancel := contextWithDoneTimeout(done, pending.timeout)
 		defer cancel()
 		if err := s.exchange(ctx, pending.msg, pending.action); err != nil {
 			s.endpoint.logger.Warn("sending queued ussd response", "call_id", s.callID, "method", pending.msg.Method(), "err", err)
-			return
-		}
-		if pending.final {
-			s.finish(false)
 		}
 	})
-}
-
-func (s *Session) stopInviteOKRetransmit() {
-	s.mu.Lock()
-	stop := s.inviteOKStop
-	s.inviteOKStop = nil
-	s.mu.Unlock()
-	if stop != nil {
-		close(stop)
-	}
 }
 
 func (s *Session) handleInfo(ctx context.Context, req imssession.Request) error {
@@ -602,16 +587,22 @@ func (s *Session) handleInfo(ctx context.Context, req imssession.Request) error 
 	if err := s.endpoint.sess.WriteStatus(ctx, req, sipStatusOK, "OK"); err != nil {
 		return err
 	}
-	s.releaseInfoExchange()
+	s.releaseInfoExchange(0)
+	payload.Language = defaultValue(payload.Language, s.currentLanguage())
 	s.setLanguage(payload.Language)
 	s.setDialogKind(payload)
+	if payload.Notify && payload.ErrorCode == 0 {
+		if err := s.confirmNotification(); err != nil {
+			return err
+		}
+	}
 	s.emit(payload)
 	return nil
 }
 
 func (s *Session) handleBye(ctx context.Context, req imssession.Request) error {
 	defer s.finish(true)
-	s.releaseInfoExchange()
+	s.releaseInfoExchange(0)
 	var payload Message
 	hasPayload := len(req.Message.Body) > 0 || strings.TrimSpace(req.Message.Header("Content-Type")) != ""
 	if hasPayload {
@@ -621,11 +612,12 @@ func (s *Session) handleBye(ctx context.Context, req imssession.Request) error {
 			// section 15.1.2 requires a 2xx response and session termination.
 			s.endpoint.logger.Warn("ignoring invalid USSD BYE payload", "call_id", s.callID, "err", err)
 			hasPayload = false
-		} else if (!presence.hasErrorCode || decoded.ErrorCode == 0) && (!presence.hasText || !presence.hasLanguage) {
+		} else if (!presence.hasErrorCode || decoded.ErrorCode == 0) && !presence.hasText {
 			s.endpoint.logger.Warn("ignoring incomplete USSD BYE payload", "call_id", s.callID)
 			hasPayload = false
 		} else {
 			payload = decoded
+			payload.Language = defaultValue(payload.Language, s.currentLanguage())
 		}
 	}
 	if err := s.endpoint.sess.WriteStatus(ctx, req, sipStatusOK, "OK"); err != nil {

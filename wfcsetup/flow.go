@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net/url"
 )
 
 type flow interface {
@@ -14,6 +15,20 @@ type flow interface {
 }
 
 type flowFactory func(Request) (flow, bool, error)
+
+// A request URL may include an IMSI or access token. Keep the original
+// error available to errors.Is and errors.AsType without printing the URL.
+type privateRequestError struct{ cause error }
+
+func (e privateRequestError) Unwrap() error { return e.cause }
+func (e privateRequestError) Error() string { return "HTTP request failed" }
+
+func redactRequestURL(err error) error {
+	if _, ok := errors.AsType[*url.Error](err); ok {
+		return privateRequestError{cause: err}
+	}
+	return err
+}
 
 func logCloseError(logger *slog.Logger, action string, closer io.Closer) {
 	if err := closer.Close(); err != nil {
@@ -91,23 +106,24 @@ func configNotFoundResult(purpose Purpose) Result {
 	}
 }
 
-func resultError(result Result) error {
-	if result.Entitled {
-		return nil
+// Bound the decoded JSON, including the inflated contents of NSDS gzip
+// responses. Entitlement replies normally contain just a few records.
+const maxSetupResponseSize = 1 << 20
+
+func readSetupResponse(body io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(body, maxSetupResponseSize+1))
+	if err != nil {
+		return nil, err
 	}
-	err := ErrDenied
-	switch result.Action {
-	case ActionOpenWebsheet:
-		err = ErrUserActionRequired
-	case ActionWait:
-		err = ErrPending
+	if len(data) > maxSetupResponseSize {
+		return nil, errors.New("entitlement response exceeds 1 MiB")
 	}
-	return &Error{Err: err, Result: result}
+	return data, nil
 }
 
 func wrapResultError(result Result, err error) error {
 	if err == nil {
-		return resultError(result)
+		return nil
 	}
 	if _, ok := errors.AsType[*Error](err); ok {
 		return err

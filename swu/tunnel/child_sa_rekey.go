@@ -311,7 +311,7 @@ func (rs childSARekeyState) sealChildSARekeyRequest(messageID, newInboundSPI uin
 		Flags:        rs.initiatorFlag(),
 		MessageID:    messageID,
 	}
-	wires, err := sealIKEPackets(rs.ike, header, rs.childSARekeyRequestPayloads(newInboundSPI, nonceI, pfs), rs.localInitiator, rs.ikeFragmentationSupported)
+	wires, err := rs.ike.SealIKEFragments(header, rs.childSARekeyRequestPayloads(newInboundSPI, nonceI, pfs), rs.localInitiator, ikeFragmentSize(rs.peer, rs.useNATT, rs.ikeFragmentationSupported))
 	if err != nil {
 		return nil, fmt.Errorf("sealing create_child_sa request: %w", err)
 	}
@@ -327,7 +327,7 @@ func (rs childSARekeyState) sealChildSACreateRequest(messageID, newInboundSPI ui
 		Flags:        rs.initiatorFlag(),
 		MessageID:    messageID,
 	}
-	wires, err := sealIKEPackets(rs.ike, header, childSACreateRequestPayloads(rs.cfg, newInboundSPI, nonceI), rs.localInitiator, rs.ikeFragmentationSupported)
+	wires, err := rs.ike.SealIKEFragments(header, childSACreateRequestPayloads(rs.cfg, newInboundSPI, nonceI), rs.localInitiator, ikeFragmentSize(rs.peer, rs.useNATT, rs.ikeFragmentationSupported))
 	if err != nil {
 		return nil, fmt.Errorf("sealing create_child_sa request: %w", err)
 	}

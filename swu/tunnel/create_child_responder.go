@@ -729,7 +729,7 @@ func createChildSAInvalidKEPayloadNotify(dhGroup uint16) []ike.Payload {
 }
 
 func (s *Session) writeCreateChildSAResponse(state createChildSARequestState, messageID uint32, request []byte, payloads []ike.Payload, addr net.Addr) error {
-	wires, err := sealIKEPackets(state.ike, createChildSAResponseHeader(state, messageID), payloads, state.localInitiator, state.ikeFragmentationSupported)
+	wires, err := state.ike.SealIKEFragments(createChildSAResponseHeader(state, messageID), payloads, state.localInitiator, ikeFragmentSize(state.peer, state.useNATT, state.ikeFragmentationSupported))
 	if err != nil {
 		return fmt.Errorf("sealing create_child_sa response: %w", err)
 	}

@@ -36,7 +36,7 @@ func selectOfferCodecs(configured []AudioCodecConfig, offer MediaOffer) []AudioC
 	}
 	codecs := make([]AudioCodecConfig, 0, len(configured))
 	for _, codec := range configured {
-		if len(wantedCodecs) > 0 {
+		if len(offer.Codecs) > 0 {
 			if _, ok := wantedCodecs[codec.Name]; !ok {
 				continue
 			}
@@ -98,10 +98,6 @@ func filterTelephoneEventsForSpeech(codecs []AudioCodecConfig) []AudioCodecConfi
 	return out
 }
 
-func chooseCodec(remote sdpOffer, local []AudioCodecConfig) (AudioCodecConfig, bool) {
-	return chooseCodecPayloads(remote, local, nil)
-}
-
 func chooseCodecPayloads(remote sdpOffer, local []AudioCodecConfig, payloadTypes []int) (AudioCodecConfig, bool) {
 	if !strings.EqualFold(remote.Profile, defaultRTPProfile) {
 		return AudioCodecConfig{}, false
@@ -110,6 +106,9 @@ func chooseCodecPayloads(remote sdpOffer, local []AudioCodecConfig, payloadTypes
 	for _, payloadType := range payloadTypes {
 		wantedPayloads[payloadType] = struct{}{}
 	}
+	// TS 26.114 §6.2.2.3 table 6.3 prefers bandwidth-efficient AMR
+	// when the peer offers both layouts for the same codec.
+	var aligned AudioCodecConfig
 	for _, payload := range remote.Payloads {
 		if len(wantedPayloads) > 0 {
 			if _, ok := wantedPayloads[payload]; !ok {
@@ -120,20 +119,30 @@ func chooseCodecPayloads(remote sdpOffer, local []AudioCodecConfig, payloadTypes
 		if !ok || remoteCodec.Name == CodecTelephoneEvent {
 			continue
 		}
+		if aligned.Name != "" && (remoteCodec.Name != aligned.Name || remoteCodec.OctetAlign) {
+			continue
+		}
 		for _, localCodec := range local {
 			selected, ok := negotiateAudioCodec(localCodec, remoteCodec)
 			if !ok {
 				continue
 			}
 			selected.PayloadTypes = []int{payload}
+			if (selected.Name == CodecAMR || selected.Name == CodecAMRWB) && selected.OctetAlign {
+				aligned = selected
+				break
+			}
 			return selected, true
 		}
 	}
-	return AudioCodecConfig{}, false
+	return aligned, aligned.Name != ""
 }
 
 // AudioFormatCompatible reports whether local can send and receive the remote RTP format.
 func AudioFormatCompatible(local AudioCodecConfig, remote AudioFormat) bool {
+	if (remote.Codec == CodecAMR || remote.Codec == CodecAMRWB) && !supportedAMRLayout(remote.FMTP) {
+		return false
+	}
 	_, ok := negotiateAudioCodec(local, audioCodecConfig(remote))
 	return ok
 }
@@ -163,7 +172,6 @@ func negotiateAudioCodec(local, remote AudioCodecConfig) (AudioCodecConfig, bool
 
 	selected := cloneCodecConfig(local)
 	selected.Channels = max(remote.Channels, 1)
-	selected.OctetAlign = local.OctetAlign || remote.OctetAlign
 	if remote.ChAwRecv != nil {
 		selected.ChAwRecv = new(*remote.ChAwRecv)
 	}
@@ -171,9 +179,12 @@ func negotiateAudioCodec(local, remote AudioCodecConfig) (AudioCodecConfig, bool
 	var ok bool
 	switch selected.Name {
 	case CodecAMR, CodecAMRWB:
-		selected.ModeSet, ok = intersectModeSets(local.ModeSet, remote.ModeSet)
+		// RFC 4867 §8.3.1 binds both directions to the same layout and
+		// mode-set. Only use the local preference for an unrestricted offer.
+		selected.OctetAlign = remote.OctetAlign
+		selected.ModeSet, ok = amrModeSet(selected.Name, nonEmpty(remote.ModeSet, local.ModeSet))
 	case CodecEVS:
-		selected.ModeSet, ok = intersectModeSets(local.ModeSet, remote.ModeSet)
+		selected.ModeSet, ok = intersectModeSets(selected.Name, local.ModeSet, remote.ModeSet)
 		if !ok {
 			break
 		}
@@ -192,24 +203,64 @@ func negotiateAudioCodec(local, remote AudioCodecConfig) (AudioCodecConfig, bool
 	return selected, true
 }
 
-func intersectModeSets(local, remote string) (string, bool) {
+// CRCs, robust sorting and interleaving change the AMR packet layout.
+// The RTP reader and writer only implement the ordinary layouts.
+func supportedAMRLayout(fmtp string) bool {
+	var alignment string
+	for part := range strings.SplitSeq(fmtp, ";") {
+		name, value, _ := strings.Cut(part, "=")
+		value = strings.TrimSpace(value)
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "octet-align":
+			if value != "0" && value != "1" || alignment != "" && alignment != value {
+				return false
+			}
+			alignment = value
+		case "crc", "robust-sorting":
+			if value != "0" {
+				return false
+			}
+		case "interleaving":
+			return false
+		}
+	}
+	return true
+}
+
+func amrModeSet(codec AudioCodec, value string) (string, bool) {
+	if value == "" {
+		return "", true
+	}
+	modes, ok := parseModeSet(codec, value)
+	if !ok {
+		return "", false
+	}
+	// Accept range shorthand, but emit the comma-separated list required
+	// by RFC 4867 §§8.1–8.2. Preserve an explicit list in the offered order.
+	if strings.Contains(value, "-") {
+		return formatIntegerSet(modes), true
+	}
+	return value, true
+}
+
+func intersectModeSets(codec AudioCodec, local, remote string) (string, bool) {
 	local = strings.TrimSpace(local)
 	remote = strings.TrimSpace(remote)
 	if local == "" && remote == "" {
 		return "", true
 	}
 	if local == "" || remote == "" {
-		modes, ok := parseIntegerSet(local + remote)
+		modes, ok := parseModeSet(codec, local+remote)
 		if !ok {
 			return "", false
 		}
 		return formatIntegerSet(modes), true
 	}
-	localModes, ok := parseIntegerSet(local)
+	localModes, ok := parseModeSet(codec, local)
 	if !ok {
 		return "", false
 	}
-	remoteModes, ok := parseIntegerSet(remote)
+	remoteModes, ok := parseModeSet(codec, remote)
 	if !ok {
 		return "", false
 	}
@@ -238,18 +289,25 @@ func formatIntegerSet(set map[int]bool) string {
 	return strings.Join(values, ",")
 }
 
-func parseIntegerSet(value string) (map[int]bool, bool) {
+func parseModeSet(codec AudioCodec, value string) (map[int]bool, bool) {
+	// Bound both endpoints before expanding a peer's range. IR.92 §2.4.3.2
+	// defines eight AMR modes and nine AMR-WB modes. EVS mode-set refers
+	// to AMR-WB IO modes (TS 26.114 §10.2.1.10).
+	maxMode := 8
+	if codec == CodecAMR {
+		maxMode = 7
+	}
 	set := make(map[int]bool)
 	for part := range strings.SplitSeq(value, ",") {
 		left, right, hasRange := strings.Cut(strings.TrimSpace(part), "-")
-		start, ok := parseNonNegativeDecimal(left)
+		start, ok := parseBoundedDecimal(left, 0, maxMode)
 		if !ok {
 			return nil, false
 		}
 		end := start
 		if hasRange {
-			end, ok = parseNonNegativeDecimal(right)
-			if !ok || end < start {
+			end, ok = parseBoundedDecimal(right, start, maxMode)
+			if !ok {
 				return nil, false
 			}
 		}
@@ -611,6 +669,11 @@ func audioOfferBandwidthAS(cfg Config, codecs []AudioCodecConfig, localIP net.IP
 	}
 	bandwidth := 0
 	for _, codec := range codecs {
+		// The initial offer omits AMR mode-set, so it must cover every
+		// speech mode even when the local answer preference is narrower.
+		if codec.Name == CodecAMR || codec.Name == CodecAMRWB {
+			codec.ModeSet = ""
+		}
 		bandwidth = max(bandwidth, codecBandwidthAS(codec, localIP, ptime))
 	}
 	return bandwidth
@@ -624,42 +687,54 @@ func audioBandwidthAS(cfg Config, codec AudioCodecConfig, localIP net.IP, ptime 
 }
 
 func codecBandwidthAS(codec AudioCodecConfig, localIP net.IP, ptime time.Duration) int {
-	bitrate, payloadHeaderBytes := codecBandwidthParameters(codec)
-	if bitrate == 0 {
-		return 0
-	}
 	if ptime <= 0 {
-		ptime = 20 * time.Millisecond
+		ptime = defaultPTime
 	}
 	ipHeaderBytes := 20
 	if localIP.To4() == nil {
 		ipHeaderBytes = 40
 	}
-	const udpRTPHeaderBytes = 8 + 12
-	overheadKbps := float64((ipHeaderBytes+udpRTPHeaderBytes+payloadHeaderBytes)*8) / ptime.Seconds() / 1000
-	return int(math.Ceil(bitrate + overheadKbps))
-}
-
-func codecBandwidthParameters(codec AudioCodecConfig) (float64, int) {
+	packetBytes := int64(ipHeaderBytes + 8 + rtpHeaderSize)
+	var bitrate float64
 	channels := max(codec.Channels, 1)
 	switch codec.Name {
-	case CodecAMR:
-		if codec.OctetAlign {
-			return 12.2, 4
-		}
-		return 12.2, 2
-	case CodecAMRWB:
-		if codec.OctetAlign {
-			return 23.85, 4
-		}
-		return 23.85, 2
+	case CodecAMR, CodecAMRWB:
+		packetBytes += amrMaxPayloadBytes(codec, ptime)
 	case CodecEVS:
-		return evsMaximumBitrate(codec.Bitrate) * float64(channels), 2
+		bitrate = evsMaximumBitrate(codec.Bitrate) * float64(channels)
+		packetBytes += 2
 	case CodecPCMU:
-		return 64 * float64(channels), 0
+		bitrate = 64 * float64(channels)
 	default:
-		return 0, 0
+		return 0
 	}
+	return int(math.Ceil(bitrate + float64(packetBytes*bitsPerByte)/ptime.Seconds()/1000))
+}
+
+// TS 26.114 §6.2.5.2 and Annex K size every frame at the highest
+// negotiated speech mode, without redundancy or silence suppression.
+func amrMaxPayloadBytes(codec AudioCodecConfig, ptime time.Duration) int64 {
+	frameBits := amrFrameBits
+	if codec.Name == CodecAMRWB {
+		frameBits = amrWBFrameBits
+	}
+	highest := len(frameBits) - 2 // The final entry is a SID frame.
+	if modes, ok := parseModeSet(codec.Name, codec.ModeSet); ok {
+		highest = 0
+		for mode := range modes {
+			highest = max(highest, mode)
+		}
+	}
+
+	const frameTime = 20 * time.Millisecond
+	frames := int64(1 + (ptime-1)/frameTime)
+	if codec.OctetAlign {
+		// One CMR octet, then a ToC octet and a padded frame per entry.
+		return 1 + frames*int64(1+bytesForBits(frameBits[highest]))
+	}
+	// Bandwidth-efficient packing pads only the complete RTP payload.
+	bits := amrCMRBits + frames*int64(amrToCBits+frameBits[highest])
+	return (bits + bitsPerByte - 1) / bitsPerByte
 }
 
 func evsMaximumBitrate(bitrate string) float64 {
@@ -757,7 +832,7 @@ func applyCodecFMTP(codec AudioCodecConfig, fmtp string) AudioCodecConfig {
 func fmtpParam(fmtp, want string) string {
 	for _, part := range strings.Split(fmtp, ";") {
 		name, value, ok := strings.Cut(strings.TrimSpace(part), "=")
-		if ok && strings.EqualFold(name, want) {
+		if ok && strings.EqualFold(strings.TrimSpace(name), want) {
 			return strings.TrimSpace(value)
 		}
 	}
@@ -777,14 +852,7 @@ func fmtpSignedParam(fmtp, want string) (int, bool) {
 }
 
 func fmtpFlag(fmtp, want string) bool {
-	for _, part := range strings.Split(fmtp, ";") {
-		name, value, ok := strings.Cut(strings.TrimSpace(part), "=")
-		if !ok || !strings.EqualFold(name, want) {
-			continue
-		}
-		return strings.TrimSpace(value) == "1"
-	}
-	return false
+	return fmtpParam(fmtp, want) == "1"
 }
 
 func parseTelephoneEventMask(fmtp string) uint16 {

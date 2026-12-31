@@ -178,6 +178,9 @@ func (tt TransactionTimers) Normalized() (TransactionTimers, error) {
 	if tt.TM < 0 {
 		return TransactionTimers{}, errors.New("normalizing transaction timers: Timer M must be >= 0")
 	}
+	if tt.T1 > time.Duration(1<<63-1)/64 {
+		return TransactionTimers{}, errors.New("normalizing transaction timers: 64*T1 exceeds duration range")
+	}
 	defaults := DefaultTransactionTimers()
 	if tt.T1 == 0 {
 		tt.T1 = defaults.T1
@@ -252,6 +255,10 @@ func (tx *clientTransaction) start(ctx context.Context) error {
 		}
 		return transportErr
 	}
+	if tx.opts.OnSent != nil {
+		tx.opts.OnSent(time.Now())
+		tx.opts.OnSent = nil
+	}
 	go tx.run(deadline)
 	return nil
 }
@@ -259,6 +266,9 @@ func (tx *clientTransaction) start(ctx context.Context) error {
 func (tx *clientTransaction) initialTimer() (string, time.Duration) {
 	if tx.method == "INVITE" {
 		return "B", tx.timers.TB
+	}
+	if limit := tx.opts.TimerFLimit; limit > 0 {
+		return "F", min(tx.timers.TF, limit)
 	}
 	return "F", tx.timers.TF
 }
@@ -435,6 +445,9 @@ func (tx *clientTransaction) runInvite(deadline time.Time) {
 				stopTimer(timerB)
 			case resp.StatusCode() >= 200 && resp.StatusCode() < 300:
 				state = clientTransactionAccepted
+				if tx.opts.OnInviteAccepted != nil {
+					tx.opts.OnInviteAccepted(resp)
+				}
 				tx.deliverResponse(resp)
 				tx.awaitInviteAccepted(tx.timers.TM)
 				return

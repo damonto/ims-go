@@ -12,6 +12,8 @@ import (
 	"github.com/damonto/ims-go/swu/handshake"
 )
 
+const defaultAKAReauthLifetime = 12 * time.Hour
+
 type Config struct {
 	LocalAddr  string
 	RemoteAddr string
@@ -19,7 +21,13 @@ type Config struct {
 	// precedence when supplied and remains available for tests and callers
 	// that own a socket themselves.
 	ListenPacket func(context.Context, string, string) (net.PacketConn, error)
-	APN          string
+	// ListenESP optionally opens a dedicated raw ESP socket on the same
+	// underlay. It receives "ip4:50" or "ip6:50" and a local IP address.
+	// The session owns the returned socket. It must accept *net.IPAddr
+	// and exchange ESP payloads without IP headers. Raw sockets typically
+	// require privileges. Nil keeps the UDP-only data plane.
+	ListenESP func(context.Context, string, string) (net.PacketConn, error)
+	APN       string
 	// RequestDefaultAPN omits IDr so the ePDG selects the default APN.
 	// APN must be empty when this option is enabled.
 	RequestDefaultAPN                bool
@@ -59,6 +67,16 @@ type Config struct {
 	ChildSAByteRekeyMargin           uint64
 	AddKEToChildSARekey              bool
 	Logger                           *slog.Logger
+
+	// IKESAInitTimeout caps IKE_SA_INIT for one address. Zero allows the
+	// initial schedule to run to completion (15.5 seconds by default).
+	IKESAInitTimeout time.Duration
+	// AKAReauthLifetime caps the age of fast reauthentication state. Zero
+	// selects the Android-compatible 12 hour policy. The card must
+	// implement TimedAKAIdentityStorage for fast reauthentication.
+	AKAReauthLifetime time.Duration
+
+	defaultRetries bool
 }
 
 const (
@@ -114,6 +132,12 @@ func (c Config) Normalized() (Config, error) {
 	}
 	if c.AKAPrimeNetworkName == "" {
 		c.AKAPrimeNetworkName = defaultAKAPrimeNetworkName
+	}
+	if c.AKAReauthLifetime < 0 {
+		return Config{}, errors.New("normalizing swu config: aka reauthentication lifetime must be >= 0")
+	}
+	if c.AKAReauthLifetime == 0 {
+		c.AKAReauthLifetime = defaultAKAReauthLifetime
 	}
 	if !validPDNType(c.PDNType) {
 		return Config{}, fmt.Errorf("normalizing swu config: invalid pdn type %d", c.PDNType)
@@ -229,9 +253,13 @@ func (c Config) Normalized() (Config, error) {
 		c.LivenessTimeout = defaultLivenessTimeout
 	}
 	if len(c.IKERetransmitDelays) == 0 {
+		c.defaultRetries = true
 		c.IKERetransmitDelays = append([]time.Duration(nil), defaultIKERetransmitDelays...)
 	} else {
 		c.IKERetransmitDelays = append([]time.Duration(nil), c.IKERetransmitDelays...)
+	}
+	if c.IKESAInitTimeout < 0 {
+		return Config{}, errors.New("normalizing swu config: ike sa init timeout must be >= 0")
 	}
 	if err := validateRetransmitDelays("ike retransmit delays", c.IKERetransmitDelays); err != nil {
 		return Config{}, fmt.Errorf("normalizing swu config: %w", err)

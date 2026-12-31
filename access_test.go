@@ -5,7 +5,10 @@ import (
 	"errors"
 	"net"
 	"strings"
+	"syscall"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	imsvoice "github.com/damonto/ims-go/ims/voice"
 	"github.com/damonto/ims-go/ipsec"
@@ -591,5 +594,83 @@ func testVoWiFiConfig(epdg string, tunnel swutunnel.Config) Config {
 			EPDG:   epdg,
 			Tunnel: tunnel,
 		}),
+	}
+}
+
+func TestPCSCFDialFailover(t *testing.T) {
+	for _, tc := range []struct {
+		errno syscall.Errno
+		retry bool
+	}{
+		{syscall.ECONNREFUSED, true}, {syscall.ENETUNREACH, true}, {syscall.EHOSTUNREACH, true}, {syscall.EACCES, false}, {syscall.EADDRNOTAVAIL, false},
+	} {
+		t.Run(tc.errno.Error(), func(t *testing.T) {
+			last := errors.New("second peer")
+			stub := &pcscfReselectingAccessStub{openErrors: []error{&net.OpError{Op: "dial", Net: "tcp", Err: tc.errno}, last}}
+			err := (&Client{}).openIMSWithPCSCFFailover(t.Context(), &connectSetup{access: stub})
+			if (stub.selectCalls == 1) != tc.retry || errors.Is(err, last) != tc.retry || !errors.Is(err, tc.errno) {
+				t.Errorf("selects=%d err=%v", stub.selectCalls, err)
+			}
+		})
+	}
+}
+
+type bearerPDN struct {
+	imsPDNSessionStub
+	wait func(context.Context, lte.VoiceFlow) (<-chan struct{}, error)
+}
+
+func (p *bearerPDN) WaitVoiceBearer(ctx context.Context, flow lte.VoiceFlow) (<-chan struct{}, error) {
+	return p.wait(ctx, flow)
+}
+
+func TestVoLTEVoiceBearer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := &voLTEAccess{pdn: &imsPDNSessionStub{}, sipLocalIP: net.ParseIP("192.0.2.1"), bearerTimeout: time.Second}
+		media := imsvoice.MediaConfig{RemoteIP: net.ParseIP("192.0.2.2"), LocalPort: 40000, RemotePort: 50000}
+		if a.voiceBearerWaiter() != nil {
+			t.Fatal("unexpected bearer waiter on a PDN without feedback")
+		}
+		a.requireBearer = true
+		if _, err := a.voiceBearerWaiter()(t.Context(), media); err == nil {
+			t.Fatal("strict mode accepted missing feedback")
+		}
+		pdn := &bearerPDN{wait: func(ctx context.Context, flow lte.VoiceFlow) (<-chan struct{}, error) {
+			if !flow.LocalIP.Equal(a.sipLocalIP) || !flow.RemoteIP.Equal(media.RemoteIP) || flow.LocalPort != 40000 || flow.RemotePort != 50000 {
+				t.Fatalf("unexpected bearer flow: %+v", flow)
+			}
+			flow.LocalIP[15] = 0
+			flow.RemoteIP[15] = 0
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}}
+		a.pdn = pdn
+		wait := a.voiceBearerWaiter()
+		if _, err := wait(t.Context(), media); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("missing establishment timeout: %v", err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := wait(ctx, media); !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancellation: %v", err)
+		}
+		if a.sipLocalIP[15] != 1 || media.RemoteIP[15] != 2 {
+			t.Fatal("provider received aliased addresses")
+		}
+	})
+}
+
+func TestVoLTECurrentAccessNetworkInfo(t *testing.T) {
+	value := testVoLTEPANI
+	c := &Client{cfg: Config{Access: VoLTE(lte.Config{CurrentAccessNetworkInfo: func() string { return value }})}}
+	get := c.buildRegistrationConfig(ServiceConfig{}, imsSecurity{}).CurrentAccessNetworkInfo
+	if got := get(); got != value {
+		t.Fatalf("PANI = %q, want %q", got, value)
+	}
+	for _, invalid := range []string{"", testVoLTEPANI + "\r\nX-Header: injected", "IEEE-802.11", "3GPP-NR-FDD"} {
+		value = invalid
+		if got := get(); got != "" {
+			t.Fatalf("invalid PANI = %q", got)
+		}
 	}
 }

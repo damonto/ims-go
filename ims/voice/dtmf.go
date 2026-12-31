@@ -198,6 +198,12 @@ func (c *Call) writeDTMFRTPPacket(ctx context.Context, transport MediaTransport,
 	if err != nil {
 		return fmt.Errorf("sending dtmf: %w", err)
 	}
+	c.mu.Lock()
+	ready := c.mediaBearerReadyLocked()
+	c.mu.Unlock()
+	if !ready {
+		return errMediaBearerUnavailable
+	}
 	if err := transport.WritePacket(ctx, wire); err != nil {
 		return fmt.Errorf("sending dtmf: %w", err)
 	}

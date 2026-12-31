@@ -442,17 +442,17 @@ func buildMultipartInviteBody(boundary string, locationID string, sdp []byte, pi
 }
 
 func includePIDFForInvite(cfg Config, req DialRequest) bool {
-	if req.Emergency {
-		return slices.Contains(cfg.GeolocationPIDFInvite, GeolocationPIDFEmergencyWiFi)
+	if cfg.GeolocationCountry == "" {
+		return false
 	}
-	if slices.Contains(cfg.GeolocationPIDFInvite, GeolocationPIDFNonEmergencyWiFi) {
+	if pidf.Enabled(cfg.GeolocationPIDFInvite, cfg.CellularAccess, req.Emergency) {
 		return true
 	}
-	return slices.Contains(cfg.PIDFShortCodes, normalizeDialString(req.To))
+	return !req.Emergency && slices.Contains(cfg.PIDFShortCodes, normalizeDialString(req.To))
 }
 
 func includeCurrentLocationDiscoveryForInvite(cfg Config, req DialRequest) bool {
-	return req.Emergency && slices.Contains(cfg.GeolocationPIDFInvite, GeolocationPIDFEmergencyWiFi)
+	return req.Emergency && includePIDFForInvite(cfg, req)
 }
 
 func isEmergencyServiceURN(value string) bool {

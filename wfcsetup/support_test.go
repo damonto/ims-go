@@ -46,6 +46,45 @@ func (c testCard) AKA(context.Context, []byte, []byte) (usim.AKAResult, error) {
 	return c.aka, c.akaErr
 }
 
+func TestSetupRequestErrorsKeepCredentialsPrivate(t *testing.T) {
+	const secret = "private-credential"
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, context.Canceled
+	})}
+	telus := telusClient{Card: testCard{mcc: "302", mnc: "220"}, HTTPClient: client}
+	_, err := telus.queryEntitlement(t.Context(), secret)
+	if !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), telus.Card.IMSI()) {
+		t.Fatalf("unexpected cancellation error: %v", err)
+	}
+
+	client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusForbidden, Body: io.NopCloser(strings.NewReader(secret))}, nil
+	})
+	for _, tt := range []struct {
+		name string
+		run  func() error
+	}{
+		{"telus access", func() error {
+			_, err := telus.exchangeChallenge(t.Context(), "response")
+			return err
+		}},
+		{"telus entitlement", func() error {
+			_, err := telus.queryEntitlement(t.Context(), secret)
+			return err
+		}},
+		{"o2", func() error {
+			_, err := (o2UKClient{HTTPClient: client}).post(t.Context(), nil)
+			return err
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := tt.run(); err == nil || !strings.Contains(err.Error(), "403") || strings.Contains(err.Error(), secret) {
+				t.Fatalf("want HTTP status without response body, got %v", err)
+			}
+		})
+	}
+}
+
 func TestHTTPBodyCloseErrorDoesNotOverrideSuccessfulResult(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -291,6 +330,14 @@ func TestSamePLMNDigitsMatchesZeroPaddedMNC(t *testing.T) {
 			want:       true,
 		},
 		{
+			name:          "known three digit MNC is distinct",
+			profileMCC:    "234",
+			profileMNC:    "10",
+			cardMCC:       "234",
+			cardMNC:       "010",
+			cardMNCLength: 3,
+		},
+		{
 			name:       "different mcc does not match",
 			profileMCC: "235",
 			profileMNC: "10",
@@ -439,6 +486,25 @@ func TestCanadaPortalMatching(t *testing.T) {
 			_, got := canadaPortalForCard(tt.card)
 			if got != tt.match {
 				t.Fatalf("canadaPortalForCard() match = %t, want %t", got, tt.match)
+			}
+		})
+	}
+}
+
+func TestSetupResponseSizeLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		size    int
+		wantErr bool
+	}{
+		{"at limit", maxSetupResponseSize, false},
+		{"over limit", maxSetupResponseSize + 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := strings.NewReader(strings.Repeat("x", tc.size))
+			got, err := readSetupResponse(body)
+			if (err != nil) != tc.wantErr || (err == nil && len(got) != tc.size) {
+				t.Fatalf("read %d bytes, err = %v", len(got), err)
 			}
 		})
 	}

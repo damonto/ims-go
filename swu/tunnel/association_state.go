@@ -2,7 +2,6 @@ package tunnel
 
 import (
 	"errors"
-	"net"
 	"time"
 
 	"github.com/damonto/ims-go/ipsec/esp"
@@ -103,8 +102,7 @@ func (s *Session) discardChildSecurityAssociations(cause error) {
 	s.mu.Lock()
 	s.connected = false
 	s.connecting = false
-	s.useNATT = false
-	s.ikeFragmentationSupported = false
+	// The IKE SA and its negotiated framing survive Child SA deletion.
 	s.tunnel = Info{}
 	s.outboundESP = esp.Codec{}
 	s.inboundESP = esp.Codec{}
@@ -132,10 +130,8 @@ func (s *Session) discardChildSecurityAssociations(cause error) {
 func (s *Session) failSecurityAssociations(cause error) {
 	s.discardSecurityAssociations(cause)
 	s.closeSession()
-	if s.owned && s.conn != nil {
-		if err := s.conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
-			s.logger.Warn("closing failed SWu packet connection", "err", err)
-		}
+	if err := s.closeSockets(); err != nil {
+		s.logger.Warn("closing failed SWu packet connections", "err", err)
 	}
 }
 

@@ -14,6 +14,10 @@ func TestMSISDN(t *testing.T) {
 			want:  "+12242255559",
 		},
 		{
+			name: "telephone separators", value: "tel:+1-(202).555-0100", want: "+12025550100",
+		}, {name: "formatted SIP phone", value: "sip:+1-202-555-0100@example.test;user=phone", want: "+12025550100"},
+		{name: "ordinary SIP name", value: "sip:1-20@example.test"},
+		{
 			name:  "tel name addr",
 			value: "<tel:+12242255559>;tag=remote",
 			want:  "+12242255559",

@@ -23,6 +23,7 @@ func TestRetransmitDelays(t *testing.T) {
 		want []time.Duration
 	}{
 		{name: "default schedule", want: defaultIKERetransmitDelays},
+		{name: "explicit long schedule", cfg: Config{IKERetransmitDelays: defaultIKERetransmitDelays}, want: defaultIKERetransmitDelays},
 		{
 			name: "custom schedule",
 			cfg: Config{IKERetransmitDelays: []time.Duration{
@@ -42,6 +43,13 @@ func TestRetransmitDelays(t *testing.T) {
 			session := &Session{cfg: cfg}
 			if got := session.ikeRetransmitDelays(); !slices.Equal(got, tt.want) {
 				t.Fatalf("ikeRetransmitDelays() = %v, want %v", got, tt.want)
+			}
+			wantInit := tt.want
+			if len(tt.cfg.IKERetransmitDelays) == 0 {
+				wantInit = []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}
+			}
+			if got := session.ikeSAInitDelays(); !slices.Equal(got, wantInit) {
+				t.Fatalf("ikeSAInitDelays() = %v, want %v", got, wantInit)
 			}
 		})
 	}

@@ -103,10 +103,17 @@ type Result struct {
 	Entitled   bool
 	Pending    bool
 	RetryAfter time.Duration
-	Websheet   *Websheet
-	E911       *E911Info
-	Token      *CarrierToken
-	MSISDN     string
+	// RefreshAfter is the normal polling interval after a successful check.
+	RefreshAfter time.Duration
+	// LocationChecked distinguishes unchecked NSDS authorization from an
+	// emergency address and terms check.
+	LocationChecked bool
+	// OptionalWebsheet is true for portals that permit attempting access first.
+	OptionalWebsheet bool
+	Websheet         *Websheet
+	E911             *E911Info
+	Token            *CarrierToken
+	MSISDN           string
 }
 
 type CarrierToken struct {
@@ -120,9 +127,7 @@ type Error struct {
 }
 
 func (e *Error) Error() string {
-	if e.Result.Websheet != nil && e.Result.Websheet.URL != "" {
-		return e.Err.Error() + ": " + e.Result.Websheet.URL
-	}
+	// Portal URLs can include bearer credentials. Keep them in Result only.
 	return e.Err.Error()
 }
 
@@ -203,4 +208,18 @@ type E911UpdateSupport struct {
 	Carrier                    string
 	RequiresExternalCredential bool
 	Reason                     string
+}
+
+// Clone detaches optional fields so callbacks cannot modify an activation result.
+func (r Result) Clone() Result {
+	if r.Websheet != nil {
+		r.Websheet = new(*r.Websheet)
+	}
+	if r.E911 != nil {
+		r.E911 = new(*r.E911)
+	}
+	if r.Token != nil {
+		r.Token = new(*r.Token)
+	}
+	return r
 }

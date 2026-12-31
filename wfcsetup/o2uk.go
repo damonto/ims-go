@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -66,10 +65,7 @@ func (f o2ukFlow) Check(ctx context.Context) (Result, error) {
 	}
 	result, err := client.Check(ctx)
 	result.Carrier = "O2 UK"
-	if err != nil {
-		return result, wrapResultError(result, err)
-	}
-	return result, nil
+	return result, wrapResultError(result, err)
 }
 
 func (f o2ukFlow) E911UpdateSupport(context.Context) (E911UpdateSupport, error) {
@@ -113,34 +109,27 @@ func (c o2UKClient) Check(ctx context.Context) (Result, error) {
 		o2UKForgetToken(c.Card)
 	}
 
-	challenge, err := c.authenticationChallenge(ctx)
-	if err != nil {
-		if errors.Is(err, ErrPending) {
-			result.Action = ActionWait
-			result.Pending = true
-		}
-		return result, err
-	}
-	status, err := c.queryEntitlement(ctx, "", challenge)
-	if err != nil {
-		return result, err
-	}
-	if status.FullAuthenticationRequired {
-		o2UKForgetToken(c.Card)
-		challenge, err = c.authenticationChallenge(ctx)
+	// O2 may challenge a full authentication once more. The cached
+	// token attempt above does not consume either challenge round.
+	for range 2 {
+		challenge, err := c.authenticationChallenge(ctx)
 		if err != nil {
 			if errors.Is(err, ErrPending) {
-				result.Action = ActionWait
-				result.Pending = true
+				result = c.resultFromStatus(result, o2Status{Pending: true})
 			}
 			return result, err
 		}
-		status, err = c.queryEntitlement(ctx, "", challenge)
+		status, err := c.queryEntitlement(ctx, "", challenge)
 		if err != nil {
 			return result, err
 		}
+		if !status.FullAuthenticationRequired {
+			return c.resultFromStatus(result, status), nil
+		}
+		o2UKForgetToken(c.Card)
 	}
-	return c.resultFromStatus(result, status), nil
+	result.Action = ActionDenied
+	return result, nil
 }
 
 func (c o2UKClient) resultFromStatus(result Result, status o2Status) Result {
@@ -150,13 +139,12 @@ func (c o2UKClient) resultFromStatus(result Result, status o2Status) Result {
 	}
 	if status.Pending {
 		result.Action = ActionWait
+		result.RetryAfter = 30 * time.Minute
 		result.Pending = true
-		if status.PollInterval > 0 {
-			result.RetryAfter = status.PollInterval
-		}
 		return result
 	}
 	if status.AuthResponseCode == o2ResponseSuccessful && status.EntitlementResponseCode == o2ResponseSuccessful && status.WFCEntitled {
+		result.RefreshAfter = status.PollInterval
 		result.Action = ActionAllowActivation
 		result.Entitled = true
 		return result
@@ -320,15 +308,15 @@ func (c o2UKClient) post(ctx context.Context, requests []o2Request) ([]o2Respons
 	req.Header.Set("Content-Encoding", "gzip")
 	resp, err := setupHTTPClient(c.HTTPClient).Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("posting o2 uk request: %w", err)
+		return nil, fmt.Errorf("posting o2 uk request: %w", redactRequestURL(err))
 	}
 	defer logCloseError(c.logger, "closing o2 uk response body failed", resp.Body)
-	respData, err := io.ReadAll(resp.Body)
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return nil, fmt.Errorf("posting o2 uk request: http %d", resp.StatusCode)
+	}
+	respData, err := readSetupResponse(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("reading o2 uk response: %w", err)
-	}
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, fmt.Errorf("posting o2 uk request: http %d: %s", resp.StatusCode, strings.TrimSpace(string(respData)))
 	}
 	var responses []o2Response
 	if err := json.Unmarshal(respData, &responses); err != nil {
@@ -347,8 +335,8 @@ func (rs o2Responses) Status() o2Status {
 			status.AKAToken = resp.AKAToken
 		case o2MessageServiceEntitlement:
 			status.EntitlementResponseCode = resp.ResponseCode
-			if resp.PollInterval > 0 {
-				status.PollInterval = time.Duration(resp.PollInterval) * time.Second
+			if resp.PollInterval > 0 && int64(resp.PollInterval) <= int64((1<<63-1)/time.Hour) {
+				status.PollInterval = time.Duration(resp.PollInterval) * time.Hour
 			}
 			for _, item := range resp.ServiceEntitlementItems {
 				status.EntitlementStatus = item.EntitlementStatus
@@ -384,6 +372,16 @@ func (c o2UKClient) deviceID() string {
 }
 
 func isO2UKCarrier(req Request) bool {
+	// O2 profiles explicitly cover both 234-10 and 234-010. Apply the
+	// same MVNO exclusions to both, without aliasing other three-digit MNCs.
+	if req.Card.MCC() == "234" && req.Card.MNC() == "010" {
+		for _, excluded := range o2UKExcludedSIMs {
+			if sameGIDPrefix(excluded.GID1, req.Card.GID1()) {
+				return false
+			}
+		}
+		return true
+	}
 	return matchAnySIM(req.Card, o2UKSIMs) && !matchAnySIM(req.Card, o2UKExcludedSIMs)
 }
 

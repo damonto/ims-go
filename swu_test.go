@@ -2,6 +2,7 @@ package ims
 
 import (
 	"testing"
+	"time"
 
 	swutunnel "github.com/damonto/ims-go/swu/tunnel"
 )
@@ -26,5 +27,18 @@ func TestSWUAPNPolicyKeys(t *testing.T) {
 				t.Errorf("swuPDNTypeRestrictionAPNFor() = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestIKEInitBudget(t *testing.T) {
+	for _, tc := range []struct {
+		addresses   int
+		limit, want time.Duration
+	}{
+		{2, 0, 10 * time.Second}, {1, 0, 15 * time.Second}, {2, time.Second, time.Second}, {2, time.Minute, 10 * time.Second},
+	} {
+		if got := ikeInitBudget(30*time.Second, tc.addresses, tc.limit); got != tc.want {
+			t.Errorf("budget %+v = %v", tc, got)
+		}
 	}
 }

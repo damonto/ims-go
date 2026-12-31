@@ -45,7 +45,7 @@ func decodeIKESAInitPacket(raw []byte) (ike.Packet, error) {
 	return packet, nil
 }
 
-func (cs *connectState) applyIKESAInitResponse(response ike.Packet, request, responseRaw []byte, outerLocal, outerRemote *net.UDPAddr) error {
+func (cs *connectState) applyIKESAInitResponse(response ike.Packet, request, responseRaw []byte, outerLocal, peer *net.UDPAddr) error {
 	if response.Header.ResponderSPI == 0 {
 		return errors.New("responder spi is empty")
 	}
@@ -54,7 +54,7 @@ func (cs *connectState) applyIKESAInitResponse(response ike.Packet, request, res
 	if err != nil {
 		return err
 	}
-	nattSupported, natDetected, err := ikeSAInitNATDetection(response.Payloads, response.Header.InitiatorSPI, response.Header.ResponderSPI, outerLocal, outerRemote)
+	nattSupported, natDetected, err := ikeSAInitNATDetection(response.Payloads, response.Header.InitiatorSPI, response.Header.ResponderSPI, outerLocal, peer)
 	if err != nil {
 		return err
 	}
@@ -70,7 +70,9 @@ func (cs *connectState) applyIKESAInitResponse(response ike.Packet, request, res
 	cs.responderNonce = append([]byte(nil), responderNonce...)
 	cs.nattSupported = nattSupported
 	cs.natDetected = natDetected
-	cs.useNATT = natDetected || outerRemote.Port == cs.input.Config.NATTPort
+	// RFC 7296 §2.23 compares NAT-D against the observed source. The
+	// configured destination still determines the initial IKE framing.
+	cs.useNATT = natDetected || cs.input.OuterRemote.Port == cs.input.Config.NATTPort
 	cs.ikeFragmentationSupported = hasNotifyPayload(response.Payloads, notifyTypeIKEV2FragmentationSupported)
 	cs.saInit.InitiatorSPI = cs.initiatorSPI
 	cs.saInit.ResponderSPI = cs.responderSPI
@@ -82,6 +84,11 @@ func (cs *connectState) applyIKESAInitResponse(response ike.Packet, request, res
 }
 
 func (s *Session) exchangeIKESAInit(ctx context.Context, state *connectState) error {
+	if s.cfg.IKESAInitTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeoutCause(ctx, s.cfg.IKESAInitTimeout, ErrIKESAInitNoResponse)
+		defer cancel()
+	}
 	triedGroups := map[uint16]struct{}{state.crypto.dhGroup: {}}
 	cookieRetries := 0
 	for {
@@ -94,8 +101,11 @@ func (s *Session) exchangeIKESAInit(ctx context.Context, state *connectState) er
 		if err != nil {
 			return err
 		}
-		responseRaw, _, err := s.exchangeIKE(ctx, s.outerRemote, request, s.outerRemote.Port == s.cfg.NATTPort, 0)
+		responseRaw, peer, err := s.exchangeIKE(ctx, s.outerRemote, request, s.outerRemote.Port == s.cfg.NATTPort, 0)
 		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) && errors.Is(context.Cause(ctx), ErrIKESAInitNoResponse) {
+				return fmt.Errorf("%w: %w", ErrIKESAInitNoResponse, handshake.ErrIKETimeout)
+			}
 			if errors.Is(err, handshake.ErrIKETimeout) {
 				return fmt.Errorf("%w: %w", ErrIKESAInitNoResponse, err)
 			}
@@ -126,7 +136,7 @@ func (s *Session) exchangeIKESAInit(ctx context.Context, state *connectState) er
 			return err
 		}
 		if !retry {
-			return state.applyIKESAInitResponse(response, request, responseRaw, outerLocal, s.outerRemote)
+			return state.applyIKESAInitResponse(response, request, responseRaw, outerLocal, peer)
 		}
 		if _, ok := triedGroups[group]; ok {
 			return fmt.Errorf("parsing ike_sa_init response: repeated INVALID_KE_PAYLOAD group %d", group)

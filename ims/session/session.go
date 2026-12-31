@@ -161,3 +161,23 @@ func (s *Stack) isRunning() bool {
 	defer s.mu.Unlock()
 	return s.running
 }
+
+// Trace the wire representation, including peer-specific formatting that
+// would be lost by serializing the parsed message a second time.
+func (s *Stack) logSIPPacket(ctx context.Context, direction string, msg sip.Message, packet []byte, peer net.Addr) {
+	if !s.logger.Enabled(ctx, slog.LevelDebug) {
+		return
+	}
+	addrKey := "target_addr"
+	if direction == "recv" {
+		addrKey = "source_addr"
+	}
+	method := msg.Method()
+	if !msg.IsRequest() {
+		method = sip.CSeqMethod(msg.Header("CSeq"))
+	}
+	s.logger.DebugContext(ctx, "sip message",
+		"direction", direction, addrKey, peer,
+		"start_line", msg.StartLine, "method", method, "status", msg.StatusCode(),
+		"bytes", len(packet), "body_bytes", len(msg.Body), "sip_message", string(packet))
+}

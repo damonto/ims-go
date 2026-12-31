@@ -12,6 +12,7 @@ import (
 	imssms "github.com/damonto/ims-go/ims/sms"
 	imsussd "github.com/damonto/ims-go/ims/ussd"
 	imsvoice "github.com/damonto/ims-go/ims/voice"
+	"github.com/damonto/ims-go/lte"
 	swutunnel "github.com/damonto/ims-go/swu/tunnel"
 )
 
@@ -22,7 +23,7 @@ func (c *Client) openIMS(ctx context.Context, setup *connectSetup) error {
 	c.connectionStage(setup.progressAttempt, stagePCSCF)
 	accessIMS, err := setup.access.OpenIMS(ctx, accessIMSConfig{
 		Transport:     setup.imsCfg.Transport,
-		pcscfRetry:    &c.pcscfRetry,
+		pcscfRetry:    c.pcscfRetry,
 		SIPServerPort: setup.imsCfg.SIPServerPort,
 	})
 	if err != nil {
@@ -34,7 +35,10 @@ func (c *Client) openIMS(ctx context.Context, setup *connectSetup) error {
 	// Check the actual peer too: a transport may have resolved a default address.
 	peer := pcscfIPFromAddr(accessIMS.SIP.RemoteAddr())
 	if _, err := c.pcscfRetry.available([]net.IP{peer}, time.Now()); err != nil {
-		return errors.Join(err, accessIMS.SIP.Close())
+		if closeErr := accessIMS.SIP.Close(); closeErr != nil {
+			return errors.Join(err, closeErr)
+		}
+		return err
 	}
 	if setup.imsCfg.AccessNetworkInfo == "" && accessIMS.AccessNetworkInfo != "" {
 		setup.imsCfg.AccessNetworkInfo = accessIMS.AccessNetworkInfo
@@ -68,6 +72,7 @@ func (c *Client) openIMS(ctx context.Context, setup *connectSetup) error {
 
 	sms, err := imssms.New(imssms.Config{
 		ServiceCenter:         setup.imsCfg.ServiceCenter,
+		RetryPolicy:           setup.imsCfg.SMSRetryPolicy,
 		DeliveryReportTimeout: setup.imsCfg.SMSDeliveryReportTimeout,
 		RequestStatusReport:   c.cfg.smsRequestStatusReport,
 		AcceptIncoming:        setup.imsCfg.AcceptIncomingSMS,
@@ -87,6 +92,12 @@ func (c *Client) openIMS(ctx context.Context, setup *connectSetup) error {
 
 	c.logger.Info("registering IMS")
 	if err := reg.Establish(ctx); err != nil {
+		delay, hasDelay := registration.RetryAfterDelay(err)
+		// A failed REGISTER with no carrier wait leaves this peer eligible
+		// on the normal schedule, even if a previous peer imposed a delay.
+		if len(peer) != 0 && (hasDelay || pcscfFailoverRequired(err, setup.imsCfg.SIPTimers.TF)) {
+			return &pcscfRetryError{cause: err, until: time.Now().Add(delay)}
+		}
 		return err
 	}
 	c.connectionStage(setup.progressAttempt, stageIMSStarting)
@@ -95,11 +106,12 @@ func (c *Client) openIMS(ctx context.Context, setup *connectSetup) error {
 	}
 
 	ussd, err := imsussd.New(imsussd.Config{
-		Language:           setup.imsCfg.USSDLanguage,
-		PhoneContextDomain: setup.imsCfg.PhoneContextDomain,
-		Domain:             imsussd.Domain(setup.imsCfg.USSDDomain),
-		OnIncoming:         c.handleUSSD,
-		Logger:             c.cfg.Logger,
+		NetworkInitiatedSupported: regConfig.NetworkInitiatedUSSD,
+		Language:                  setup.imsCfg.USSDLanguage,
+		PhoneContextDomain:        setup.imsCfg.PhoneContextDomain,
+		Domain:                    setup.imsCfg.USSDDomain,
+		OnIncoming:                c.handleUSSD,
+		Logger:                    c.cfg.Logger,
 	}, imsSession, reg)
 	if err != nil {
 		return err
@@ -107,6 +119,7 @@ func (c *Client) openIMS(ctx context.Context, setup *connectSetup) error {
 	setup.ims.ussd = ussd
 
 	voiceCfg := setup.imsCfg.Voice
+	voiceCfg.CellularAccess = c.cfg.usesVoLTE()
 	voiceCfg.PhoneContextDomain = setup.imsCfg.PhoneContextDomain
 	if voiceCfg.PrepareMedia == nil {
 		voiceCfg.PrepareMedia = accessIMS.OpenMedia
@@ -116,6 +129,9 @@ func (c *Client) openIMS(ctx context.Context, setup *connectSetup) error {
 	}
 	if voiceCfg.WaitMediaReady == nil {
 		voiceCfg.WaitMediaReady = accessIMS.WaitMediaReady
+	}
+	if voiceCfg.WaitMediaBearer == nil {
+		voiceCfg.WaitMediaBearer = accessIMS.WaitMediaBearer
 	}
 	voiceCfg.OnIncomingCall = c.handleIncomingVoice
 	voiceCfg.OnCallEvent = c.handleVoiceEvent
@@ -133,9 +149,9 @@ func (c *Client) openIMS(ctx context.Context, setup *connectSetup) error {
 // TS 24.229 §5.1.2.2 defers a rejected initial reg-event SUBSCRIBE even
 // when the subscriber has since registered through another P-CSCF.
 func (c *Client) subscribeRegistration(ctx context.Context, reg *registration.Registrar, peer net.IP) error {
-	c.state.mu.Lock()
-	until := c.state.initialSubscribeAfter
-	c.state.mu.Unlock()
+	c.pcscfRetry.mu.Lock()
+	until := c.pcscfRetry.initialSubscribeAfter
+	c.pcscfRetry.mu.Unlock()
 	if time.Now().Before(until) {
 		return &retryDeadline{operation: "initial reg-event SUBSCRIBE", until: until}
 	}
@@ -143,11 +159,11 @@ func (c *Client) subscribeRegistration(ctx context.Context, reg *registration.Re
 	err := reg.Subscribe(ctx)
 	if delay, ok := registration.RetryAfterDelay(err); ok {
 		until = time.Now().Add(delay)
-		c.state.mu.Lock()
-		if until.After(c.state.initialSubscribeAfter) {
-			c.state.initialSubscribeAfter = until
+		c.pcscfRetry.mu.Lock()
+		if until.After(c.pcscfRetry.initialSubscribeAfter) {
+			c.pcscfRetry.initialSubscribeAfter = until
 		}
-		c.state.mu.Unlock()
+		c.pcscfRetry.mu.Unlock()
 		if pcscfFailoverRequired(err, c.cfg.IMS.SIPTimers.TF) {
 			c.pcscfRetry.deferAddress(peer, until)
 		}
@@ -187,7 +203,21 @@ func ipLabel(ip net.IP) string {
 }
 
 func (c *Client) buildRegistrationConfig(cfg ServiceConfig, security imsSecurity) registration.Config {
+	var current func() string
+	if c.cfg.usesVoLTE() {
+		if get := c.cfg.Access.VoLTE.CurrentAccessNetworkInfo; get != nil {
+			current = func() string {
+				// Do not fall back to a stale cell after mobility.
+				value, err := lte.NormalizeAccessNetworkInfo(get())
+				if err != nil {
+					return ""
+				}
+				return value
+			}
+		}
+	}
 	return registration.Config{
+		CurrentAccessNetworkInfo:  current,
 		PrivateIdentity:           cfg.PrivateIdentity,
 		PublicIdentity:            cfg.PublicIdentity,
 		HomeDomain:                cfg.HomeDomain,
@@ -203,6 +233,8 @@ func (c *Client) buildRegistrationConfig(cfg ServiceConfig, security imsSecurity
 		IPSecIntegrityAlgorithms:  cfg.IPSecIntegrityAlgorithms,
 		IPSecEncryptionAlgorithms: cfg.IPSecEncryptionAlgorithms,
 		IPSecModes:                cfg.IPSecModes,
+		CellularAccess:            c.cfg.usesVoLTE(),
+		NetworkInitiatedUSSD:      cfg.USSDDomain == imsussd.DomainIMS,
 		GeolocationPIDFRegister:   cfg.GeolocationPIDFRegister,
 		GeolocationCountry:        cfg.GeolocationCountry,
 		UseTelURIForPIDFXML:       cfg.UseTelURIForPIDFXML,

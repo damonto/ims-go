@@ -200,6 +200,11 @@ func (o *sdpOffer) UnmarshalText(text []byte) error {
 		if !ok {
 			continue
 		}
+		if (codec.Name == CodecAMR || codec.Name == CodecAMRWB) && !supportedAMRLayout(fmtp) {
+			delete(o.Codecs, payloadType)
+			delete(o.FMTP, payloadType)
+			continue
+		}
 		if codec.Name == CodecTelephoneEvent && !validTelephoneEventFMTP(fmtp) {
 			// A malformed optional telephone-event format must not reject the
 			// audio offer; discard only that payload instead of treating it as

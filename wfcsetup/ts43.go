@@ -73,8 +73,8 @@ func (f ts43Flow) checkActivationRecheck(ctx context.Context) (Result, error) {
 		if retries >= ts43ActivationRecheckMaxRetries {
 			return result, nil
 		}
-		if err := sleepContext(ctx, max(result.RetryAfter, ts43ActivationRecheckInterval)); err != nil {
-			return Result{}, err
+		if err := result.waitForRecheck(ctx, ts43ActivationRecheckInterval); err != nil {
+			return result, err
 		}
 	}
 }
@@ -101,7 +101,7 @@ func (f ts43Flow) checkOnce(ctx context.Context) (Result, error) {
 	var next *ts43Session
 	defer func() { ts43Sessions.finish(key, generation, next) }()
 	check, err := ts43.CheckWFCEntitlement(checkCtx, ts43.Config{
-		Logger:     req.Logger,
+		Logger:     req.logger(),
 		HTTPClient: req.HTTPClient,
 		Now:        req.now,
 		Source:     ts43.Endpoint{Channel: ts43Channel{authenticate: req.AuthenticateAKA, identity: identity}},
@@ -132,7 +132,7 @@ func (f ts43Flow) checkOnce(ctx context.Context) (Result, error) {
 			req.logger().Info("wfc ts43 setup pending", "retry_after", retryAfter)
 			return result, nil
 		}
-		return Result{}, fmt.Errorf("check wfc ts43 setup: %w", err)
+		return Result{}, fmt.Errorf("check wfc ts43 setup: %w", redactRequestURL(err))
 	}
 	next = &ts43Session{token: check.AuthToken}
 	if f.wfc.NeedsIMSProvisioning {
@@ -176,7 +176,7 @@ func (f ts43Flow) result(status ts43.WFCStatus) (Result, error) {
 			result.Action = ActionDisableWFC
 		}
 	case ts43.WFCActivationInProgress:
-		if f.req.Purpose == PurposeActivation {
+		if f.req.Purpose == PurposeActivation || f.req.Purpose == PurposeActivationRecheck {
 			result.Action = ActionWait
 		}
 	case ts43.WFCActivationUnavailable:

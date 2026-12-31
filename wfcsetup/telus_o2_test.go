@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/damonto/ims-go/eapaka"
 	usim "github.com/damonto/wwan-go/sim"
@@ -95,6 +96,24 @@ func writeHTTPResponse(t *testing.T, w io.Writer, body string) {
 	}
 }
 
+func TestTelusAccessTokenFromLocation(t *testing.T) {
+	for _, tt := range []struct {
+		name, location, want string
+	}{
+		{"query", "/callback?access_token=a%2Bb%26c%3D&state=ok", "a+b&c="},
+		{"fragment", "/callback#access_token=a%2Bb%26c%3D&state=ok", "a+b&c="},
+		{"literal plus", "/callback?access_token=a+b%3D", "a+b="},
+		{"decode once", "/callback#access_token=a%252Bb", "a%2Bb"},
+		{"unrelated field", "/callback?old_access_token=unused", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := telusAccessTokenFromLocation(tt.location); got != tt.want {
+				t.Errorf("token = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestTelusCheckRunsEWGFlow(t *testing.T) {
 	card := testCard{mcc: "302", mnc: "220", mncLength: 3, gid1: "5455", aka: testAKAResult(t)}
 	var postBody string
@@ -105,17 +124,24 @@ func TestTelusCheckRunsEWGFlow(t *testing.T) {
 		case req.Method == http.MethodPost && req.URL.Path == "/androidgw/eap-aka/dialog":
 			data, err := io.ReadAll(req.Body)
 			if err != nil {
-				t.Fatalf("ReadAll() error = %v", err)
+				t.Errorf("ReadAll() error = %v", err)
+				return
 			}
 			postBody = string(data)
-			w.Header().Set("Location", "/callback?access_token=access-token")
+			w.Header().Set("Location", "/callback?access_token=access%2B%2F%3D%26token")
 			w.WriteHeader(http.StatusFound)
-		case req.Method == http.MethodGet && req.URL.Path == "/androidgw/entitlements/"+card.IMSI() && req.URL.Query().Get("access_token") == "access-token":
+		case req.Method == http.MethodGet && req.URL.Path == "/androidgw/entitlements/"+card.IMSI():
+			if token := req.URL.Query().Get("access_token"); token != "access+/=&token" {
+				t.Errorf("%s: unexpected token %q", req.URL.Path, token)
+			}
 			writeHTTPResponse(t, w, `[{"type":"volte","status":"enabled"},{"type":"vowifi","status":"enabled"}]`)
-		case req.Method == http.MethodGet && req.URL.Path == "/androidgw/servicePolicies/"+card.IMSI() && req.URL.Query().Get("access_token") == "access-token":
-			writeHTTPResponse(t, w, `{"managementUrl":{"url":"https://telus.example/manage","access_token":"web-token"},"servicePolicies":["no-usr-def-n911-addr"]}`)
+		case req.Method == http.MethodGet && req.URL.Path == "/androidgw/servicePolicies/"+card.IMSI():
+			if token := req.URL.Query().Get("access_token"); token != "access+/=&token" {
+				t.Errorf("%s: unexpected token %q", req.URL.Path, token)
+			}
+			writeHTTPResponse(t, w, `{"managementUrl":{"url":"https://telus.example/manage?lang=fr&page=old#menu","access_token":"web+/=&token"},"servicePolicies":["no-usr-def-n911-addr"]}`)
 		default:
-			t.Fatalf("unexpected request: %s %s", req.Method, req.URL.String())
+			t.Errorf("unexpected request: %s %s", req.Method, req.URL.String())
 		}
 	}))
 	defer server.Close()
@@ -135,15 +161,20 @@ func TestTelusCheckRunsEWGFlow(t *testing.T) {
 	if got.Scheme != SchemeTelus || got.Action != ActionOpenWebsheet || !got.Entitled {
 		t.Fatalf("Result = %+v, want telus websheet", got)
 	}
-	if got.Token == nil || got.Token.Value != "access-token" {
+	if got.Token == nil || got.Token.Value != "access+/=&token" {
 		t.Fatalf("Token = %+v, want access-token", got.Token)
 	}
 	if got.Websheet == nil || got.Websheet.Kind != WebsheetKindEmergencyAddress {
 		t.Fatalf("Websheet = %+v, want emergency address", got.Websheet)
 	}
-	wantURL := "https://telus.example/manage?page=no-usr-def-n911-addr&access_token=web-token"
-	if got.Websheet.URL != wantURL {
-		t.Fatalf("Websheet.URL = %q, want %q", got.Websheet.URL, wantURL)
+	portal, err := url.Parse(got.Websheet.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	query := portal.Query()
+	if portal.Host != "telus.example" || portal.Path != "/manage" || portal.Fragment != "menu" ||
+		query.Get("lang") != "fr" || query.Get("page") != "no-usr-def-n911-addr" || query.Get("access_token") != "web+/=&token" {
+		t.Fatalf("unexpected portal URL %q", got.Websheet.URL)
 	}
 }
 
@@ -185,7 +216,7 @@ func TestTelusCheckMapsEWGOutcomes(t *testing.T) {
 			wantAction:    ActionOpenWebsheet,
 			wantEntitled:  true,
 			wantWebKind:   WebsheetKindTermsAndConditions,
-			wantWebURL:    "https://telus.example/manage?page=no-tnc-usr-acpt&access_token=web-token",
+			wantWebURL:    "https://telus.example/manage?access_token=web-token&page=no-tnc-usr-acpt",
 			wantPolicyHit: true,
 		},
 	}
@@ -729,4 +760,19 @@ func (tr testSetupTransport) RoundTrip(req *http.Request) (*http.Response, error
 	clone.URL.Host = tr.server.Host
 	clone.Host = tr.server.Host
 	return http.DefaultTransport.RoundTrip(clone)
+}
+
+func TestO2PollingAndRetry(t *testing.T) {
+	c := o2UKClient{}
+	status := o2Responses{{MessageID: o2MessageServiceEntitlement, PollInterval: 24}}.Status()
+	status.AuthResponseCode = o2ResponseSuccessful
+	status.EntitlementResponseCode = o2ResponseSuccessful
+	status.WFCEntitled = true
+	if got := c.resultFromStatus(Result{}, status); got.RefreshAfter != 24*time.Hour || got.RetryAfter != 0 {
+		t.Fatalf("poll %+v", got)
+	}
+	status.Pending = true
+	if got := c.resultFromStatus(Result{}, status); got.RetryAfter != 30*time.Minute || got.RefreshAfter != 0 {
+		t.Fatalf("retry %+v", got)
+	}
 }

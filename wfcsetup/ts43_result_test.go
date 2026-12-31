@@ -25,7 +25,7 @@ func TestTS43ResultByPurpose(t *testing.T) {
 		{
 			name:   "provisioning",
 			status: ts43.WFCStatus{EntitlementStatus: ts43.WFCEntitlementProvisioning},
-			want:   [4]Action{ActionWait, ActionDenied, ActionDenied, ActionDenied},
+			want:   [4]Action{ActionWait, ActionWait, ActionDenied, ActionDenied},
 		},
 		{
 			name:   "incompatible",

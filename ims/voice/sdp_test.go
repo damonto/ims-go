@@ -621,7 +621,7 @@ func TestBuildSDPAnswerSelectsCompatibleCodec(t *testing.T) {
 	text := string(body)
 	for _, want := range []string{
 		"m=audio 40000 RTP/AVP 104 110",
-		"b=AS:42",
+		"b=AS:41",
 		"b=RS:0",
 		"b=RR:2500",
 		"a=fmtp:104 octet-align=1;mode-change-capability=2;max-red=220",
@@ -669,7 +669,7 @@ func TestAudioFormatCompatibleNegotiatesFMTP(t *testing.T) {
 			name:   "AMR disjoint mode-set",
 			local:  AudioCodecConfig{Name: CodecAMR, ClockRate: 8000, ModeSet: "0,2,4,7"},
 			remote: AudioFormat{Codec: CodecAMR, ClockRate: 8000, Channels: 1, ModeSet: "1,3,5,6"},
-			want:   false,
+			want:   true,
 		},
 		{
 			name:   "different clock rate",
@@ -711,17 +711,38 @@ func TestBuildSDPAnswerIntersectsCodecFMTP(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:     "AMR mode-set intersection",
+			name:     "AMR preserves overlapping offer",
 			local:    AudioCodecConfig{Name: CodecAMR, PayloadTypes: []int{102}, ClockRate: 8000, ModeSet: "0,2,4,7"},
 			rtpmap:   "AMR/8000",
 			fmtp:     "mode-set=1,2,4",
-			wantFMTP: "mode-set=2,4",
+			wantFMTP: "mode-set=1,2,4",
 		},
 		{
-			name:    "AMR disjoint mode-set",
-			local:   AudioCodecConfig{Name: CodecAMR, PayloadTypes: []int{102}, ClockRate: 8000, ModeSet: "0,2,4,7"},
+			name:     "AMR disjoint mode-set",
+			local:    AudioCodecConfig{Name: CodecAMR, PayloadTypes: []int{102}, ClockRate: 8000, ModeSet: "0,2,4,7"},
+			rtpmap:   "AMR/8000",
+			fmtp:     "mode-set=1,3,5,6",
+			wantFMTP: "mode-set=1,3,5,6",
+		},
+		{
+			name:    "AMR mode out of range",
+			local:   AudioCodecConfig{Name: CodecAMR, PayloadTypes: []int{102}, ClockRate: 8000},
 			rtpmap:  "AMR/8000",
-			fmtp:    "mode-set=1,3,5,6",
+			fmtp:    "mode-set=8",
+			wantErr: true,
+		},
+		{
+			name:     "AMR-WB highest modes",
+			local:    AudioCodecConfig{Name: CodecAMRWB, PayloadTypes: []int{104}, ClockRate: 16000},
+			rtpmap:   "AMR-WB/16000",
+			fmtp:     "mode-set=7-8",
+			wantFMTP: "mode-set=7,8",
+		},
+		{
+			name:    "EVS invalid mode range",
+			local:   AudioCodecConfig{Name: CodecEVS, PayloadTypes: []int{127}, ClockRate: 16000},
+			rtpmap:  "EVS/16000",
+			fmtp:    "mode-set=0-9",
 			wantErr: true,
 		},
 	}
@@ -751,6 +772,26 @@ func TestBuildSDPAnswerIntersectsCodecFMTP(t *testing.T) {
 				t.Fatalf("SDP answer missing %q:\n%s", tt.wantFMTP, answer)
 			}
 		})
+	}
+}
+
+func TestBuildSDPAnswerSkipsOversizedModeSet(t *testing.T) {
+	cfg, err := (Config{}).Normalized()
+	if err != nil {
+		t.Fatal(err)
+	}
+	offer, err := unmarshalSDP([]byte("v=0\r\nc=IN IP4 192.0.2.10\r\nt=0 0\r\n" +
+		"m=audio 50000 RTP/AVP 102 104\r\na=rtpmap:102 AMR/8000\r\n" +
+		"a=fmtp:102 mode-set=0-2147483647\r\na=rtpmap:104 AMR-WB/16000\r\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, media, err := buildSDPAnswer(cfg, net.IPv4(10, 0, 0, 2), 40000, offer, MediaOffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if media.PayloadType != 104 {
+		t.Fatalf("payload type = %d, want AMR-WB fallback 104", media.PayloadType)
 	}
 }
 
@@ -1052,6 +1093,62 @@ func TestBuildSDPAnswerKeepsBandwidthEfficientAMR(t *testing.T) {
 	}
 }
 
+func TestBuildSDPAnswerAMRLayout(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		localAligned bool
+		payloads     string
+		fmtp         string
+		wantPayload  int
+		wantAligned  bool
+	}{
+		{name: "peer only offers efficient", localAligned: true, payloads: "96", wantPayload: 96},
+		{name: "peer only offers aligned", payloads: "96", fmtp: "octet-align=1", wantPayload: 96, wantAligned: true},
+		{name: "aligned first", payloads: "96 97", fmtp: "octet-align=1", wantPayload: 97},
+		{name: "efficient first", payloads: "97 96", fmtp: "octet-align=1", wantPayload: 97},
+		{name: "CRC", payloads: "96 97", fmtp: "octet-align=1;crc=1", wantPayload: 97},
+		{name: "robust sorting", payloads: "96 97", fmtp: "robust-sorting=1", wantPayload: 97},
+		{name: "interleaving", payloads: "96 97", fmtp: "interleaving=2", wantPayload: 97},
+		{name: "extensions off", payloads: "96", fmtp: "crc=0;robust-sorting=0", wantPayload: 96},
+		{name: "only unsupported", payloads: "96", fmtp: "octet-align=1;CRC=1"},
+		{name: "invalid alignment", payloads: "96", fmtp: "octet-align=2"},
+		{name: "conflicting alignment", payloads: "96", fmtp: "octet-align=0;octet-align=1"},
+		{name: "alignment with spaces", payloads: "96", fmtp: "octet-align = 1", wantPayload: 96, wantAligned: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := (Config{Codecs: []AudioCodecConfig{
+				{Name: CodecAMR, PayloadTypes: []int{102}, OctetAlign: tt.localAligned, ModeSet: "0,2,4,7"},
+			}}).Normalized()
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := "v=0\r\nc=IN IP4 192.0.2.10\r\nt=0 0\r\nm=audio 50000 RTP/AVP " + tt.payloads +
+				"\r\na=rtpmap:96 AMR/8000\r\na=rtpmap:97 AMR/8000\r\n"
+			if tt.fmtp != "" {
+				body += "a=fmtp:96 " + tt.fmtp + "\r\n"
+			}
+			remote, err := unmarshalSDP([]byte(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			answer, media, err := buildSDPAnswer(cfg, net.IPv4(192, 0, 2, 1), 40000, remote, MediaOffer{})
+			if tt.wantPayload == 0 {
+				if err == nil {
+					t.Fatalf("accepted unsupported AMR layout: %s", answer)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if media.PayloadType != tt.wantPayload || media.OctetAlign != tt.wantAligned || media.ModeSet != "0,2,4,7" ||
+				strings.Contains(string(answer), "octet-align=1") != tt.wantAligned {
+				t.Fatalf("unexpected AMR answer %s", answer)
+			}
+		})
+	}
+}
+
 func TestBuildSDPAnswerSelectsPCMU(t *testing.T) {
 	cfg, err := (Config{
 		Codecs: []AudioCodecConfig{
@@ -1269,11 +1366,16 @@ func TestBuildSDPPreconditionUpdateUsesConfirmedState(t *testing.T) {
 				t.Fatalf("unmarshalSDP() error = %v", err)
 			}
 
+			_, media, err := buildSDPAnswer(cfg, net.IPv4(10, 0, 0, 1), 40000, answer, MediaOffer{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			media.Direction = tt.direction
 			body, err := buildSDPPreconditionUpdate(cfg, sdpPreconditionUpdateState{
 				localIP:        net.IPv4(10, 0, 0, 1),
 				localPort:      40000,
 				answer:         answer,
-				media:          NegotiatedMedia{PTime: 20 * time.Millisecond, Direction: tt.direction},
+				media:          media,
 				localQoSStatus: tt.localQoS,
 			})
 			if err != nil {

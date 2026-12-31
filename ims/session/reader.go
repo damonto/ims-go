@@ -54,7 +54,7 @@ func transportRemainsUsable(err error) bool {
 	return ok && usable.TransportUsable()
 }
 
-func readTransportMessage(ctx context.Context, transport Transport) (inboundMessage, error) {
+func (s *Stack) readTransportMessage(ctx context.Context, transport Transport) (inboundMessage, error) {
 	for {
 		packet, peer, err := transport.ReadPacket(ctx)
 		if err != nil {
@@ -64,6 +64,7 @@ func readTransportMessage(ctx context.Context, transport Transport) (inboundMess
 			return inboundMessage{packet: packet, transport: transport, peer: peer}, nil
 		}
 		msg, err := sip.ParseMessage(packet)
+		s.logSIPPacket(ctx, "recv", msg, packet, peer)
 		if err != nil {
 			if !transportIsReliable(transport) {
 				partial, partialErr := sip.ParseMessagePartial(packet)
@@ -109,7 +110,7 @@ func (s *Stack) releaseReadLoop(transport Transport, reader *transportReader) {
 
 func (s *Stack) runTransportReadLoop(ctx context.Context, transport Transport, reader *transportReader) {
 	for {
-		inbound, err := readTransportMessage(ctx, transport)
+		inbound, err := s.readTransportMessage(ctx, transport)
 		if err != nil {
 			s.releaseReadLoop(transport, reader)
 			if ctx.Err() != nil {

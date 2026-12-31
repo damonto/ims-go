@@ -1148,50 +1148,6 @@ func broadcasterSubscriberCount[T any](t *testing.T, b *broadcaster[T]) int {
 	return len(b.subs)
 }
 
-func TestHandleUSSDEventFanOutUsesWrapper(t *testing.T) {
-	client := newStandaloneClient(t)
-
-	eventsA := client.USSD().Events()
-	defer eventsA.Close()
-	eventsB := client.USSD().Events()
-	defer eventsB.Close()
-
-	low := &imsussd.Session{}
-	client.handleUSSD(low, imsussd.Message{Text: "Enter PIN", Language: "en", Request: true})
-
-	var first *IncomingUSSD
-	for i, events := range []*USSDEvents{eventsA, eventsB} {
-		select {
-		case event := <-events.Incoming:
-			if event.Message.Text != "Enter PIN" || !event.Message.Request {
-				t.Fatalf("event.Message = %+v", event.Message)
-			}
-			if event.Session == nil {
-				t.Fatalf("subscriber %d session = nil", i)
-			}
-			if first == nil {
-				first = &event
-				continue
-			}
-			if event.Session != first.Session {
-				t.Fatal("subscribers received different session wrappers")
-			}
-		case <-time.After(time.Second):
-			t.Fatalf("waiting for ussd subscriber %d", i)
-		}
-	}
-
-	client.handleUSSD(low, imsussd.Message{Text: "Next", Language: "en", Request: true})
-	select {
-	case event := <-eventsA.Incoming:
-		if event.Session != first.Session {
-			t.Fatal("reused low session did not reuse wrapper")
-		}
-	case <-time.After(time.Second):
-		t.Fatal("waiting for second ussd event")
-	}
-}
-
 func TestHandleSMSStatusReportEvent(t *testing.T) {
 	client := newStandaloneClient(t)
 	events := client.SMS().Events()
@@ -1650,7 +1606,7 @@ func TestSMSStatusReportLinkSkipsAmbiguousReferenceCollision(t *testing.T) {
 
 func TestUSSDSessionStateErrors(t *testing.T) {
 	client := newStandaloneClient(t)
-	session := newSession(client)
+	session := newUSSDSession(client)
 
 	replyResult, err := session.Reply(t.Context(), "1")
 	if err == nil || !errors.Is(err, ErrUSSDNotStarted) {
@@ -1668,19 +1624,26 @@ func TestUSSDSessionStateErrors(t *testing.T) {
 		t.Fatalf("Close() result = %+v", closeResult)
 	}
 
+	select {
+	case _, open := <-session.Results():
+		if open {
+			t.Fatal("Results delivered a message for an unsent session")
+		}
+	default:
+		t.Fatal("Results is still open after Close")
+	}
+
 	if _, err := session.Send(t.Context(), "*100#"); err == nil || !errors.Is(err, ErrUSSDClosed) {
 		t.Fatalf("Send(after Close) error = %v, want ErrUSSDClosed", err)
 	}
 
-	started := newSession(client)
-	if err := started.attachLowSession(&imsussd.Session{}, false); err != nil {
-		t.Fatalf("attachLowSession() error = %v", err)
-	}
+	started := newUSSDSession(client)
+	started.low = &imsussd.Session{}
 	if _, err := started.Send(t.Context(), "*100#"); err == nil || !errors.Is(err, ErrUSSDAlreadyStarted) {
 		t.Fatalf("second Send() error = %v, want ErrUSSDAlreadyStarted", err)
 	}
 
-	busy := newSession(client)
+	busy := newUSSDSession(client)
 	busy.busy = true
 	if _, err := busy.Reply(t.Context(), "1"); err == nil || !errors.Is(err, ErrUSSDInProgress) {
 		t.Fatalf("Reply(busy) error = %v, want ErrUSSDInProgress", err)
@@ -2610,6 +2573,8 @@ func testRunnerReconnectDelay(t *testing.T, status int, reason string, reselect 
 		Access:         VoWiFi(VoWiFiConfig{}),
 		ReconnectDelay: 3 * time.Second,
 		IMS: ServiceConfig{
+			// Match the generic SIP session created by newRegisteredIMS.
+			SIPTimers:             imssession.DefaultTransactionTimers(),
 			RegistrationRetryBase: 20 * time.Second,
 			RegistrationRetryMax:  80 * time.Second,
 		},
@@ -2865,6 +2830,9 @@ func TestReconnectDelayHonorsIMSRegistrationRetryPolicy(t *testing.T) {
 	if delay, ok := swutunnel.BackoffDelay(tunnelBackoffErr); !ok || delay != 2*time.Minute {
 		t.Fatalf("swutunnel.BackoffDelay() = %v, %v; want 2m, true", delay, ok)
 	}
+	if got := ConnectRetryAfter(errors.Join(errors.New("cleanup"), tunnelBackoffErr)); got != 2*time.Minute {
+		t.Fatalf("replacement client retry delay = %v, want 2m", got)
+	}
 	got = client.reconnectDelay(
 		tunnelBackoffErr,
 		newReconnectBackoff(client.cfg.ReconnectDelay, client.cfg.ReconnectMaxDelay),
@@ -2898,6 +2866,11 @@ func TestReconnectDelayHonorsIMSRegistrationRetryPolicy(t *testing.T) {
 	)
 	if got != 0 {
 		t.Fatalf("p-cscf reselection reconnect delay = %v, want immediate retry", got)
+	}
+	got = client.reconnectDelay(errors.Join(pcscfReselectionErr, tunnelBackoffErr),
+		newReconnectBackoff(time.Second, time.Minute), newReconnectBackoff(time.Second, time.Minute))
+	if got != 2*time.Minute {
+		t.Fatalf("reselection with independent carrier wait = %v, want 2m", got)
 	}
 }
 
@@ -3273,7 +3246,42 @@ func TestSWUPDNTypeRestrictionGateClearsAfterPDNDeactivation(t *testing.T) {
 	}
 }
 
-func TestTerminalReconnectError(t *testing.T) {
+// The tunnel classifies NO_APN_SUBSCRIPTION both as a rejection and as a
+// reason with its own PLMN/APN backoff policy (TS 24.302 §7.2.2.2).
+type testAPNRejection struct{ testTunnelBackoffError }
+
+func (testAPNRejection) Is(target error) bool {
+	return target == swutunnel.ErrNoAPNSubscription || target == swutunnel.ErrAccessRejected
+}
+
+func TestJoinedConnectRetryPolicy(t *testing.T) {
+	finite := testAPNRejection{testTunnelBackoffError{scope: swutunnel.BackoffScopePLMNAPN, delay: 2 * time.Minute}}
+	deactivated := &testTunnelBackoffDeactivatedError{}
+	for _, tc := range []struct {
+		name    string
+		err     error
+		delay   time.Duration
+		blocked bool
+	}{
+		{"finite APN timer", finite, 2 * time.Minute, false},
+		{"zero APN timer", testAPNRejection{testTunnelBackoffError{scope: swutunnel.BackoffScopePLMNAPN}}, 0, false},
+		{"deactivated APN timer", testAPNRejection{testTunnelBackoffError{scope: swutunnel.BackoffScopePLMNAPN, deactivated: true}}, 0, true},
+		{"later deactivation", fmt.Errorf("setup: %w", errors.Join(testTunnelBackoffError{delay: time.Minute}, deactivated)), time.Minute, true},
+		{"other rejection remains terminal", errors.Join(finite, swutunnel.ErrAccessRejected), 2 * time.Minute, true},
+		{"nested waits", &wfcsetup.Error{Result: wfcsetup.Result{RetryAfter: time.Minute}, Err: errors.Join(finite, context.DeadlineExceeded)}, 2 * time.Minute, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ConnectRetryBlocked(tc.err); got != tc.blocked {
+				t.Errorf("blocked = %t, want %t", got, tc.blocked)
+			}
+			if got := ConnectRetryAfter(tc.err); got != tc.delay {
+				t.Errorf("delay = %s, want %s", got, tc.delay)
+			}
+		})
+	}
+}
+
+func TestConnectRetryBlocked(t *testing.T) {
 	tests := []struct {
 		name string
 		err  error
@@ -3287,8 +3295,8 @@ func TestTerminalReconnectError(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := terminalReconnectError(tt.err); got != tt.want {
-				t.Fatalf("terminalReconnectError() = %t, want %t", got, tt.want)
+			if got := ConnectRetryBlocked(tt.err); got != tt.want {
+				t.Fatalf("ConnectRetryBlocked() = %t, want %t", got, tt.want)
 			}
 		})
 	}

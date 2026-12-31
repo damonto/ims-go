@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/damonto/ims-go/eapaka"
@@ -48,7 +49,8 @@ type twoDigitMNCCard struct {
 
 type akaStateTestCard struct {
 	sessionTestCard
-	state usim.AKAIdentityState
+	state  usim.AKAIdentityState
+	issued time.Time
 }
 
 type akaReadOnlyStateTestCard struct {
@@ -69,15 +71,16 @@ func (twoDigitMNCCard) MNC() string  { return "02" }
 func (c plmnTestCard) MCC() string { return c.mcc }
 func (c plmnTestCard) MNC() string { return c.mnc }
 
-func (c *akaStateTestCard) AKAIdentityState() usim.AKAIdentityState {
-	return cloneAKAIdentityState(c.state)
-}
-func (c *akaStateTestCard) SetAKAIdentityState(state usim.AKAIdentityState) {
-	c.state = cloneAKAIdentityState(state)
+func (c *akaStateTestCard) AKAIdentityStateWithTime() (usim.AKAIdentityState, time.Time) {
+	return cloneAKAIdentityState(c.state), c.issued
 }
 
-func (c akaReadOnlyStateTestCard) AKAIdentityState() usim.AKAIdentityState {
-	return cloneAKAIdentityState(c.state)
+func (c *akaStateTestCard) SetAKAIdentityStateWithTime(state usim.AKAIdentityState, issued time.Time) {
+	c.state, c.issued = cloneAKAIdentityState(state), issued
+}
+
+func (c akaReadOnlyStateTestCard) AKAIdentityStateWithTime() (usim.AKAIdentityState, time.Time) {
+	return cloneAKAIdentityState(c.state), time.Now()
 }
 
 func assertAKAIdentityState(t *testing.T, got, want usim.AKAIdentityState) {
@@ -365,7 +368,7 @@ func TestSelectInitialAKAIdentity(t *testing.T) {
 	}{
 		{
 			name:         "fast reauthentication",
-			card:         &akaStateTestCard{state: cloneAKAIdentityState(validReauthState)},
+			card:         &akaStateTestCard{state: cloneAKAIdentityState(validReauthState), issued: time.Now()},
 			wantIdentity: "reauth123@" + realm,
 			wantRealm:    realm,
 			wantType:     akaIdentityFastReauth,
@@ -381,7 +384,7 @@ func TestSelectInitialAKAIdentity(t *testing.T) {
 		},
 		{
 			name: "blank reauthentication identity falls back to pseudonym",
-			card: &akaStateTestCard{state: usim.AKAIdentityState{
+			card: &akaStateTestCard{issued: time.Now(), state: usim.AKAIdentityState{
 				Pseudonym:      "pseudonym123",
 				ReauthIdentity: " \t ",
 				MK:             []byte{0x01},
@@ -425,7 +428,7 @@ func TestSelectInitialAKAIdentity(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := selectInitialAKAIdentity(tt.card)
+			got, err := selectInitialAKAIdentity(tt.card, defaultAKAReauthLifetime)
 			if err != nil {
 				t.Fatalf("selectInitialAKAIdentity() error = %v", err)
 			}
@@ -474,7 +477,7 @@ func TestSelectInitialAKAIdentityRejectsInvalidPLMN(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := selectInitialAKAIdentity(plmnTestCard{mcc: tt.mcc, mnc: tt.mnc})
+			_, err := selectInitialAKAIdentity(plmnTestCard{mcc: tt.mcc, mnc: tt.mnc}, defaultAKAReauthLifetime)
 			if err == nil {
 				t.Fatal("selectInitialAKAIdentity() error = nil, want error")
 			}
@@ -3300,7 +3303,8 @@ func TestAppendDeviceIdentityResponsePayloadRequiresAuthenticatedNetwork(t *test
 			if tt.request != nil {
 				serverPayloads = []ike.Payload{&ike.NotifyPayload{NotifyType: notifyTypeDeviceIdentity, Data: tt.request}}
 			}
-			payloads, err := appendDeviceIdentityResponsePayload([]ike.Payload{&ike.EAPPayload{Data: []byte{0x01}}}, serverPayloads, "1234567891234567", tt.allowed)
+			flow := akaAuthFlow{imei: "1234567891234567", akaAuthenticated: tt.allowed}
+			payloads, err := flow.appendDeviceIdentityResponsePayload([]ike.Payload{&ike.EAPPayload{Data: []byte{0x01}}}, serverPayloads)
 			if err != nil {
 				t.Fatalf("appendDeviceIdentityResponsePayload() error = %v", err)
 			}
@@ -3884,4 +3888,151 @@ func TestInformationalStateCanSendDeleteWithoutChildSA(t *testing.T) {
 	if !state.canSendDelete() {
 		t.Fatal("canSendDelete() = false, want true when IKE state is still available")
 	}
+}
+
+func TestDeviceIdentityAcrossEAPRounds(t *testing.T) {
+	const identity = "test@example.org"
+	card := akaChallengeTestCard{result: usim.AKAResult{
+		RES: bytes.Repeat([]byte{1}, 8), IK: bytes.Repeat([]byte{2}, 16), CK: bytes.Repeat([]byte{3}, 16),
+	}}
+	challenge := buildSignedAKAChallenge(t, 2, identity, bytes.Repeat([]byte{4}, 16), bytes.Repeat([]byte{5}, 16), card.result)
+	value := []byte{0, 9, 2, 0x21, 0x43, 0x65, 0x87, 0x19, 0x32, 0x54, 0x76}
+	for _, tt := range []struct {
+		name    string
+		request []byte
+		fail    bool
+		want    bool
+	}{
+		{"only first round requests identity", []byte{2}, false, true},
+		{"long request form", []byte{0, 1, 2}, false, true},
+		{"network provides value", value, false, false},
+		{"new flow without request", nil, false, false},
+		{"failed authentication", []byte{2}, true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			conn := &fakePacketConn{}
+			s := mustDialSession(t, conn)
+			t.Cleanup(func() {
+				if err := s.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			flow := akaAuthFlow{
+				session: s, card: card, authenticateAKA: card.AKA, imei: "1234567891234567",
+				identity: identity, eapIdentity: identity, ikePeer: s.outerNAT, crypto: testIKECrypto(),
+				initiatorSPI: 0x0102030405060708, responderSPI: 0x1112131415161718, nextRequestID: 2,
+			}
+			first := []ike.Payload{&ike.EAPPayload{Data: []byte{eapCodeRequest, 1, 0, 5, 1}}}
+			if tt.request != nil {
+				first = append(first, &ike.NotifyPayload{NotifyType: notifyTypeDeviceIdentity, Data: tt.request})
+			}
+			enqueue := func(id uint32, payload ike.Payload) {
+				t.Helper()
+				wire := protectedIKEWire(t, flow.crypto, exchangeTypeIKEAuth, flagResponse, id, []ike.Payload{payload}, false)
+				conn.readResults = append(conn.readResults, readResult{data: wire, addr: flow.ikePeer})
+			}
+			if tt.fail {
+				enqueue(2, &ike.EAPPayload{Data: []byte{eapCodeFailure, 1, 0, 4}})
+			} else {
+				enqueue(2, &ike.EAPPayload{Data: challenge})
+				enqueue(3, &ike.EAPPayload{Data: []byte{eapCodeSuccess, 2, 0, 4}})
+				responder := testIKECrypto()
+				keys, err := deriveEAPKeys([]byte(identity), card.result.IK, card.result.CK)
+				if err != nil {
+					t.Fatal(err)
+				}
+				responder.eap = keys
+				auth, err := responder.ComputeResponderAuth(nil, nil, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				enqueue(4, &ike.AuthPayload{Method: authMethodSharedKeyMIC, Data: auth})
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			_, _, err := flow.run(ctx, first)
+			if tt.fail {
+				if !errors.Is(err, eapaka.ErrEAPFailure) || len(conn.writes) != 1 {
+					t.Fatalf("run() err=%v requests=%d", err, len(conn.writes))
+				}
+			} else if err != nil || len(conn.writes) != 3 {
+				t.Fatalf("run() err=%v requests=%d", err, len(conn.writes))
+			}
+			for round, wire := range conn.writes {
+				var pkt ike.Packet
+				if err := pkt.UnmarshalBinary(wire); err != nil {
+					t.Fatal(err)
+				}
+				payloads, err := flow.crypto.OpenIKE(pkt, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				notify := ike.FindNotifyPayload(payloads, notifyTypeDeviceIdentity)
+				if want := tt.want && round == 1; (notify != nil) != want || (want && !bytes.Equal(notify.Data, value)) {
+					t.Fatalf("round %d DEVICE_IDENTITY=%v want present=%t", round, notify, want)
+				}
+			}
+		})
+	}
+}
+
+func TestAKAReauthLifetime(t *testing.T) {
+	state := usim.AKAIdentityState{Pseudonym: "pseudonym", ReauthIdentity: "once", Counter: 7, MK: []byte{1}, KAut: []byte{2}, KEncr: []byte{3}}
+	for _, tt := range []struct {
+		name       string
+		issued     time.Time
+		lifetime   time.Duration
+		wantReauth bool
+	}{
+		{"fresh", time.Now().Add(-11 * time.Hour), 0, true},
+		{"expired", time.Now().Add(-12 * time.Hour), 0, false},
+		{"shorter policy", time.Now().Add(-2 * time.Hour), time.Hour, false},
+		{"missing timestamp", time.Time{}, 0, false},
+		{"clock moved back", time.Now().Add(time.Hour), 0, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			card := &akaStateTestCard{state: cloneAKAIdentityState(state), issued: tt.issued}
+			s := mustDialSession(t, &fakePacketConn{})
+			if tt.lifetime != 0 {
+				s.cfg.AKAReauthLifetime = tt.lifetime
+			}
+			cs, finish, err := s.prepareConnect(ConnectRequest{Card: card, IMEI: "123456789123456", AuthenticateAKA: card.AKA})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer finish()
+			if tt.wantReauth {
+				if cs.identityType != akaIdentityFastReauth || card.issued != tt.issued {
+					t.Fatal("fresh identity not retained")
+				}
+				assertAKAIdentityState(t, card.state, state)
+			} else {
+				if cs.identityType != akaIdentityPseudonym || !card.issued.IsZero() {
+					t.Fatal("expired identity not discarded")
+				}
+				assertAKAIdentityState(t, card.state, usim.AKAIdentityState{Pseudonym: state.Pseudonym})
+			}
+		})
+	}
+}
+
+func TestAKAReauthLifetimeFollowsCard(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		first, second := new(akaStateTestCard), new(akaStateTestCard)
+		state := usim.AKAIdentityState{Pseudonym: "alias", ReauthIdentity: "first", MK: []byte{1}, KAut: []byte{2}, KEncr: []byte{3}}
+		storeAKAIdentityState(first, state)
+		time.Sleep(11 * time.Hour)
+		state.ReauthIdentity = "second"
+		storeAKAIdentityState(second, state)
+		time.Sleep(2 * time.Hour)
+
+		cfg, err := (Config{}).Normalized()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := usim.AKAIdentityState{Pseudonym: "alias"}
+		assertAKAIdentityState(t, loadAKAIdentityState(first, cfg.AKAReauthLifetime), want)
+		assertAKAIdentityState(t, first.state, want)
+		assertAKAIdentityState(t, loadAKAIdentityState(second, cfg.AKAReauthLifetime), state)
+	})
 }

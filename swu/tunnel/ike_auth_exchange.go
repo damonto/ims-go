@@ -114,12 +114,12 @@ func (f *akaAuthFlow) finishSuccess(ctx context.Context, serverPayloads []ike.Pa
 		return nil, 0, fmt.Errorf("computing initiator auth: %w", err)
 	}
 	finalAuthPayloads := []ike.Payload{&ike.AuthPayload{Method: authMethodSharedKeyMIC, Data: authValue}}
-	finalAuthPayloads, err = appendDeviceIdentityResponsePayload(finalAuthPayloads, serverPayloads, f.imei, true)
+	finalAuthPayloads, err = f.appendDeviceIdentityResponsePayload(finalAuthPayloads, serverPayloads)
 	if err != nil {
 		return nil, 0, fmt.Errorf("building final auth device identity: %w", err)
 	}
 	header := ike.Header{InitiatorSPI: f.initiatorSPI, ResponderSPI: f.responderSPI, Version: ikeVersion20, ExchangeType: exchangeTypeIKEAuth, Flags: flagInitiator, MessageID: f.nextRequestID}
-	requests, err := sealIKEPackets(f.crypto, header, finalAuthPayloads, true, f.ikeFragmentationSupported)
+	requests, err := f.crypto.SealIKEFragments(header, finalAuthPayloads, true, ikeFragmentSize(f.ikePeer, f.useNATT, f.ikeFragmentationSupported))
 	if err != nil {
 		return nil, 0, fmt.Errorf("sealing final ike_auth: %w", err)
 	}
@@ -171,13 +171,13 @@ func findAuthPayload(payloads []ike.Payload) *ike.AuthPayload {
 
 func (f *akaAuthFlow) exchangeResponse(ctx context.Context, serverPayloads []ike.Payload, responseData []byte) ([]ike.Payload, error) {
 	requestPayloads := []ike.Payload{&ike.EAPPayload{Data: responseData}}
-	requestPayloads, err := appendDeviceIdentityResponsePayload(requestPayloads, serverPayloads, f.imei, f.akaAuthenticated)
+	requestPayloads, err := f.appendDeviceIdentityResponsePayload(requestPayloads, serverPayloads)
 	if err != nil {
 		return nil, fmt.Errorf("building device identity response: %w", err)
 	}
 	logEAPPacket(f.logger(), "sending EAP packet", "outbound", f.nextRequestID, responseData)
 	header := ike.Header{InitiatorSPI: f.initiatorSPI, ResponderSPI: f.responderSPI, Version: ikeVersion20, ExchangeType: exchangeTypeIKEAuth, Flags: flagInitiator, MessageID: f.nextRequestID}
-	requests, err := sealIKEPackets(f.crypto, header, requestPayloads, true, f.ikeFragmentationSupported)
+	requests, err := f.crypto.SealIKEFragments(header, requestPayloads, true, ikeFragmentSize(f.ikePeer, f.useNATT, f.ikeFragmentationSupported))
 	if err != nil {
 		return nil, fmt.Errorf("sealing aka response: %w", err)
 	}
@@ -196,18 +196,25 @@ func (f *akaAuthFlow) exchangeResponse(ctx context.Context, serverPayloads []ike
 	return payloads, nil
 }
 
-func appendDeviceIdentityResponsePayload(payloads []ike.Payload, serverPayloads []ike.Payload, imei string, allowed bool) ([]ike.Payload, error) {
-	if !allowed {
-		return payloads, nil
-	}
-	deviceIdentityPayload, ok, err := buildDeviceIdentityResponsePayload(serverPayloads, imei)
+// TS 24.302 §§7.2.2.1, 7.2.6 allow the ePDG to ask before its AKA
+// challenge. Remember only the validated request type in this EAP flow.
+func (f *akaAuthFlow) appendDeviceIdentityResponsePayload(payloads, serverPayloads []ike.Payload) ([]ike.Payload, error) {
+	requestType, err := requestedDeviceIdentityType(serverPayloads)
 	if err != nil {
 		return nil, err
 	}
-	if ok {
-		payloads = append(payloads, deviceIdentityPayload)
+	if requestType != 0 {
+		f.requestedIdentityType = requestType
 	}
-	return payloads, nil
+	if !f.akaAuthenticated || f.requestedIdentityType == 0 || f.imei == "" {
+		return payloads, nil
+	}
+	response, err := deviceIdentityResponse(f.imei, f.requestedIdentityType)
+	if err != nil {
+		return nil, err
+	}
+	f.requestedIdentityType = 0
+	return append(payloads, response), nil
 }
 
 func openIKEAuthResponse(packet ike.Packet, crypto *ikeCrypto, action ikeAction) ([]ike.Payload, error) {

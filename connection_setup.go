@@ -8,7 +8,6 @@ import (
 
 	swutunnel "github.com/damonto/ims-go/swu/tunnel"
 	"github.com/damonto/ims-go/wfcsetup"
-	usim "github.com/damonto/wwan-go/sim"
 )
 
 type connectSetup struct {
@@ -60,7 +59,15 @@ func (c *Client) connectOnce(ctx context.Context, internal bool, purpose wfcsetu
 		c.clearCurrentSWUBackoff()
 	}
 
-	if err := c.openIMSWithPCSCFFailover(setupCtx, setup); err != nil {
+	// Access setup and SIP have distinct budgets. A short access
+	// reconnect timeout must not cut off REGISTER or its authentication
+	// challenge. Caller deadlines and client closure still win.
+	if err := setupCtx.Err(); err != nil {
+		return nil, err
+	}
+	imsCtx, stopIMS := c.newSetupContext(ctx, internal, setup.imsCfg.SIPTimers.TF)
+	defer stopIMS()
+	if err := c.openIMSWithPCSCFFailover(imsCtx, setup); err != nil {
 		return nil, err
 	}
 
@@ -77,7 +84,7 @@ func (c *Client) connectOnce(ctx context.Context, internal bool, purpose wfcsetu
 }
 
 func (c *Client) prepareConnect(ctx context.Context, internal bool, purpose wfcsetup.Purpose, progressAttempt uint64) (*connectSetup, context.Context, error) {
-	setupCtx, setupStop := c.newSetupContext(ctx, internal)
+	setupCtx, setupStop := c.newSetupContext(ctx, internal, 0)
 	fail := func(err error) (*connectSetup, context.Context, error) {
 		setupStop()
 		c.finishConnectAttempt()
@@ -118,36 +125,55 @@ func (c *Client) ensureReady(ctx context.Context, purpose wfcsetup.Purpose, prog
 		c.state.mu.Unlock()
 		return fmt.Errorf("connecting client: %w", ErrClientClosed)
 	}
-	if c.card != nil {
-		c.state.mu.Unlock()
-		return nil
+	reader, cfg, card := c.reader, c.cfg, c.card
+	if c.state.wfcRecheckRequired || (!c.state.wfcRefreshAt.IsZero() && !time.Now().Before(c.state.wfcRefreshAt)) {
+		purpose = wfcsetup.PurposeActivationRecheck
 	}
-	reader, cfg := c.reader, c.cfg
 	c.state.mu.Unlock()
 
-	c.connectionStage(progressAttempt, stageSIMSetup)
-	card, err := usim.New(ctx, reader, cfg.Logger)
-	if err != nil {
-		return fmt.Errorf("loading USIM: %w", err)
+	cached := card != nil
+	if cached && (!cfg.usesVoWiFi() || purpose != wfcsetup.PurposeActivationRecheck) {
+		return nil
 	}
-	readyCfg, err := cfg.normalized(card)
-	if err != nil {
-		return err
-	}
-	if readyCfg.usesVoWiFi() {
-		c.connectionStage(progressAttempt, stageWFCSetup)
-		if err := c.checkWFCSetup(ctx, &readyCfg, card, purpose); err != nil {
+	if !cached {
+		c.connectionStage(progressAttempt, stageSIMSetup)
+		var err error
+		card, err = loadSessionCard(ctx, reader, cfg.Logger)
+		if err != nil {
+			return fmt.Errorf("loading USIM: %w", err)
+		}
+		cfg, err = cfg.normalized(card)
+		if err != nil {
 			return err
 		}
 	}
 
+	var checkErr error
+	if cfg.usesVoWiFi() {
+		c.connectionStage(progressAttempt, stageWFCSetup)
+		checkErr = c.checkWFCSetup(ctx, &cfg, card, purpose)
+	}
+
 	c.state.mu.Lock()
 	defer c.state.mu.Unlock()
+	// A carrier may skip the initial activation, but a failed recheck
+	// must be retried even if the SIM has not been cached yet.
+	if purpose == wfcsetup.PurposeActivationRecheck {
+		c.state.wfcRecheckRequired = checkErr != nil
+	}
+	if checkErr != nil {
+		return checkErr
+	}
 	if c.state.closed {
 		return fmt.Errorf("connecting client: %w", ErrClientClosed)
 	}
-	c.card = card
-	c.cfg = readyCfg
+	if cached {
+		// NSDS can supply the MSISDN for the first time on recheck.
+		c.cfg.IMS.PublicIdentity = cfg.IMS.PublicIdentity
+	} else {
+		c.card = card
+		c.cfg = cfg
+	}
 	return nil
 }
 
@@ -184,7 +210,6 @@ func (c *Client) commitConnect(setup *connectSetup) (*activeConn, error) {
 		return nil, fmt.Errorf("connecting client: %w", err)
 	}
 	c.notifyRegistrationChange()
-	c.clearUSSDSessionBindings()
 	if setup.setupStop != nil {
 		setup.setupStop()
 		setup.setupStop = nil
@@ -216,15 +241,20 @@ func (c *Client) finishConnectAttempt() {
 	c.state.finishConnectAttempt()
 }
 
-func (c *Client) newSetupContext(ctx context.Context, internal bool) (context.Context, context.CancelFunc) {
-	setupCtx, stop := c.state.context(ctx)
+func (c *Client) newSetupContext(ctx context.Context, internal bool, timerF time.Duration) (context.Context, context.CancelFunc) {
 	timeout := initialConnectTimeout
 	if internal {
 		timeout = reconnectAttemptTimeout
 	}
-	timeoutCtx, timeoutCancel := context.WithTimeout(setupCtx, timeout)
-	return timeoutCtx, func() {
-		timeoutCancel()
+	if timerF > 0 {
+		// IMS needs time for a REGISTER challenge, the authenticated
+		// request and SUBSCRIBE. Access setup has no SIP transaction.
+		timeout = max(timeout, 3*min(timerF, time.Duration(1<<63-1)/3))
+	}
+	parent, stop := c.state.context(ctx)
+	timed, cancel := context.WithTimeout(parent, timeout)
+	return timed, func() {
+		cancel()
 		stop()
 	}
 }

@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"errors"
+	"net"
 	"time"
 
 	"github.com/damonto/ims-go/swu/ike"
@@ -13,6 +14,22 @@ const (
 )
 
 var errIKEFragmentReassemblyTooLarge = errors.New("ike fragment reassembly exceeds limit")
+
+// RFC 7383 §2.5.1 budgets the complete IP datagram, whereas
+// SealIKEFragments takes just the IKE length. Zero disables fragmentation.
+func ikeFragmentSize(peer *net.UDPAddr, useNATT, negotiated bool) int {
+	if !negotiated {
+		return 0
+	}
+	size := 576 - 20 - 8
+	if peer != nil && peer.IP.To4() == nil && peer.IP.To16() != nil {
+		size = 1280 - 40 - 8
+	}
+	if useNATT {
+		size -= nonESPMarkerLen
+	}
+	return size
+}
 
 type ikeFragmentReassembly struct {
 	total        uint16

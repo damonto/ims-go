@@ -35,6 +35,7 @@ type Config struct {
 	RTPProfile            string
 	PTime                 time.Duration
 	MaxPTime              time.Duration
+	CellularAccess        bool
 	GeolocationPIDFInvite []int
 	GeolocationCountry    string
 	PIDFShortCodes        []string
@@ -64,10 +65,14 @@ type Config struct {
 	OpenMedia                     func(ctx context.Context, c MediaConfig) (MediaTransport, error)
 	// WaitMediaReady confirms that the network resources for the negotiated
 	// media are available. A successful packet transport alone does not satisfy
-	// IMS QoS preconditions. When nil, local QoS preconditions remain unmet.
+	// IMS QoS preconditions. Without either callback, local QoS preconditions remain unmet.
 	WaitMediaReady func(ctx context.Context, c MediaConfig) error
-	OnIncomingCall func(IncomingCall)
-	OnCallEvent    func(CallEvent)
+	// WaitMediaBearer additionally gates media transmission, including calls
+	// without SIP preconditions. Return a channel closed on bearer loss,
+	// independent of the wait context, which is canceled after establishment.
+	WaitMediaBearer func(ctx context.Context, c MediaConfig) (<-chan struct{}, error)
+	OnIncomingCall  func(IncomingCall)
+	OnCallEvent     func(CallEvent)
 	// OnDTMF runs on the media receive path and must not block.
 	OnDTMF  func(DTMFEvent)
 	OnMedia func(MediaEvent)
@@ -81,12 +86,16 @@ type AudioCodecConfig struct {
 	ClockRate     int
 	Channels      int
 	DTMFEventMask uint16
-	OctetAlign    bool
-	ModeSet       string
-	Bitrate       string
-	Bandwidth     string
-	ChAwRecv      *int
-	HFOnly        bool
+	// OctetAlign selects the AMR layout in local offers. Both layouts
+	// are supported when answering a peer's offer.
+	OctetAlign bool
+	// For AMR and AMR-WB, ModeSet is the preferred set when answering
+	// an offer without mode-set. The codecs support every speech mode.
+	ModeSet   string
+	Bitrate   string
+	Bandwidth string
+	ChAwRecv  *int
+	HFOnly    bool
 }
 
 type AudioInactivityCallEndReason int
@@ -114,8 +123,12 @@ type MediaConfig struct {
 }
 
 type MediaPacket struct {
-	RTCP              bool
-	RTCPBye           bool
+	RTCP    bool
+	RTCPBye bool
+	// RTCPSenderReport identifies the sender of the NTP timestamp in an SR.
+	RTCPSenderReport  bool
+	RTCPSenderSSRC    uint32
+	RTCPSenderNTP     uint64
 	RTPSequenceNumber uint16
 	RTPTimestamp      uint32
 	RTPSSRC           uint32
@@ -200,10 +213,7 @@ func (c Config) Normalized() (Config, error) {
 	c.GeolocationPIDFInvite = pidf.NormalizeTypes(c.GeolocationPIDFInvite)
 	c.GeolocationCountry = strings.ToUpper(strings.TrimSpace(c.GeolocationCountry))
 	c.PIDFShortCodes = normalizeShortCodes(c.PIDFShortCodes)
-	if (len(c.GeolocationPIDFInvite) > 0 || len(c.PIDFShortCodes) > 0) && c.GeolocationCountry == "" {
-		c.GeolocationCountry = "US"
-	}
-	if c.GeolocationCountry != "" && len(c.GeolocationCountry) != 2 {
+	if c.GeolocationCountry != "" && !pidf.ValidCountry(c.GeolocationCountry) {
 		return Config{}, errors.New("normalizing voice config: geolocation country must be two letters")
 	}
 	if !strings.EqualFold(c.RTPProfile, "RTP/AVP") {

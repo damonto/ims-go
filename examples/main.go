@@ -89,7 +89,7 @@ func main() {
 	if opt.debug {
 		level.Set(slog.LevelDebug)
 	}
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: level}))
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 	slog.SetDefault(logger)
 
 	if err := run(opt); err != nil {
@@ -101,7 +101,7 @@ func main() {
 func parseFlags() options {
 	opt := options{}
 	flag.StringVar(&opt.carrierConfigDir, "carrier-config-dir", "", "directory containing caller-supplied ims.json and wfc.json")
-	flag.BoolVar(&opt.debug, "debug", false, "enable verbose debug logs")
+	flag.BoolVar(&opt.debug, "debug", false, "trace SIP, SIM and entitlement traffic on stderr (includes sensitive data)")
 	flag.StringVar(&opt.driverKind, "driver", "pcsc", "driver kind: pcsc, ccid-tcp, at, qmi, or qrtr")
 	flag.BoolVar(&opt.listReaders, "list-readers", false, "list available PC/SC readers and exit")
 	flag.StringVar(&opt.readerName, "reader", "", "PC/SC reader name; required for -driver pcsc")
@@ -300,7 +300,7 @@ func run(opt options) error {
 		}
 		defer submission.Close()
 		go logSMSSubmissionUpdates(submission)
-		slog.Info("submitted SMS", "id", submission.ID, "to", submission.To, "segments", submission.SegmentCount)
+		slog.Info("submitted SMS", "id", submission.ID, "segments", submission.SegmentCount)
 	}
 	if opt.ussdCode != "" {
 		if err := runUSSD(ctx, client, opt.ussdCode); err != nil {
@@ -359,7 +359,9 @@ func waitForWFCRetry(ctx context.Context, delay time.Duration) error {
 }
 
 func consoleWFCServiceFlow(ctx context.Context, action wfcUserAction) error {
-	logWFCUserAction(action)
+	if err := writeWFCUserAction(os.Stdout, action); err != nil {
+		return err
+	}
 	reader := bufio.NewReader(os.Stdin)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -422,23 +424,23 @@ type wfcUserAction struct {
 	ClientName string
 }
 
-func logWFCUserAction(action wfcUserAction) {
+// Keep private activation parameters out of structured logs.
+func writeWFCUserAction(w io.Writer, action wfcUserAction) error {
 	method := "GET"
 	if action.Data != "" {
 		method = "POST"
 	}
-	slog.Error(
-		"wfc entitlement requires user action",
-		"source", action.Source,
-		"carrier", action.Carrier,
-		"method", method,
-		"url", action.URL,
-		"post_data", action.Data,
-		"title", action.Title,
-		"client", action.ClientName,
-		"adapter", "examples/callback.js",
-		"next", "open the URL with the shown method; paste the carrier callback or DONE when the page completes",
-	)
+	slog.Info("wfc entitlement requires user action", "source", action.Source, "carrier", action.Carrier, "method", method)
+	if _, err := fmt.Fprintf(w, "Open %s %s\n", method, action.URL); err != nil {
+		return err
+	}
+	if action.Data != "" {
+		if _, err := fmt.Fprintf(w, "POST data: %s\n", action.Data); err != nil {
+			return err
+		}
+	}
+	_, err := fmt.Fprintln(w, "Use examples/callback.js and paste the carrier callback or DONE when the page completes.")
+	return err
 }
 
 func wfcUserActionFromError(err error) (wfcUserAction, bool) {
@@ -477,7 +479,7 @@ func runUSSD(ctx context.Context, client *ims.Client, code string) error {
 	if err != nil {
 		return err
 	}
-	slog.Info("started USSD", "code", code)
+	slog.Info("started USSD")
 
 	reader := bufio.NewReader(os.Stdin)
 	for {
@@ -486,10 +488,15 @@ func runUSSD(ctx context.Context, client *ims.Client, code string) error {
 			return nil
 		}
 
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
+		if result.Message.Notify {
+			result, err = session.Receive(ctx)
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 
 		if _, err := fmt.Fprint(os.Stdout, "ussd> "); err != nil {
@@ -707,14 +714,14 @@ func (t *tcpAPDUTransmitter) Transmit(ctx context.Context, req []byte) (_ []byte
 	}()
 
 	if err := writeTCPAPDUFrame(t.conn, req); err != nil {
-		return nil, fmt.Errorf("writing APDU %X: %w", req, err)
+		return nil, fmt.Errorf("writing APDU: %w", err)
 	}
 	resp, err := readTCPAPDUFrame(t.conn)
 	if err != nil {
 		if isCleanTCPAPDUClose(err) {
-			return nil, fmt.Errorf("remote closed before APDU response for %X: %w", req, err)
+			return nil, fmt.Errorf("remote closed before APDU response: %w", err)
 		}
-		return nil, fmt.Errorf("reading response for APDU %X: %w", req, err)
+		return nil, fmt.Errorf("reading APDU response: %w", err)
 	}
 	return resp, nil
 }
@@ -898,7 +905,9 @@ func serveTCPAPDUConn(ctx context.Context, conn net.Conn, tx usimcard.Transmitte
 			}
 			return fmt.Errorf("reading CCID TCP APDU: %w", err)
 		}
-		slog.Debug("ccid tcp apdu request", "apdu", fmt.Sprintf("%X", req))
+		if slog.Default().Enabled(ctx, slog.LevelDebug) {
+			slog.DebugContext(ctx, "ccid tcp apdu request", "bytes", len(req), "apdu", fmt.Sprintf("%X", req))
+		}
 
 		apduCtx, cancel := context.WithTimeout(ctx, timeout)
 		resp, err := tx.Transmit(apduCtx, req)
@@ -916,7 +925,9 @@ func serveTCPAPDUConn(ctx context.Context, conn net.Conn, tx usimcard.Transmitte
 		if err := writeTCPAPDUFrame(conn, resp); err != nil {
 			return fmt.Errorf("writing CCID TCP response: %w", err)
 		}
-		slog.Debug("ccid tcp apdu response", "apdu", fmt.Sprintf("%X", resp))
+		if slog.Default().Enabled(ctx, slog.LevelDebug) {
+			slog.DebugContext(ctx, "ccid tcp apdu response", "bytes", len(resp), "apdu", fmt.Sprintf("%X", resp))
+		}
 	}
 }
 
@@ -948,12 +959,13 @@ func logSMSEvents(events *ims.SMSEvents) {
 			if !ok {
 				return
 			}
-			slog.Info("incoming sms", "from", sms.From, "to", sms.To, "service_center", sms.ServiceCenter, "text", sms.Text, "received_at", sms.ReceivedAt.Format(time.RFC3339))
+			fmt.Fprintf(os.Stdout, "SMS from %q: %q\n", sms.From, sms.Text)
+			slog.Info("incoming sms", "received_at", sms.ReceivedAt.Format(time.RFC3339))
 		case report, ok := <-events.Reports:
 			if !ok {
 				return
 			}
-			slog.Info("sms status report", "recipient", report.Recipient, "service_center", report.ServiceCenter, "message_reference", report.MessageReference, "status", report.Status, "service_center_time", report.ServiceCenterTime.Format(time.RFC3339), "discharge_time", report.DischargeTime.Format(time.RFC3339), "received_at", report.ReceivedAt.Format(time.RFC3339))
+			slog.Info("sms status report", "message_reference", report.MessageReference, "status", report.Status, "service_center_time", report.ServiceCenterTime.Format(time.RFC3339), "discharge_time", report.DischargeTime.Format(time.RFC3339), "received_at", report.ReceivedAt.Format(time.RFC3339))
 		}
 	}
 }
@@ -965,8 +977,6 @@ func logSMSSubmissionUpdates(submission ims.SMSSubmission) {
 			"segment", update.SegmentIndex + 1,
 			"segments", update.SegmentCount,
 			"state", update.State,
-			"recipient", update.Recipient,
-			"service_center", update.ServiceCenter,
 			"rp_ref", update.RPReference,
 			"tp_ref", update.TPReference,
 			"received_at", update.ReceivedAt.Format(time.RFC3339),
@@ -986,5 +996,6 @@ func logUSSDResult(result ims.USSDResult) {
 		slog.Info("ussd session updated", "closed", result.Closed, "received_at", result.ReceivedAt.Format(time.RFC3339))
 		return
 	}
-	slog.Info("incoming ussd", "text", result.Message.Text, "language", result.Message.Language, "error_code", result.Message.ErrorCode, "final", result.Message.Final, "request", result.Message.Request, "notify", result.Message.Notify, "closed", result.Closed, "received_at", result.ReceivedAt.Format(time.RFC3339))
+	fmt.Fprintf(os.Stdout, "USSD: %q\n", result.Message.Text)
+	slog.Info("incoming ussd", "language", result.Message.Language, "error_code", result.Message.ErrorCode, "final", result.Message.Final, "request", result.Message.Request, "notify", result.Message.Notify, "closed", result.Closed, "received_at", result.ReceivedAt.Format(time.RFC3339))
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"time"
 
 	"github.com/damonto/ims-go/swu/handshake"
@@ -63,7 +64,7 @@ func (s *Session) exchangeIKE(ctx context.Context, addr *net.UDPAddr, request []
 	if err != nil {
 		return nil, nil, err
 	}
-	for attempt, delay := range s.ikeRetransmitDelays() {
+	for attempt, delay := range s.ikeSAInitDelays() {
 		if err := s.writeIKERequest(ctx, addr, request, nat, messageID); err != nil {
 			return nil, nil, err
 		}
@@ -238,12 +239,27 @@ var defaultIKERetransmitDelays = []time.Duration{
 	1024 * time.Second,
 }
 
+// RFC 7296 §§2.1 and 2.4 allow different retry budgets. Use Android's
+// five waits (15.5 s) for an unresponsive initial address. Keep the long
+// window for established SAs and respect explicit carrier schedules.
+func (s *Session) ikeSAInitDelays() []time.Duration {
+	delays := s.ikeRetransmitDelays()
+	if s.cfg.defaultRetries && slices.Equal(delays, defaultIKERetransmitDelays) {
+		return delays[:5]
+	}
+	return delays
+}
+
 func (s *Session) ikeRetransmitDelays() []time.Duration {
 	return s.cfg.IKERetransmitDelays
 }
 
 func (s *Session) readIKEMessage(ctx context.Context, expected ikeResponseMatch, timeout time.Duration, udpEncap bool) ([]byte, *net.UDPAddr, error) {
 	deadline := time.Now().Add(timeout)
+	readDeadline := deadline
+	if limit, ok := ctx.Deadline(); ok && limit.Before(readDeadline) {
+		readDeadline = limit
+	}
 	buf := make([]byte, maxUDPPacketSize)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -252,7 +268,7 @@ func (s *Session) readIKEMessage(ctx context.Context, expected ikeResponseMatch,
 		if ikeReadTimedOut(deadline) {
 			return nil, nil, handshake.ErrIKETimeout
 		}
-		packet, udpAddr, err := s.readIKECandidate(deadline, buf, udpEncap)
+		packet, udpAddr, err := s.readIKECandidate(readDeadline, buf, udpEncap)
 		if err != nil {
 			if errors.Is(err, handshake.ErrIKETimeout) {
 				continue
@@ -329,7 +345,7 @@ func matchesIKEMessage(packet []byte, peer *net.UDPAddr, expected ikeResponseMat
 	if err := header.UnmarshalBinary(packet); err != nil {
 		return false
 	}
-	if expected.peer != nil && !sameUDPAddr(peer, expected.peer) {
+	if expected.peer != nil && !sameUDPHost(peer, expected.peer) {
 		return false
 	}
 	if header.Version>>4 != 2 {
@@ -350,32 +366,42 @@ func matchesIKEMessage(packet []byte, peer *net.UDPAddr, expected ikeResponseMat
 	return header.Flags&flagInitiator == 0
 }
 
-func sameUDPAddr(a, b *net.UDPAddr) bool {
-	if a == nil || b == nil {
-		return false
-	}
-	return a.Port == b.Port && a.Zone == b.Zone && a.IP.Equal(b.IP)
+// RFC 7296 §§2.11 and 2.23 allow NAT to translate IKE source ports.
+// Keep the configured address and scope, including for IPv6 link-local peers.
+func sameUDPHost(a, b *net.UDPAddr) bool {
+	return a != nil && b != nil && a.Zone == b.Zone && a.IP.Equal(b.IP)
 }
 
-func (s *Session) writeOuter(ctx context.Context, data []byte, addr net.Addr) (resultErr error) {
+func sameUDPAddr(a, b *net.UDPAddr) bool {
+	return sameUDPHost(a, b) && a.Port == b.Port
+}
+
+func (s *Session) writeOuter(ctx context.Context, data []byte, addr net.Addr) error {
+	return s.writePacket(ctx, s.conn, data, addr)
+}
+
+func (s *Session) writePacket(ctx context.Context, conn net.PacketConn, data []byte, addr net.Addr) (resultErr error) {
 	s.outerWriteMu.Lock()
 	defer s.outerWriteMu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if deadline, ok := ctx.Deadline(); ok {
-		if err := s.conn.SetWriteDeadline(deadline); err != nil {
+		if err := conn.SetWriteDeadline(deadline); err != nil {
 			return fmt.Errorf("setting write deadline: %w", err)
 		}
 		defer func() {
-			if err := s.conn.SetWriteDeadline(time.Time{}); err != nil {
+			if err := conn.SetWriteDeadline(time.Time{}); err != nil {
 				resultErr = errors.Join(resultErr, fmt.Errorf("clearing write deadline: %w", err))
 			}
 		}()
 	} else {
-		if err := s.conn.SetWriteDeadline(time.Time{}); err != nil {
+		if err := conn.SetWriteDeadline(time.Time{}); err != nil {
 			return fmt.Errorf("clearing write deadline: %w", err)
 		}
 	}
-	if _, err := s.conn.WriteTo(data, addr); err != nil {
+	if _, err := conn.WriteTo(data, addr); err != nil {
 		return fmt.Errorf("writing packet: %w", err)
 	}
 	return nil

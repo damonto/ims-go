@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"slices"
 	"strings"
 	"testing"
@@ -2426,6 +2427,57 @@ func TestEmbeddedWFCConfigMatchesNSDSProfiles(t *testing.T) {
 
 			if got.IMS.HomeDomain == "one.att.net" || strings.Contains(got.IMS.PublicIdentity, "att.net") {
 				t.Fatalf("IMS profile = %q/%q, want non-AT&T values", got.IMS.HomeDomain, got.IMS.PublicIdentity)
+			}
+		})
+	}
+}
+
+func parseIMSProfile(raw []byte, card Card) (imsProfile, bool, error) {
+	return matchIMSProfile(raw, card, nil)
+}
+
+func TestAndroidProfileSelectionAndExplicitPort(t *testing.T) {
+	var profiles CarrierProfiles
+	raw := []byte(`[
+ {"mcc":"001","mnc":"01","imsiPrefix":"001010","epdg":"imsi.invalid","imsIPSecIntegrityAlgorithms":["hmac-sha-1-96"],"imsIPSecEncryptionAlgorithms":["null"],"imsIPSecModes":["trans"]},
+ {"mcc":"001","mnc":"01","gid1":"AB","spn":"MVNO","epdg":"gid.invalid","imsIPSecIntegrityAlgorithms":["hmac-sha-1-96"],"imsIPSecEncryptionAlgorithms":["null"],"imsIPSecModes":["trans"]}
+ ]`)
+	if err := profiles.UnmarshalJSON(raw); err != nil {
+		t.Fatal(err)
+	}
+	card := plmnWFCCard{mcc: "001", mnc: "01", mncLength: 2, imsi: "001010123456789", spn: "MVNO", gid1: "ABCD"}
+	p, ok, err := (Config{Carriers: &profiles}).loadIMSProfile(card)
+	if err != nil || !ok || p.EPDG != "imsi.invalid" {
+		t.Fatalf("EPDG = %q, ok=%t, err=%v, want IMSI selector", p.EPDG, ok, err)
+	}
+	cfg := Config{Access: VoWiFi(VoWiFiConfig{}), IMS: ServiceConfig{SIPServerPort: 5099}}
+	got := cfg.withIMSProfile(imsProfile{SIPPort: 5060}, card)
+	if got.Access.VoWiFi.Tunnel.SIPPort != 5099 {
+		t.Fatal("explicit SIP port overridden")
+	}
+}
+
+func TestWarnOnlyForTiedWinningProfiles(t *testing.T) {
+	card := plmnWFCCard{mcc: "001", mnc: "01", mncLength: 2, spn: "test"}
+	const generic = `{"mcc":"001","mnc":"01"}`
+	const exact = `{"mcc":"001","mnc":"01","spn":"test"}`
+	for _, tt := range []struct {
+		name     string
+		rows     []string
+		warnings int
+	}{
+		{"generic tie superseded", []string{generic, generic, exact}, 0},
+		{"three winning rows", []string{exact, exact, generic, exact}, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var logs strings.Builder
+			data := []byte("[" + strings.Join(tt.rows, ",") + "]")
+			profile, ok, err := matchIMSProfile(data, card, slog.New(slog.NewTextHandler(&logs, nil)))
+			if err != nil || !ok || profile.SPN != "test" {
+				t.Fatalf("matched SPN %q, found %t, err %v", profile.SPN, ok, err)
+			}
+			if got := strings.Count(logs.String(), "level=WARN"); got != tt.warnings {
+				t.Fatalf("got %d warnings, want %d", got, tt.warnings)
 			}
 		})
 	}

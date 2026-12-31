@@ -167,3 +167,62 @@ func (s *Endpoint) emitError(err error) {
 	}
 	s.logger.Debug("voice endpoint error", "err", err)
 }
+
+// An accepted INVITE transaction can outlive a call or a renegotiation.
+// Keep its ACK by dialog and sequence for Timer M (RFC 6026 section 7.2).
+type inviteACKKey struct {
+	id, localTag, remoteTag string
+	transaction             string
+	seq                     int64
+}
+
+type inviteACKEntry struct {
+	ack   sip.Message
+	until time.Time
+}
+
+func inviteACKFor(msg sip.Message) inviteACKKey {
+	return inviteACKKey{
+		id:          strings.TrimSpace(msg.Header("Call-ID")),
+		transaction: sip.PendingKey(msg),
+		localTag:    sip.HeaderTag(msg.Header("From")),
+		remoteTag:   sip.HeaderTag(msg.Header("To")),
+		seq:         sip.CSeqNumber(msg.Header("CSeq")),
+	}
+}
+
+func (s *Endpoint) rememberInviteACK(resp, ack sip.Message) {
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	if s.inviteACKs == nil {
+		s.inviteACKs = make(map[inviteACKKey]inviteACKEntry)
+	}
+	// Bound memory even if a peer continuously changes the fork's To tag.
+	const maxEntries = 256
+	var oldest inviteACKKey
+	var firstExpiry time.Time
+	for key, entry := range s.inviteACKs {
+		if !now.Before(entry.until) {
+			delete(s.inviteACKs, key)
+		} else if firstExpiry.IsZero() || entry.until.Before(firstExpiry) {
+			oldest, firstExpiry = key, entry.until
+		}
+	}
+	key := inviteACKFor(resp)
+	if _, exists := s.inviteACKs[key]; !exists && len(s.inviteACKs) >= maxEntries {
+		delete(s.inviteACKs, oldest)
+	}
+	s.inviteACKs[key] = inviteACKEntry{ack: ack, until: now.Add(s.timers.TM)}
+}
+
+func (s *Endpoint) cachedInviteACK(resp sip.Message) (sip.Message, bool) {
+	key := inviteACKFor(resp)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.inviteACKs[key]
+	return entry.ack, ok && time.Now().Before(entry.until)
+}

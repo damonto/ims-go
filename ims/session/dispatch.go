@@ -89,12 +89,6 @@ func (s *Stack) dispatchInbound(ctx context.Context, inbound inboundMessage) err
 		}
 		return nil
 	}
-	text, err := inbound.msg.MarshalBinary()
-	if err != nil {
-		s.logger.Debug("sip message", "direction", "recv", "start_line", inbound.msg.StartLine, "marshal_error", err)
-	} else {
-		s.logger.Debug("sip message", "direction", "recv", "start_line", inbound.msg.StartLine, "sip_message", string(text))
-	}
 	if inbound.msg.IsRequest() {
 		return s.handleInboundRequest(ctx, Request{Message: inbound.msg, Transport: inbound.transport, PeerAddr: inbound.peer})
 	}

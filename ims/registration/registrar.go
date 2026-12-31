@@ -45,11 +45,13 @@ const (
 
 // Config specifies registration identity, transport security, and notifications.
 type Config struct {
-	PrivateIdentity           string
-	PublicIdentity            string
-	HomeDomain                string
-	UserAgent                 string
-	AccessNetworkInfo         string
+	PrivateIdentity   string
+	PublicIdentity    string
+	HomeDomain        string
+	UserAgent         string
+	AccessNetworkInfo string
+	// CurrentAccessNetworkInfo returns a validated, nonblocking access snapshot.
+	CurrentAccessNetworkInfo  func() string
 	WLANNodeID                string
 	RegisterExpires           time.Duration
 	IMEI                      string
@@ -60,6 +62,8 @@ type Config struct {
 	IPSecIntegrityAlgorithms  []string
 	IPSecEncryptionAlgorithms []string
 	IPSecModes                []string
+	CellularAccess            bool
+	NetworkInitiatedUSSD      bool
 	GeolocationPIDFRegister   []int
 	GeolocationCountry        string
 	UseTelURIForPIDFXML       bool
@@ -97,25 +101,27 @@ type IdentityProvider interface {
 type State struct {
 	Registered bool
 	// AssociatedURIs comes from the latest accepted REGISTER response.
-	AssociatedURIs      []string
-	PublicIdentity      string
-	DefaultPublicID     string
-	PrivateIdentity     string
-	HomeDomain          string
-	RegisterURI         string
-	SIPPublicID         string
-	TelPublicID         string
-	Flow                Flow
-	ServiceRoutes       []string
-	SecurityClient      security.Param
-	SecurityClients     security.Params
-	SecurityVerify      *security.Param
-	RegisterExpires     time.Duration
-	ContactHost         string
-	RegisterPort        int
-	MessagePort         int
-	ContactURI          string
-	UserAgent           string
+	AssociatedURIs  []string
+	PublicIdentity  string
+	DefaultPublicID string
+	PrivateIdentity string
+	HomeDomain      string
+	RegisterURI     string
+	SIPPublicID     string
+	TelPublicID     string
+	Flow            Flow
+	ServiceRoutes   []string
+	SecurityClient  security.Param
+	SecurityClients security.Params
+	SecurityVerify  *security.Param
+	RegisterExpires time.Duration
+	ContactHost     string
+	RegisterPort    int
+	MessagePort     int
+	ContactURI      string
+	UserAgent       string
+	// AccessNetworkInfo is the configured value. Use
+	// Registrar.CurrentAccessNetworkInfo for the current serving cell.
 	AccessNetworkInfo   string
 	IMEI                string
 	GeolocationCountry  string
@@ -160,7 +166,10 @@ type Registrar struct {
 	bindingExpiryCancel chan struct{}
 
 	subscribeExpires     time.Duration
+	subscribeMinExpires  time.Duration
+	subscribeRetryAt     time.Time
 	subscribeUnsupported bool
+	subscribeStarted     bool
 	subscription         subscriptionDialog
 	pendingSubscription  *pendingSubscription
 	regInfoVersion       int
@@ -169,6 +178,7 @@ type Registrar struct {
 
 	registrationEvents          chan error
 	registerRefreshChanged      chan struct{}
+	subscribeRefreshChanged     chan struct{}
 	subscribeRefreshRequests    chan struct{}
 	registrationMaintenanceStop chan struct{}
 	registrationReplacementDone chan struct{}
@@ -248,6 +258,7 @@ func New(cfg Config, sess *session.Stack, card Card) (*Registrar, error) {
 		regInfoRegistrations:        make(map[string]regInfoRegistrationEntry),
 		registrationEvents:          make(chan error, 1),
 		registerRefreshChanged:      make(chan struct{}, 1),
+		subscribeRefreshChanged:     make(chan struct{}, 1),
 		subscribeRefreshRequests:    make(chan struct{}, 1),
 		registrationMaintenanceStop: make(chan struct{}),
 		registrationReplacementDone: make(chan struct{}),

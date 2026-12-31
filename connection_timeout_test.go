@@ -29,7 +29,7 @@ func TestSetupContextBoundsRegistrationWait(t *testing.T) {
 					parent, cancel = context.WithTimeout(parent, tt.parentLimit)
 					defer cancel()
 				}
-				ctx, stop := client.newSetupContext(parent, tt.internal)
+				ctx, stop := client.newSetupContext(parent, tt.internal, 0)
 				defer stop()
 				group := NewRegistrationGroup()
 				release, err := group.BeginRegistration(t.Context(), 0)
@@ -47,4 +47,20 @@ func TestSetupContextBoundsRegistrationWait(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestIMSSetupUsesTransactionBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newStandaloneClient(t)
+		for _, limit := range []time.Duration{time.Second, 10 * time.Minute} {
+			ctx, cancel := context.WithTimeout(t.Context(), limit)
+			setup, stop := c.newSetupContext(ctx, true, 128*time.Second)
+			end, ok := setup.Deadline()
+			if !ok || time.Until(end) != min(limit, 384*time.Second) {
+				t.Errorf("limit %s got %s", limit, time.Until(end))
+			}
+			stop()
+			cancel()
+		}
+	})
 }

@@ -306,6 +306,7 @@ func (s *Registrar) Maintain(ctx context.Context) error {
 	subscribeTimer := time.NewTimer(s.subscribeRefreshInterval())
 	defer subscribeTimer.Stop()
 	subscribeTimerC := subscribeTimer.C
+	subscribeRefreshChanged := (<-chan struct{})(s.subscribeRefreshChanged)
 	subscribeRefreshRequests := (<-chan struct{})(s.subscribeRefreshRequests)
 	maintenanceStop := (<-chan struct{})(s.registrationMaintenanceStop)
 	stopMaintenance := func() {
@@ -313,6 +314,7 @@ func (s *Registrar) Maintain(ctx context.Context) error {
 		registerTimerC = nil
 		registerRefreshChanged = nil
 		subscribeTimerC = nil
+		subscribeRefreshChanged = nil
 		subscribeRefreshRequests = nil
 		stopTimer(registerTimer)
 		stopTimer(subscribeTimer)
@@ -328,12 +330,14 @@ func (s *Registrar) Maintain(ctx context.Context) error {
 			return err
 		case <-registerRefreshChanged:
 			resetTimer(registerTimer, s.refreshInterval())
+		case <-subscribeRefreshChanged:
+			resetTimer(subscribeTimer, s.subscribeRefreshInterval())
 		case <-subscribeRefreshRequests:
 			if channelClosed(s.registrationMaintenanceStop) {
 				stopMaintenance()
 				continue
 			}
-			s.refreshSubscription(ctx)
+			s.refreshSubscription(ctx, true)
 			resetTimer(subscribeTimer, s.subscribeRefreshInterval())
 		case <-registerTimerC:
 			// A NOTIFY or a concurrent REGISTER can have changed the deadline
@@ -361,7 +365,7 @@ func (s *Registrar) Maintain(ctx context.Context) error {
 				stopMaintenance()
 				continue
 			}
-			s.refreshSubscription(ctx)
+			s.refreshSubscription(ctx, false)
 			subscribeTimer.Reset(s.subscribeRefreshInterval())
 		}
 	}

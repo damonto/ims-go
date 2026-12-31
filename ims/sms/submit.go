@@ -11,11 +11,7 @@ import (
 )
 
 func submitResponseFromMessage(resp sip.Message) submitResponse {
-	statusCode := resp.StatusCode()
-	return submitResponse{
-		statusCode:   statusCode,
-		reasonPhrase: strings.TrimSpace(strings.TrimPrefix(resp.StartLine, fmt.Sprintf("SIP/2.0 %d", statusCode))),
-	}
+	return submitResponse{statusCode: resp.StatusCode(), reasonPhrase: resp.ReasonPhrase()}
 }
 
 func newSubmissionTracker(segmentCount int) *submissionTracker {
@@ -83,8 +79,7 @@ func (t *submissionTracker) publish(update SubmissionUpdate) bool {
 func (s *Endpoint) trackSegmentReport(_ context.Context, segment outboundSegment, response submitResponse) error {
 	s.markSubmitted(segment, response, time.Now())
 	s.publishSubmissionUpdate(segment, response, rpMessage{}, SubmissionSubmittedToIMS)
-	if report, ok := s.activatePendingAsync(segment, response, time.Now()); ok {
-		s.completeSubmitted(segment.callID)
+	if report, ok := s.activatePendingAsync(segment, response); ok {
 		s.releaseReference(segment.rpRef)
 		err := s.handleSegmentReport(segment, response, report)
 		if segment.tracker != nil && report.Reference == segment.rpRef && report.Type == rpErrorNetworkToMS {
@@ -112,7 +107,7 @@ func (s *Endpoint) handleSegmentReport(segment outboundSegment, response submitR
 	case rpAckNetworkToMS:
 		s.publishSubmissionUpdate(segment, response, report, SubmissionAcceptedBySMSC)
 		segment.tracker.completeSegment()
-		s.logger.Debug("sms segment accepted", "segment_index", segment.index+1, "segment_count", segment.count, "to", segment.to, "smsc", segment.smscAddress, "target", segment.target, "call_id", segment.msg.Header("Call-ID"), "cseq", segment.msg.Header("CSeq"), "rp_ref", segment.rpRef, "tp_ref", segment.tpRef, "status_code", response.statusCode, "reason_phrase", response.reasonPhrase)
+		s.logSegment("sms segment accepted", segment, response)
 		return nil
 	case rpErrorNetworkToMS:
 		s.publishSubmissionUpdate(segment, response, report, SubmissionRejectedBySMSC)
@@ -142,8 +137,13 @@ func (s *Endpoint) publishSubmissionUpdate(segment outboundSegment, _ submitResp
 		SubmitReport:  report.SubmitReport,
 		At:            time.Now(),
 	}
+	if state == SubmissionRejectedBySMSC && report.HasCause {
+		update.RetryAdvice = s.cfg.RetryPolicy.Advice(report.Cause)
+	}
 	if !segment.tracker.publish(update) {
-		s.logger.Debug("dropping sms submission update", "segment_index", segment.index+1, "segment_count", segment.count, "to", segment.to, "smsc", segment.smscAddress, "call_id", segment.callID, "state", state)
+		s.logger.Debug("dropping sms submission update",
+			"segment_index", segment.index+1, "segment_count", segment.count,
+			"to", segment.to, "smsc", segment.smscAddress, "call_id", segment.callID, "state", state)
 	}
 }
 
@@ -206,22 +206,19 @@ func (s *Endpoint) markSubmitted(segment outboundSegment, response submitRespons
 	s.mu.Unlock()
 }
 
-func (s *Endpoint) completeSubmitted(callID string) {
-	if callID == "" {
-		return
-	}
-	s.mu.Lock()
-	entry, ok := s.submitted[callID]
-	if ok {
+// Retain only the reference for duplicate detection. Remove the pending
+// entry under the same lock so expiry cannot race a second terminal update.
+func (s *Endpoint) finishPendingLocked(callID string) {
+	delete(s.pending, callID)
+	if entry, ok := s.submitted[callID]; ok {
 		entry.segment = outboundSegment{}
 		entry.response = submitResponse{}
 		entry.completed = true
 		s.submitted[callID] = entry
 	}
-	s.mu.Unlock()
 }
 
-func (s *Endpoint) activatePendingAsync(segment outboundSegment, response submitResponse, now time.Time) (rpMessage, bool) {
+func (s *Endpoint) activatePendingAsync(segment outboundSegment, response submitResponse) (rpMessage, bool) {
 	s.mu.Lock()
 	entry, ok := s.pending[segment.callID]
 	if !ok {
@@ -230,16 +227,20 @@ func (s *Endpoint) activatePendingAsync(segment outboundSegment, response submit
 	}
 	entry.segment = segment
 	entry.response = response
-	entry.expiresAt = now.Add(s.submitReportTimeout())
+	entry.expiresAt = response.reportDeadline
 	entry.async = true
 	s.pending[segment.callID] = entry
 	select {
 	case report := <-entry.reportCh:
-		delete(s.pending, segment.callID)
+		s.finishPendingLocked(segment.callID)
 		s.mu.Unlock()
 		return report, true
 	default:
 		s.mu.Unlock()
+		select {
+		case s.submitChanged <- struct{}{}:
+		default:
+		}
 		return rpMessage{}, false
 	}
 }
@@ -311,9 +312,9 @@ func (s *Endpoint) completePendingByReference(msg sip.Message, report rpMessage,
 			return false
 		}
 		if entry.async {
-			delete(s.pending, callID)
+			s.finishPendingLocked(callID)
 			s.mu.Unlock()
-			s.finishAsyncPendingReport(callID, entry, report)
+			s.finishAsyncPendingReport(entry, report, now)
 			return true
 		}
 		deliverPendingReport(entry, report)
@@ -346,9 +347,9 @@ func (s *Endpoint) completePendingByCallID(msg sip.Message, report rpMessage, in
 			return false
 		}
 		if entry.async {
-			delete(s.pending, inReplyTo)
+			s.finishPendingLocked(inReplyTo)
 			s.mu.Unlock()
-			s.finishAsyncPendingReport(inReplyTo, entry, report)
+			s.finishAsyncPendingReport(entry, report, now)
 			return true
 		}
 		deliverPendingReport(entry, report)
@@ -382,8 +383,11 @@ func deliverPendingReport(entry pendingEntry, report rpMessage) {
 	}
 }
 
-func (s *Endpoint) finishAsyncPendingReport(callID string, entry pendingEntry, report rpMessage) {
-	s.completeSubmitted(callID)
+func (s *Endpoint) finishAsyncPendingReport(entry pendingEntry, report rpMessage, now time.Time) {
+	if !entry.expiresAt.IsZero() && !now.Before(entry.expiresAt) {
+		s.expirePendingSegment(entry)
+		return
+	}
 	s.releaseReference(entry.rpRef)
 	if err := s.handleSegmentReport(entry.segment, entry.response, report); err != nil {
 		s.warnSubmitReport(entry.segment, err)
@@ -391,7 +395,13 @@ func (s *Endpoint) finishAsyncPendingReport(callID string, entry pendingEntry, r
 }
 
 func (s *Endpoint) finishSubmittedReport(callID string, entry submittedEntry, report rpMessage) bool {
-	s.completeSubmitted(callID)
+	s.mu.Lock()
+	if current, ok := s.submitted[callID]; !ok || current.completed {
+		s.mu.Unlock()
+		return true
+	}
+	s.finishPendingLocked(callID)
+	s.mu.Unlock()
 	s.releaseReference(entry.rpRef)
 	if err := s.handleSegmentReport(entry.segment, entry.response, report); err != nil {
 		s.warnSubmitReport(entry.segment, err)
@@ -400,7 +410,7 @@ func (s *Endpoint) finishSubmittedReport(callID string, entry submittedEntry, re
 }
 
 func (s *Endpoint) warnSubmitReport(segment outboundSegment, err error) {
-	s.logger.Warn("submit report", "to", segment.to, "smsc", segment.smscAddress, "call_id", segment.msg.Header("Call-ID"), "cseq", segment.msg.Header("CSeq"), "rp_ref", segment.rpRef, "err", err)
+	s.logger.Warn("submit report", "call_id", segment.msg.Header("Call-ID"), "cseq", segment.msg.Header("CSeq"), "rp_ref", segment.rpRef, "err", err)
 	s.emitAsyncError(err)
 }
 
@@ -418,24 +428,21 @@ func malformedNetworkSubmitReport(body []byte) (rpMessage, bool) {
 	}
 }
 
+func (s *Endpoint) logSegment(message string, segment outboundSegment, response submitResponse) {
+	s.logger.Debug(message,
+		"segment_index", segment.index+1, "segment_count", segment.count,
+		"to", segment.to, "smsc", segment.smscAddress, "target", sip.RequestURI(segment.msg),
+		"call_id", segment.callID, "cseq", segment.msg.Header("CSeq"),
+		"rp_ref", segment.rpRef, "tp_ref", segment.tpRef,
+		"status_code", response.statusCode, "reason_phrase", response.reasonPhrase)
+}
+
 func (s *Endpoint) expirePendingSegment(entry pendingEntry) {
 	segment := entry.segment
-	s.completeSubmitted(segment.callID)
 	s.releaseReference(segment.rpRef)
 	s.publishSubmissionUpdate(segment, entry.response, rpMessage{}, SubmissionSubmitUnknown)
 	segment.tracker.completeSegment()
-	s.logger.Debug("submit report not received", "segment_index", segment.index+1, "segment_count", segment.count, "to", segment.to, "smsc", segment.smscAddress, "target", segment.target, "call_id", segment.msg.Header("Call-ID"), "cseq", segment.msg.Header("CSeq"), "rp_ref", segment.rpRef, "tp_ref", segment.tpRef, "status_code", entry.response.statusCode, "reason_phrase", entry.response.reasonPhrase)
-}
-
-func (s *Endpoint) submitSweepInterval() time.Duration {
-	interval := s.submitReportTimeout() / 4
-	if interval < 10*time.Millisecond {
-		return 10 * time.Millisecond
-	}
-	if interval > time.Second {
-		return time.Second
-	}
-	return interval
+	s.logSegment("submit report not received", segment, entry.response)
 }
 
 func (s *Endpoint) submitReportTimeout() time.Duration {
@@ -443,20 +450,23 @@ func (s *Endpoint) submitReportTimeout() time.Duration {
 }
 
 func (s *Endpoint) runSubmitCleanup() {
-	timer := time.NewTimer(s.submitSweepInterval())
+	timer := time.NewTimer(time.Second)
 	defer timer.Stop()
 	for {
 		select {
 		case <-s.done:
 			return
 		case <-timer.C:
-			s.expireSubmitState(time.Now())
-			timer.Reset(s.submitSweepInterval())
+		case <-s.submitChanged:
 		}
+		timer.Reset(time.Until(s.expireSubmitState(time.Now())))
 	}
 }
 
-func (s *Endpoint) expireSubmitState(now time.Time) {
+func (s *Endpoint) expireSubmitState(now time.Time) time.Time {
+	// Keep the existing housekeeping cadence for concatenation and duplicate
+	// state, but wake exactly at TR1M for outstanding submissions.
+	next := now.Add(time.Second)
 	var expired []pendingEntry
 	s.mu.Lock()
 	s.evictExpiredConcat(now)
@@ -466,16 +476,23 @@ func (s *Endpoint) expireSubmitState(now time.Time) {
 		}
 	}
 	for callID, entry := range s.pending {
-		if !entry.async || entry.expiresAt.IsZero() || entry.expiresAt.After(now) {
+		if !entry.async || entry.expiresAt.IsZero() {
 			continue
 		}
-		delete(s.pending, callID)
+		if entry.expiresAt.After(now) {
+			if entry.expiresAt.Before(next) {
+				next = entry.expiresAt
+			}
+			continue
+		}
+		s.finishPendingLocked(callID)
 		expired = append(expired, entry)
 	}
 	s.mu.Unlock()
 	for _, entry := range expired {
 		s.expirePendingSegment(entry)
 	}
+	return next
 }
 
 func (s *Endpoint) closePendingSubmissions() {

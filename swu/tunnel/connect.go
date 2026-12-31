@@ -122,7 +122,7 @@ func (s *Session) prepareConnect(req ConnectRequest) (*connectState, func(), err
 	if err != nil {
 		return nil, nil, err
 	}
-	state, err := newConnectState(input)
+	state, err := newConnectState(input, s.cfg.AKAReauthLifetime)
 	if err != nil {
 		finish()
 		return nil, nil, err
@@ -177,8 +177,8 @@ func (s *Session) beginConnect() (func(), error) {
 	}, nil
 }
 
-func newConnectState(input handshake.ConnectInput) (*connectState, error) {
-	selectedIdentity, err := selectInitialAKAIdentity(input.Card)
+func newConnectState(input handshake.ConnectInput, reauthLifetime time.Duration) (*connectState, error) {
+	selectedIdentity, err := selectInitialAKAIdentity(input.Card, reauthLifetime)
 	if err != nil {
 		return nil, fmt.Errorf("building aka identity: %w", err)
 	}

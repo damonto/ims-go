@@ -5,6 +5,7 @@ import (
 	"encoding"
 	"encoding/binary"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -884,5 +885,47 @@ func TestEVSPayloadRejectsInvalidShapes(t *testing.T) {
 	}
 	if _, err := (EVSPayload{Frames: []EVSFrame{{FrameType: 14, Quality: true}}}).MarshalBinary(); err == nil {
 		t.Fatal("EVSPayload.MarshalBinary() error = nil, want speech-lost quality error")
+	}
+}
+
+func TestRTCPReceiverReportTiming(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var c Call
+		rtp := MediaPacket{RTPSSRC: 7, RTPSequenceNumber: 12, RTPPayloadBytes: 1}
+		c.recordMediaPacket(rtp)
+		if block := c.rtcpReceiverReportBlockLocked(); binary.BigEndian.Uint64(block[16:]) != 0 {
+			t.Fatal("unexpected timing before first SR")
+		}
+		sr := buildRTCPSenderReport(7, "example", time.Now(), 1, 3, 21, nil)
+		binary.BigEndian.PutUint64(sr[8:16], 0x123456789abcdef0)
+		c.recordMediaPacket(MediaPacketFromPayload(true, sr))
+		time.Sleep(1500 * time.Millisecond)
+		c.recordMediaPacket(rtp)
+		block := c.rtcpReceiverReportBlockLocked()
+		if binary.BigEndian.Uint32(block[16:]) != 0x56789abc || binary.BigEndian.Uint32(block[20:]) != 98304 {
+			t.Fatalf("LSR/DLSR = %x", block[16:])
+		}
+		if binary.BigEndian.Uint32(block[4:]) != 0x00ffffff {
+			t.Fatalf("loss after duplicate = %x", block[4:8])
+		}
+		rtp.RTPSSRC++
+		c.recordMediaPacket(rtp)
+		c.recordMediaPacket(MediaPacketFromPayload(true, sr))
+		if block := c.rtcpReceiverReportBlockLocked(); binary.BigEndian.Uint64(block[16:]) != 0 {
+			t.Fatal("old sender reported for new SSRC")
+		}
+	})
+}
+
+func TestRTCPRejectsTruncatedSenderReport(t *testing.T) {
+	sr := buildRTCPSenderReport(7, "example", time.Now(), 1, 3, 21, nil)
+	for _, n := range []int{0, 3, 4, 15, 16, 27} {
+		if MediaPacketFromPayload(true, sr[:n]).RTCPSenderReport {
+			t.Errorf("accepted %d-byte SR", n)
+		}
+	}
+	sr[0] |= 1
+	if MediaPacketFromPayload(true, sr).RTCPSenderReport {
+		t.Error("accepted missing report block")
 	}
 }

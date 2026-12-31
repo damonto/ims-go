@@ -17,7 +17,6 @@ import (
 // State returns a detached snapshot of the registrar and its current SIP flow.
 func (s *Registrar) State() State {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	state := s.state
 	state.Registered = s.registeredLocked()
 	state.AssociatedURIs = slices.Clone(state.AssociatedURIs)
@@ -38,7 +37,19 @@ func (s *Registrar) State() State {
 		contactPort = state.RegisterPort
 	}
 	state.ContactURI = s.registerContactURI(state.ContactHost, contactPort)
+	s.mu.Unlock()
 	return state
+}
+
+// CurrentAccessNetworkInfo samples the serving cell for a new SIP message.
+// Unlike State, this can invoke application code. Call it outside state locks.
+func (s *Registrar) CurrentAccessNetworkInfo() string {
+	if current := s.cfg.CurrentAccessNetworkInfo; current != nil {
+		return current()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state.AccessNetworkInfo
 }
 
 // RequestContactURI returns the registered contact address with the flow
@@ -62,17 +73,17 @@ func (s *Registrar) SecurityVerifyValue() string {
 
 func (s *Registrar) RequestPolicy() sip.ClientRequestPolicy {
 	state := s.State()
-	return state.Flow.requestPolicy(s.preloadedRoutes(state.Flow), state.UserAgent, state.AccessNetworkInfo)
+	return state.Flow.requestPolicy(s.preloadedRoutes(state.Flow), state.UserAgent, s.CurrentAccessNetworkInfo())
 }
 
 func (s *Registrar) DialogRequestPolicy(routes []string) sip.ClientRequestPolicy {
 	state := s.State()
-	return state.Flow.DialogRequestPolicy(routes, state.UserAgent, state.AccessNetworkInfo)
+	return state.Flow.DialogRequestPolicy(routes, state.UserAgent, s.CurrentAccessNetworkInfo())
 }
 
 func (s *Registrar) StrictDialogRequestPolicy(routes []string) sip.ClientRequestPolicy {
 	state := s.State()
-	return state.Flow.StrictDialogRequestPolicy(routes, state.UserAgent, state.AccessNetworkInfo)
+	return state.Flow.StrictDialogRequestPolicy(routes, state.UserAgent, s.CurrentAccessNetworkInfo())
 }
 
 func (s *Registrar) Close() error {
@@ -123,12 +134,12 @@ func (s *Registrar) HandleRequest(ctx context.Context, req session.Request) (boo
 	// changing the subscription lifetime in that case.
 	var state subscriptionStateHeader
 	_ = state.UnmarshalText([]byte(req.Message.Header("Subscription-State")))
-	pending, pendingAccepted := s.preparePendingSubscriptionNotify(req.Message, state)
+	pending := s.preparePendingSubscriptionNotify(req.Message, state)
 	if status, reason := s.applyNotifyDialog(req.Message, state); status != 0 {
 		return true, s.sess.WriteStatus(ctx, req, status, reason)
 	}
 	subscriptionTerminated := state.terminated()
-	notifyErr := s.applyRegInfoNotify(req.Message)
+	notifyErr := s.applyRegInfoNotify(req.Message, subscriptionTerminated)
 	networkDeregistered := errors.Is(notifyErr, errNetworkDeregistered)
 	if networkDeregistered {
 		s.stopRegistrationMaintenance()
@@ -144,14 +155,10 @@ func (s *Registrar) HandleRequest(ctx context.Context, req session.Request) (boo
 		}
 		return true, err
 	}
-	s.completePendingSubscription(pending, pendingAccepted && !subscriptionTerminated)
 	if subscriptionTerminated {
-		s.resetSubscription()
-		s.resetRegInfoState()
-		if s.isRegistered() {
-			s.requestSubscribeRefresh()
-		}
+		s.terminateSubscription(state)
 	}
+	s.completePendingSubscription(pending)
 	if notifyErr != nil {
 		eventErr := notifyErr
 		if replacement {

@@ -6,10 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 )
 
@@ -44,10 +44,7 @@ func (f telusFlow) Check(ctx context.Context) (Result, error) {
 	}
 	result, err := client.Check(ctx)
 	result.Carrier = telusCarrierName(f.req)
-	if err != nil {
-		return result, wrapResultError(result, err)
-	}
-	return result, nil
+	return result, wrapResultError(result, err)
 }
 
 func (f telusFlow) E911UpdateSupport(context.Context) (E911UpdateSupport, error) {
@@ -105,30 +102,15 @@ func (c telusClient) checkOnce(ctx context.Context) (Result, error) {
 		return result, nil
 	}
 
-	policies, err := c.queryServicePolicies(ctx, accessToken)
+	sheet, err := c.queryWebsheet(ctx, accessToken)
 	if err != nil {
 		return result, err
 	}
 	result.Entitled = true
-	switch {
-	case policies.NeedsEmergencyAddress:
+	result.Action = ActionAllowActivation
+	if sheet != nil {
 		result.Action = ActionOpenWebsheet
-		result.Websheet = &Websheet{
-			Kind:       WebsheetKindEmergencyAddress,
-			URL:        telusServiceURL(policies.ManagementURL, "no-usr-def-n911-addr", policies.ManagementToken),
-			Title:      "Wi-Fi Calling",
-			ClientName: canadaWebViewClientName,
-		}
-	case policies.NeedsTermsAndConditions:
-		result.Action = ActionOpenWebsheet
-		result.Websheet = &Websheet{
-			Kind:       WebsheetKindTermsAndConditions,
-			URL:        telusServiceURL(policies.ManagementURL, "no-tnc-usr-acpt", policies.ManagementToken),
-			Title:      "Wi-Fi Calling",
-			ClientName: canadaWebViewClientName,
-		}
-	default:
-		result.Action = ActionAllowActivation
+		result.Websheet = sheet
 	}
 	return result, nil
 }
@@ -193,18 +175,11 @@ func (c telusClient) exchangeChallenge(ctx context.Context, response string) (st
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := setupNoRedirectClient(c.HTTPClient).Do(req)
 	if err != nil {
-		return "", fmt.Errorf("posting telus eap-aka request: %w", err)
+		return "", fmt.Errorf("posting telus eap-aka request: %w", redactRequestURL(err))
 	}
 	defer logCloseError(c.logger, "closing telus eap-aka response body failed", resp.Body)
 	if resp.StatusCode != http.StatusFound {
-		body, readErr := io.ReadAll(resp.Body)
-		if readErr != nil {
-			readErr = fmt.Errorf("reading telus eap-aka response: %w", readErr)
-		}
-		return "", errors.Join(
-			fmt.Errorf("posting telus eap-aka request: http %d: %s", resp.StatusCode, strings.TrimSpace(string(body))),
-			readErr,
-		)
+		return "", fmt.Errorf("posting telus eap-aka request: http %d", resp.StatusCode)
 	}
 	token := telusAccessTokenFromLocation(resp.Header.Get("Location"))
 	if token == "" {
@@ -223,7 +198,7 @@ func (c telusClient) queryEntitlement(ctx context.Context, token string) (telusE
 		Type   string `json:"type"`
 		Status string `json:"status"`
 	}
-	endpoint := "https://ent.telus.com/androidgw/entitlements/" + c.Card.IMSI() + "?access_token=" + token
+	endpoint := "https://ent.telus.com/androidgw/entitlements/" + c.Card.IMSI() + "?access_token=" + url.QueryEscape(token)
 	if err := c.request(ctx, endpoint, &entries); err != nil {
 		return telusEntitlement{}, err
 	}
@@ -242,14 +217,7 @@ func (c telusClient) queryEntitlement(ctx context.Context, token string) (telusE
 	return result, nil
 }
 
-type telusServicePolicies struct {
-	ManagementURL           string
-	ManagementToken         string
-	NeedsEmergencyAddress   bool
-	NeedsTermsAndConditions bool
-}
-
-func (c telusClient) queryServicePolicies(ctx context.Context, token string) (telusServicePolicies, error) {
+func (c telusClient) queryWebsheet(ctx context.Context, token string) (*Websheet, error) {
 	var body struct {
 		ManagementURL struct {
 			URL         string `json:"url"`
@@ -257,45 +225,61 @@ func (c telusClient) queryServicePolicies(ctx context.Context, token string) (te
 		} `json:"managementUrl"`
 		ServicePolicies []string `json:"servicePolicies"`
 	}
-	endpoint := "https://ent.telus.com/androidgw/servicePolicies/" + c.Card.IMSI() + "?access_token=" + token
+	endpoint := "https://ent.telus.com/androidgw/servicePolicies/" + c.Card.IMSI() + "?access_token=" + url.QueryEscape(token)
 	if err := c.request(ctx, endpoint, &body); err != nil {
-		return telusServicePolicies{}, err
+		return nil, err
 	}
-	policies := telusServicePolicies{
-		ManagementURL:   body.ManagementURL.URL,
-		ManagementToken: body.ManagementURL.AccessToken,
+	const emergencyPage = "no-usr-def-n911-addr"
+	const termsPage = "no-tnc-usr-acpt"
+	var page string
+	var kind WebsheetKind
+	switch {
+	case slices.Contains(body.ServicePolicies, emergencyPage):
+		page, kind = emergencyPage, WebsheetKindEmergencyAddress
+	case slices.Contains(body.ServicePolicies, termsPage):
+		page, kind = termsPage, WebsheetKindTermsAndConditions
+	default:
+		return nil, nil
 	}
-	for _, policy := range body.ServicePolicies {
-		switch policy {
-		case "no-usr-def-n911-addr":
-			policies.NeedsEmergencyAddress = true
-		case "no-tnc-usr-acpt":
-			policies.NeedsTermsAndConditions = true
-		}
+	base := strings.TrimSpace(body.ManagementURL.URL)
+	if base == "" || strings.TrimSpace(body.ManagementURL.AccessToken) == "" {
+		return nil, errors.New("telus management url is missing")
 	}
-	if (policies.NeedsEmergencyAddress || policies.NeedsTermsAndConditions) &&
-		(strings.TrimSpace(policies.ManagementURL) == "" || strings.TrimSpace(policies.ManagementToken) == "") {
-		return telusServicePolicies{}, errors.New("telus management url is missing")
+	portal, err := url.Parse(base)
+	if err != nil {
+		return nil, fmt.Errorf("parsing telus management url: %w", redactRequestURL(err))
 	}
-	return policies, nil
+	query, err := url.ParseQuery(portal.RawQuery)
+	if err != nil {
+		return nil, errors.New("invalid telus management url query")
+	}
+	query.Set("page", page)
+	query.Set("access_token", body.ManagementURL.AccessToken)
+	portal.RawQuery = query.Encode()
+	return &Websheet{
+		Kind:       kind,
+		URL:        portal.String(),
+		Title:      "Wi-Fi Calling",
+		ClientName: canadaWebViewClientName,
+	}, nil
 }
 
 func (c telusClient) request(ctx context.Context, endpoint string, out any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return fmt.Errorf("creating telus request: %w", err)
+		return fmt.Errorf("creating telus request: %w", redactRequestURL(err))
 	}
 	resp, err := setupHTTPClient(c.HTTPClient).Do(req)
 	if err != nil {
-		return fmt.Errorf("querying telus endpoint: %w", err)
+		return fmt.Errorf("querying telus endpoint: %w", redactRequestURL(err))
 	}
 	defer logCloseError(c.logger, "closing telus response body failed", resp.Body)
-	data, err := io.ReadAll(resp.Body)
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return fmt.Errorf("querying telus endpoint: http %d", resp.StatusCode)
+	}
+	data, err := readSetupResponse(resp.Body)
 	if err != nil {
 		return fmt.Errorf("reading telus response: %w", err)
-	}
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return fmt.Errorf("querying telus endpoint: http %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
 	}
 	if err := json.Unmarshal(data, out); err != nil {
 		return fmt.Errorf("parsing telus response: %w", err)
@@ -323,30 +307,20 @@ func setupNoRedirectClient(client *http.Client) *http.Client {
 }
 
 func telusAccessTokenFromLocation(location string) string {
-	location = strings.TrimSpace(location)
-	if location == "" {
+	// Keep the fragment escaped until after splitting its parameters. In
+	// particular, a token containing %26 must not be split at the decoded &.
+	u, err := url.Parse(strings.TrimSpace(location))
+	if err != nil {
 		return ""
 	}
-	u, err := url.Parse(location)
-	if err == nil {
-		if token := u.Query().Get("access_token"); token != "" {
+	for _, raw := range []string{u.RawQuery, u.EscapedFragment()} {
+		// Some gateways leave literal plus signs in base64 tokens.
+		values, _ := url.ParseQuery(strings.ReplaceAll(raw, "+", "%2B"))
+		if token := values.Get("access_token"); token != "" {
 			return token
 		}
 	}
-	const key = "access_token="
-	_, after, ok := strings.Cut(location, key)
-	if !ok {
-		return ""
-	}
-	token := after
-	if j := strings.IndexByte(token, '&'); j >= 0 {
-		token = token[:j]
-	}
-	return token
-}
-
-func telusServiceURL(base, page, token string) string {
-	return base + "?page=" + page + "&access_token=" + token
+	return ""
 }
 
 func isTelusCarrier(req Request) bool {

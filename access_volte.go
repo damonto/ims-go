@@ -17,15 +17,17 @@ import (
 )
 
 type voLTEAccess struct {
-	mu           sync.Mutex
-	info         lte.PDNInfo
-	network      voLTENetwork
-	sipLocalIP   net.IP
-	currentPCSCF net.IP
-	pdn          lte.PDNSession
-	ipsec        *lteipsec.Session
-	netstack     *ipsectransport.Netstack
-	logger       *slog.Logger
+	mu            sync.Mutex
+	info          lte.PDNInfo
+	network       voLTENetwork
+	sipLocalIP    net.IP
+	currentPCSCF  net.IP
+	requireBearer bool
+	bearerTimeout time.Duration
+	pdn           lte.PDNSession
+	ipsec         *lteipsec.Session
+	netstack      *ipsectransport.Netstack
+	logger        *slog.Logger
 }
 
 func (c *Client) openVoLTEAccess(ctx context.Context, setup *connectSetup) (*voLTEAccess, error) {
@@ -62,10 +64,12 @@ func (c *Client) openVoLTEAccess(ctx context.Context, setup *connectSetup) (*voL
 		return closePDN(fmt.Errorf("opening VoLTE access: %w", err))
 	}
 	return &voLTEAccess{
-		info:    info,
-		network: network,
-		pdn:     pdn,
-		logger:  c.cfg.Logger,
+		info:          info,
+		network:       network,
+		pdn:           pdn,
+		requireBearer: cfg.RequireDedicatedBearer,
+		bearerTimeout: cfg.VoiceBearerTimeout,
+		logger:        c.cfg.Logger,
 	}, nil
 }
 
@@ -129,8 +133,36 @@ func (a *voLTEAccess) OpenIMS(ctx context.Context, cfg accessIMSConfig) (imsAcce
 		OpenMedia: func(ctx context.Context, cfg imsvoice.MediaConfig) (imsvoice.MediaTransport, error) {
 			return a.openMedia(ctx, cfg)
 		},
-		WaitMediaReady: a.waitMediaReady,
+		WaitMediaReady:  a.waitMediaReady,
+		WaitMediaBearer: a.voiceBearerWaiter(),
 	}, nil
+}
+
+// IR.92 §§ 2.4.2.3 and 2.4.3.1 distinguish the bearer for a specific flow
+// from the network-wide VoPS indicator. Keep unknown state explicit.
+func (a *voLTEAccess) voiceBearerWaiter() func(context.Context, imsvoice.MediaConfig) (<-chan struct{}, error) {
+	a.mu.Lock()
+	provider, ok := a.pdn.(lte.VoiceBearerProvider)
+	localIP := a.sipLocalIP
+	a.mu.Unlock()
+	if !ok && !a.requireBearer {
+		return nil
+	}
+	return func(ctx context.Context, cfg imsvoice.MediaConfig) (<-chan struct{}, error) {
+		if !ok {
+			return nil, errors.New("VoLTE dedicated voice bearer feedback is unavailable")
+		}
+		ctx, cancel := context.WithTimeout(ctx, a.bearerTimeout)
+		defer cancel()
+		lost, err := provider.WaitVoiceBearer(ctx, lte.VoiceFlow{
+			LocalIP: append(net.IP(nil), localIP...), LocalPort: cfg.LocalPort,
+			RemoteIP: append(net.IP(nil), cfg.RemoteIP...), RemotePort: cfg.RemotePort,
+		})
+		if err == nil {
+			err = ctx.Err()
+		}
+		return lost, err
+	}
 }
 
 func (a *voLTEAccess) waitMediaReady(ctx context.Context, _ imsvoice.MediaConfig) error {

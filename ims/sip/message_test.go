@@ -1176,3 +1176,22 @@ func TestTopViaHasKeepDistinguishesBareParameter(t *testing.T) {
 		})
 	}
 }
+
+func TestHeaderWhitespaceBeforeColon(t *testing.T) {
+	for _, tc := range []struct {
+		header string
+		valid  bool
+	}{
+		{"Via :", true}, {"Via\t :", true}, {"V ia:", false}, {"Via\v:", false}, {"Via", false}, {"l : 0\r\nVia:", false},
+	} {
+		t.Run(tc.header, func(t *testing.T) {
+			wire := "SIP/2.0 200 OK\r\n" + tc.header + " SIP/2.0/UDP peer.invalid\r\nContent-Length : 0\r\n\r\n"
+			msg, err := ParseMessage([]byte(wire))
+			var stream Message
+			_, streamErr := stream.ReadMessage(strings.NewReader(wire))
+			if (err == nil) != tc.valid || (streamErr == nil) != tc.valid || tc.valid && (msg.Header("Via") == "" || stream.Header("Via") == "") {
+				t.Fatalf("datagram %v stream %v", err, streamErr)
+			}
+		})
+	}
+}

@@ -44,7 +44,7 @@ type pcscfReselectingAccess interface {
 }
 
 type accessIMSConfig struct {
-	pcscfRetry    *pcscfRetryState
+	pcscfRetry    *RegistrationRetryState
 	Transport     string
 	SIPServerPort int
 }
@@ -56,6 +56,7 @@ type imsAccess struct {
 	Security          imsSecurity
 	OpenMedia         func(context.Context, imsvoice.MediaConfig) (imsvoice.MediaTransport, error)
 	WaitMediaReady    func(context.Context, imsvoice.MediaConfig) error
+	WaitMediaBearer   func(context.Context, imsvoice.MediaConfig) (<-chan struct{}, error)
 }
 
 type imsSecurity struct {

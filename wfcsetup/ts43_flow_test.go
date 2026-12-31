@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -22,6 +24,38 @@ func (f ts43RoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 
 func ts43FlowResponse(req *http.Request, body string) *http.Response {
 	return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}
+}
+
+func TestTS43HTTPTraceOnlyAtDebug(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Set-Cookie", "id=private-cookie")
+		writeHTTPResponse(t, w, `{"APPLICATION":{"AppID":"ap2004","EntitlementStatus":0,"TC_Status":0,"AddrStatus":2,"ProvStatus":2,"ServiceFlow_URL":"https://carrier.example/private-portal"}}`)
+	}))
+	t.Cleanup(server.Close)
+
+	for _, level := range []slog.Level{slog.LevelInfo, slog.LevelDebug} {
+		t.Run(level.String(), func(t *testing.T) {
+			var logs strings.Builder
+			card := testCard{mcc: "001", mnc: "01", mncLength: 2}
+			f := ts43Flow{
+				req: Request{
+					Card:       card,
+					Logger:     slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: level})),
+					HTTPClient: server.Client(),
+				},
+				wfc: ts43.WFCConfig{Server: server.URL, ShowVoWiFiWebview: true},
+			}
+			result, err := f.Check(t.Context())
+			if err != nil || result.Action != ActionOpenWebsheet || result.Websheet == nil {
+				t.Fatalf("Check() = action %v, err %v, want websheet", result.Action, err)
+			}
+			for _, field := range []string{"TS.43 request", "private-cookie", "private-portal", card.IMSI()} {
+				if strings.Contains(logs.String(), field) != (level == slog.LevelDebug) {
+					t.Errorf("unexpected visibility of %q at %v", field, level)
+				}
+			}
+		})
+	}
 }
 
 func TestTS43FlowCarrierPolicy(t *testing.T) {
@@ -155,12 +189,14 @@ func TestTS43ActivationRecheck(t *testing.T) {
 		name                string
 		retryAfter          string
 		stayPending, cancel bool
+		timeout, remaining  time.Duration
 		wantCalls           int
 		wantElapsed         time.Duration
 	}{
 		{name: "server delay is respected", retryAfter: "12", wantCalls: 2, wantElapsed: 12 * time.Second},
 		{name: "pending stays pending at retry limit", stayPending: true, wantCalls: 7, wantElapsed: 30 * time.Second},
-		{name: "cancel interrupts server delay", retryAfter: "12", cancel: true, wantCalls: 1, wantElapsed: time.Second},
+		{name: "cancel interrupts server delay", retryAfter: "12", cancel: true, wantCalls: 1, wantElapsed: time.Second, remaining: 11 * time.Second},
+		{name: "deadline during server delay", retryAfter: "300", timeout: 30 * time.Second, wantCalls: 1, wantElapsed: 30 * time.Second, remaining: 270 * time.Second},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -181,7 +217,13 @@ func TestTS43ActivationRecheck(t *testing.T) {
 						return resp, nil
 					})},
 				}, wfc: ts43.WFCConfig{Server: "https://carrier.example/entitlement"}}
-				ctx, cancel := context.WithCancel(t.Context())
+				ctx := t.Context()
+				if tt.timeout > 0 {
+					var stop context.CancelFunc
+					ctx, stop = context.WithTimeout(ctx, tt.timeout)
+					defer stop()
+				}
+				ctx, cancel := context.WithCancel(ctx)
 				defer cancel()
 				if tt.cancel {
 					go func() {
@@ -191,9 +233,12 @@ func TestTS43ActivationRecheck(t *testing.T) {
 				}
 				start := time.Now()
 				got, err := f.Check(ctx)
-				if tt.cancel {
-					if !errors.Is(err, context.Canceled) {
-						t.Fatalf("Check() error = %v, want cancellation", err)
+				if tt.cancel || tt.timeout > 0 {
+					if ctx.Err() == nil || !errors.Is(err, ctx.Err()) {
+						t.Fatalf("Check() error = %v, want %v", err, ctx.Err())
+					}
+					if !got.Pending || got.Action != ActionWait || got.RetryAfter != tt.remaining {
+						t.Fatalf("interrupted check = %+v, want pending with %v remaining", got, tt.remaining)
 					}
 				} else if err != nil {
 					t.Fatal(err)

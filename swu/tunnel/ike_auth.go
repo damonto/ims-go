@@ -38,7 +38,7 @@ func buildIKEAuthRequest(state *connectState) ([][]byte, []byte, error) {
 		return nil, nil, fmt.Errorf("building ike_auth request: %w", err)
 	}
 	header := ike.Header{InitiatorSPI: state.initiatorSPI, ResponderSPI: state.responderSPI, Version: ikeVersion20, ExchangeType: exchangeTypeIKEAuth, Flags: flagInitiator, MessageID: 1}
-	requests, err := sealIKEPackets(state.crypto, header, payloads, true, state.ikeFragmentationSupported)
+	requests, err := state.crypto.SealIKEFragments(header, payloads, true, ikeFragmentSize(state.input.OuterRemote, state.useNATT, state.ikeFragmentationSupported))
 	if err != nil {
 		return nil, nil, fmt.Errorf("sealing ike_auth request: %w", err)
 	}
@@ -67,17 +67,6 @@ func (s *Session) readIKEAuthChallenge(ctx context.Context, state *connectState,
 	}
 	state.auth.ChallengeData = marshalPayloadCopies(challengePayloads)
 	return challengePayloads, nil
-}
-
-func sealIKEPackets(crypto *ikeCrypto, header ike.Header, payloads []ike.Payload, initiator bool, fragmentationSupported bool) ([][]byte, error) {
-	if !fragmentationSupported {
-		wire, err := crypto.SealIKE(header, payloads, initiator)
-		if err != nil {
-			return nil, err
-		}
-		return [][]byte{wire}, nil
-	}
-	return crypto.SealIKEFragments(header, payloads, initiator, defaultIKEFragmentSize)
 }
 
 func finalizeIKEAuthState(state *connectState, finalPayloads []ike.Payload, nextMessageID uint32) error {

@@ -139,12 +139,13 @@ func appendParsedHeader(headers Headers, line string) (Headers, error) {
 		headers[len(headers)-1].Value += " " + strings.TrimSpace(line)
 		return headers, nil
 	}
-	idx := strings.IndexByte(line, ':')
-	if idx <= 0 || !isSIPToken(line[:idx]) {
+	rawName, rawValue, found := strings.Cut(line, ":")
+	// RFC 3261 HCOLON permits SP and HTAB immediately before the colon.
+	name := strings.TrimRight(rawName, " \t")
+	if !found || !isSIPToken(name) {
 		return nil, fmt.Errorf("parsing SIP header %q: invalid header", line)
 	}
-	name := strings.TrimSpace(line[:idx])
-	value := strings.TrimSpace(line[idx+1:])
+	value := strings.TrimSpace(rawValue)
 	return append(headers, Header{Name: expandedHeaderName(name), Value: value}), nil
 }
 

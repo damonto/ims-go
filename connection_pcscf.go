@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/damonto/ims-go/ims/registration"
@@ -13,14 +14,17 @@ import (
 	swutunnel "github.com/damonto/ims-go/swu/tunnel"
 )
 
-// A Client has one subscriber and access configuration. Keep Retry-After
-// deadlines across access sessions (TS 24.229 §§5.1.1.2.1, 5.1.1.4.1).
-type pcscfRetryState struct {
-	mu    sync.Mutex
-	until map[string]time.Time
+// RegistrationRetryState retains REGISTER and initial reg-event SUBSCRIBE deadlines
+// across client replacement (TS 24.229 §§5.1.1.2.1, 5.1.1.4.1, 5.1.2.2).
+// The zero value is ready for use. Share only within one subscriber and access
+// configuration. It is safe for concurrent use and must not be copied after use.
+type RegistrationRetryState struct {
+	mu                    sync.Mutex
+	until                 map[string]time.Time
+	initialSubscribeAfter time.Time
 }
 
-func (s *pcscfRetryState) deferAddress(ip net.IP, until time.Time) {
+func (s *RegistrationRetryState) deferAddress(ip net.IP, until time.Time) {
 	if len(ip) == 0 {
 		return
 	}
@@ -46,7 +50,7 @@ func (e *retryDeadline) Error() string {
 
 // available preserves discovery order and, if all candidates are blocked,
 // reports when the first can be used again.
-func (s *pcscfRetryState) available(ips []net.IP, now time.Time) ([]net.IP, error) {
+func (s *RegistrationRetryState) available(ips []net.IP, now time.Time) ([]net.IP, error) {
 	if s == nil {
 		return ips, nil
 	}
@@ -71,10 +75,26 @@ func (s *pcscfRetryState) available(ips []net.IP, now time.Time) ([]net.IP, erro
 		}
 	}
 	if len(allowed) == 0 {
-		return nil, &retryDeadline{operation: "all P-CSCF addresses", until: earliest}
+		return nil, &pcscfRetryError{until: earliest}
 	}
 	return allowed, nil
 }
+
+// pcscfRetryError covers only address-specific deadlines. A rediscovered
+// peer can become available before the one that just rejected REGISTER.
+type pcscfRetryError struct {
+	cause error
+	until time.Time
+}
+
+func (e *pcscfRetryError) Error() string {
+	if e.cause == nil {
+		return "all P-CSCF addresses unavailable until " + e.until.Format(time.RFC3339Nano)
+	}
+	return e.cause.Error()
+}
+
+func (e *pcscfRetryError) Unwrap() error { return e.cause }
 
 func (c *Client) openIMSWithPCSCFFailover(ctx context.Context, setup *connectSetup) error {
 	reselector, ok := setup.access.(pcscfReselectingAccess)
@@ -85,10 +105,19 @@ func (c *Client) openIMSWithPCSCFFailover(ctx context.Context, setup *connectSet
 	// count toward the retry budget, including during IMS restoration.
 	attempts := max(reselector.PCSCFCandidateCount(), 1)
 	var errs error
+	var firstAvailable time.Time
+	allScoped := true
 	for attempt := range attempts {
 		err := c.openIMS(ctx, setup)
 		if err == nil {
 			return nil
+		}
+		if retry, ok := err.(*pcscfRetryError); ok {
+			if firstAvailable.IsZero() || retry.until.Before(firstAvailable) {
+				firstAvailable = retry.until
+			}
+		} else {
+			allScoped = false
 		}
 		attemptErr := err
 		if attempts > 1 {
@@ -99,6 +128,9 @@ func (c *Client) openIMSWithPCSCFFailover(ctx context.Context, setup *connectSet
 			return errors.Join(errs, fmt.Errorf("closing failed IMS attempt: %w", closeErr))
 		}
 		if attempt+1 == attempts || ctx.Err() != nil || !pcscfFailoverRequired(err, setup.imsCfg.SIPTimers.TF) {
+			if allScoped && attempt > 0 {
+				return &pcscfRetryError{cause: errs, until: firstAvailable}
+			}
 			return errs
 		}
 		c.finishConnectionProgress(setup.progressAttempt, err)
@@ -117,6 +149,12 @@ func pcscfFailoverRequired(err error, timerF time.Duration) bool {
 		imssession.TransactionTimerExpired(err, "B") ||
 		imssession.TransactionTimerExpired(err, "F") ||
 		imssession.TransportFailed(err) {
+		return true
+	}
+	// Only dial errors attributable to the destination or its route are
+	// candidates for failover. Local bind and permission errors are fatal.
+	if op, ok := errors.AsType[*net.OpError](err); ok && op.Op == "dial" &&
+		(errors.Is(op.Err, syscall.ECONNREFUSED) || errors.Is(op.Err, syscall.EHOSTUNREACH) || errors.Is(op.Err, syscall.ENETUNREACH)) {
 		return true
 	}
 	netErr, ok := errors.AsType[net.Error](err)
@@ -296,16 +334,12 @@ func (c *Client) commitIMSRestore(active *activeConn, setup *connectSetup) error
 	c.notifyRegistrationChange()
 	setup.ims = imsStack{}
 	setup.access = nil
-	c.clearUSSDSessionBindings()
 	return nil
 }
 
 func (c *Client) newIMSRestoreContext(scope *connectionScope) (context.Context, context.CancelFunc) {
 	setupCtx, stop := scope.context()
-	if reconnectAttemptTimeout <= 0 {
-		return setupCtx, stop
-	}
-	timeoutCtx, timeoutCancel := context.WithTimeout(setupCtx, reconnectAttemptTimeout)
+	timeoutCtx, timeoutCancel := c.newSetupContext(setupCtx, true, c.cfg.IMS.SIPTimers.TF)
 	return timeoutCtx, func() {
 		timeoutCancel()
 		stop()

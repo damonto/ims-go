@@ -22,13 +22,19 @@ func (s *Endpoint) storeSession(session *Session) error {
 	if err != nil {
 		return fmt.Errorf("storing USSD session: %w", err)
 	}
-	session.dialogAttachment = attachment
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.sessions) > 0 {
-		session.dialogAttachment = nil
-		return errors.Join(fmt.Errorf("storing USSD session: %w", errSessionActive), attachment.Close())
+	switch {
+	case s.closed:
+		err = errors.New("endpoint is closed")
+	case len(s.sessions) > 0:
+		err = errSessionActive
 	}
+	if err != nil {
+		s.mu.Unlock()
+		return errors.Join(fmt.Errorf("storing USSD session: %w", err), attachment.Close())
+	}
+	defer s.mu.Unlock()
+	session.dialogAttachment = attachment
 	s.sessions[key] = session
 	if inviteKey := session.inviteRequestKey(); inviteKey != "" {
 		s.incomingIndex[inviteKey] = key
@@ -84,20 +90,16 @@ func (s *Endpoint) lookupSessionForMessage(msg sip.Message) *Session {
 	return s.sessions[key]
 }
 
-func (s *Endpoint) removeSession(key string) {
+func (s *Endpoint) removeSession(session *Session) {
+	key := session.sessionKey()
 	s.mu.Lock()
-	session := s.sessions[key]
-	if session != nil {
-		delete(s.sessions, key)
-		if inviteKey := session.inviteRequestKey(); inviteKey != "" {
-			delete(s.incomingIndex, inviteKey)
-		}
+	defer s.mu.Unlock()
+	// A fork or a failed store must never detach another session.
+	if s.sessions[key] != session {
+		return
 	}
-	s.mu.Unlock()
-	if session != nil && session.dialogAttachment != nil {
-		if err := session.dialogAttachment.Close(); err != nil {
-			s.logger.Warn("closing removed USSD dialog failed", "err", err)
-		}
-		session.dialogAttachment = nil
+	delete(s.sessions, key)
+	if inviteKey := session.inviteRequestKey(); inviteKey != "" {
+		delete(s.incomingIndex, inviteKey)
 	}
 }

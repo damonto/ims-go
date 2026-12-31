@@ -25,7 +25,7 @@ type dialogSnapshot struct {
 	preconditions     bool
 	flow              registration.Flow
 	userAgent         string
-	accessNetworkInfo string
+	accessNetworkInfo func() string
 	transport         string
 	contactHost       string
 	messagePort       int
@@ -59,7 +59,7 @@ func (c *Call) dialogSnapshot() dialogSnapshot {
 		preconditions:     preconditions,
 		flow:              state.Flow,
 		userAgent:         state.UserAgent,
-		accessNetworkInfo: state.AccessNetworkInfo,
+		accessNetworkInfo: c.endpoint.reg.CurrentAccessNetworkInfo,
 		transport:         sip.TransportToken(c.endpoint.sess.LocalAddr()),
 		contactHost:       state.ContactHost,
 		messagePort:       state.MessagePort,
@@ -78,7 +78,11 @@ func (s dialogSnapshot) requestPolicy(routes []string) sip.ClientRequestPolicy {
 	if routes == nil {
 		routes = s.routeSet
 	}
-	return s.flow.DialogRequestPolicy(routes, s.userAgent, s.accessNetworkInfo)
+	var pani string
+	if s.accessNetworkInfo != nil {
+		pani = s.accessNetworkInfo()
+	}
+	return s.flow.DialogRequestPolicy(routes, s.userAgent, pani)
 }
 
 func (s dialogSnapshot) applyRequestPolicy(msg *sip.Message, routes []string) {

@@ -8,12 +8,22 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/damonto/ims-go/ims/sip"
 )
 
 type ExchangeOptions struct {
-	OnProvisional           func(sip.Message)
+	// TimerFLimit caps the first non-INVITE transaction deadline, e.g. when
+	// SMS relay-layer timers must outlast the SIP transaction. Zero uses TF.
+	TimerFLimit time.Duration
+	// OnSent runs synchronously once after the first successful transmission.
+	OnSent        func(time.Time)
+	OnProvisional func(sip.Message)
+	// OnInviteAccepted runs once before an INVITE's first 2xx is delivered
+	// and before later 2xx reach response processors. Use it to prepare ACK
+	// state. It must not block, send requests or modify the message.
+	OnInviteAccepted        func(sip.Message)
 	AcceptResponseTransport func(Transport) bool
 	ResponseTransports      []Transport
 }
@@ -279,7 +289,7 @@ func (s *Stack) writeRequest(ctx context.Context, transport Transport, req sip.M
 	if err != nil {
 		return fmt.Errorf("encoding %s request: %w", req.Method(), err)
 	}
-	s.logger.Debug("sip message", "direction", "send", "start_line", req.StartLine, "sip_message", string(packet))
+	s.logSIPPacket(ctx, "send", req, packet, transport.RemoteAddr())
 	if err := s.writePacket(ctx, transport, packet); err != nil {
 		return fmt.Errorf("sending %s: %w", req.Method(), err)
 	}

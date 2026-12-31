@@ -47,10 +47,11 @@ func newCanadaFlow(req Request) (flow, bool, error) {
 
 func (f canadaFlow) Check(context.Context) (Result, error) {
 	result := Result{
-		Scheme:   SchemeCanada,
-		Carrier:  f.portal.Carrier,
-		Action:   ActionOpenWebsheet,
-		Entitled: true,
+		Scheme:           SchemeCanada,
+		OptionalWebsheet: true,
+		Carrier:          f.portal.Carrier,
+		Action:           ActionOpenWebsheet,
+		Entitled:         true,
 		Websheet: &Websheet{
 			Kind:       WebsheetKindEmergencyAddress,
 			URL:        f.portal.URL,

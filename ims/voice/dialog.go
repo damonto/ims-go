@@ -24,11 +24,8 @@ func (c *Call) handleRequest(ctx context.Context, req session.Request) error {
 			c.endpoint.logger.Debug("ignoring ACK with mismatched CSeq", "call_id", c.id, "cseq", req.Message.Header("CSeq"), "invite_cseq", c.inviteSeq)
 			return nil
 		}
-		if err := c.handleACK(ctx, req); err != nil {
-			return err
-		}
 		c.stopInviteOKRetransmit()
-		return nil
+		return c.handleACK(ctx, req)
 	case "BYE":
 		if c.shouldRejectOutgoingEarlyBYE() {
 			return c.endpoint.writeStatus(ctx, req, sipStatusCallTransactionDoesNotExist, "Call/Transaction Does Not Exist")
@@ -102,46 +99,69 @@ func (c *Call) handleACK(ctx context.Context, req session.Request) error {
 	delayedOffer := c.delayedOffer
 	prackAnsweredOffer := c.prackAnsweredOffer
 	state := c.state
-	media := c.media
+	localSDP := c.localSDP
 	c.mu.Unlock()
-	if !delayedOffer || prackAnsweredOffer {
+	if state == CallStateConfirmed {
+		// A remote re-INVITE can also be acknowledged on an outgoing call.
 		c.setState(CallStateActive, "")
 		return nil
 	}
 	if state != CallStateAnswering {
 		return nil
 	}
-	body, ok := sdpBody(req.Message)
+	if delayedOffer && !prackAnsweredOffer {
+		if err := c.applyDelayedAnswer(ctx, req.Message, localSDP); err != nil {
+			c.releaseAfterACK(err)
+			return nil
+		}
+	}
+	if err := c.establishMedia(CallStateActive); err != nil {
+		c.releaseAfterACK(err)
+	}
+	return nil
+}
+
+func (c *Call) applyDelayedAnswer(ctx context.Context, msg sip.Message, localSDP []byte) error {
+	body, ok := sdpBody(msg)
 	if !ok {
-		c.finish(CallStateFailed, "missing delayed-offer sdp answer")
-		return nil
+		return errors.New("missing delayed-offer SDP answer")
 	}
 	var answer sdpOffer
 	if err := answer.UnmarshalText(body); err != nil {
-		c.finish(CallStateFailed, err.Error())
-		return nil
+		return err
 	}
-	negotiated, ok := chooseCodec(answer, c.endpoint.cfg.Codecs)
+	answerMedia, ok := negotiateSDPAnswer(localSDP, answer)
 	if !ok {
-		c.finish(CallStateFailed, "no compatible delayed-offer answer codec")
-		return nil
+		return errors.New("no compatible delayed-offer answer codec")
 	}
 	if err := c.acceptRemotePayloadMappings(answer); err != nil {
-		c.finish(CallStateFailed, err.Error())
-		return nil
+		return err
 	}
-	dtmf, hasDTMF := chooseTelephoneEventForClock(answer, c.endpoint.cfg.Codecs, negotiated.ClockRate)
-	answerMedia := negotiatedMedia(answer, negotiated, nonZeroDuration(answer.PTime, media.PTime), nonZeroDuration(answer.MaxPTime, media.MaxPTime, c.endpoint.cfg.MaxPTime), dtmf, hasDTMF)
 	c.mu.Lock()
 	c.media = answerMedia
 	c.mu.Unlock()
 	if err := c.openMedia(ctx); err != nil {
-		c.finish(CallStateFailed, err.Error())
-		return nil
+		return err
+	}
+	if c.endpoint.cfg.WaitMediaReady != nil && c.endpoint.cfg.WaitMediaBearer == nil {
+		if err := c.confirmMediaResources(ctx, answerMedia); err != nil {
+			return err
+		}
 	}
 	c.startMediaInactivityWatch()
-	c.setState(CallStateActive, "")
 	return nil
+}
+
+// ACK has no response. Release the confirmed dialog without blocking
+// dispatch of the BYE response.
+func (c *Call) releaseAfterACK(err error) {
+	c.setState(CallStateEnding, err.Error())
+	c.endpoint.startBackgroundTask(func(done <-chan struct{}) {
+		if closeErr := c.closeMedia(); closeErr != nil {
+			c.endpoint.emitError(closeErr)
+		}
+		c.releaseMediaDialog(done, err.Error(), reasonMediaBearerReleased)
+	})
 }
 
 func (c *Call) refreshDialogRegistration() error {
@@ -188,22 +208,35 @@ func (c *Call) writeInviteOK(ctx context.Context, body []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := c.endpoint.sess.WriteResponse(ctx, req, resp); err != nil {
-		c.finish(CallStateFailed, err.Error())
-		return fmt.Errorf("answering call: %w", err)
-	}
+	// Commit to the final response before writing. A fast ACK or bearer
+	// loss can run as soon as the peer sees the 200.
 	c.mu.Lock()
+	if c.closed || c.state != CallStateRinging || bearerStatus(c.bearerLost) != nil {
+		c.mu.Unlock()
+		return errors.New("answering call: call or bearer is no longer available")
+	}
+	c.state = CallStateAnswering
 	c.inviteOK = resp
 	if len(body) != 0 {
 		c.localSDP = append([]byte(nil), body...)
 	}
 	c.mu.Unlock()
+	if err := c.endpoint.sess.WriteResponse(ctx, req, resp); err != nil {
+		c.finish(CallStateFailed, err.Error())
+		return fmt.Errorf("answering call: %w", err)
+	}
 	if err := c.applySessionTimerUASResponse(resp); err != nil {
 		c.finish(CallStateFailed, err.Error())
 		return err
 	}
-	c.setState(CallStateAnswering, "")
-	c.startInviteOKRetransmit(req, resp)
+	c.mu.Lock()
+	answering := c.state == CallStateAnswering
+	event := CallEvent{Call: c, CallID: c.id, State: CallStateAnswering, Hold: normalizeHoldState(c.hold), At: time.Now()}
+	c.mu.Unlock()
+	if answering {
+		c.endpoint.emit(event)
+		c.startInviteOKRetransmit(req, resp)
+	}
 	return nil
 }
 
@@ -270,11 +303,16 @@ func (c *Call) handleResponse(ctx context.Context, msg sip.Message) error {
 		c.mu.Unlock()
 		return nil
 	}
+	if c.localTag != sip.HeaderTag(msg.Header("From")) || sip.PendingKey(msg) != sip.PendingKey(c.inviteRequest) {
+		c.mu.Unlock()
+		return nil
+	}
 	tag := sip.HeaderTag(msg.Header("To"))
 	if tag != "" && c.remoteTag != "" && tag != c.remoteTag {
 		snap := c.dialogSnapshot()
 		c.mu.Unlock()
 		ack := snap.buildACKForResponse(msg)
+		c.endpoint.rememberInviteACK(msg, ack)
 		bye := snap.buildBYEForResponse(msg, c.nextCSeq(), reasonUserTriggered)
 		if err := c.endpoint.sess.Send(ctx, ack); err != nil {
 			return fmt.Errorf("acknowledging forked call 2xx: %w", err)
@@ -376,15 +414,12 @@ func (c *Call) handleProvisionalResponse(ctx context.Context, msg sip.Message) e
 			dialog.hasAnswer = true
 			c.earlyDialogs[remoteTag] = dialog
 		}
-		currentMedia := cloneNegotiatedMedia(c.media)
 		c.mu.Unlock()
 		if c.endpoint.cfg.Preconditions && tokenHeaderContains(msg, "Require", preconditionOption) && answer.Preconditions {
-			selected, ok := chooseCodec(answer, c.endpoint.cfg.Codecs)
+			media, ok := c.negotiateInviteAnswer(answer)
 			if !ok {
 				return errors.New("handling provisional call answer: no compatible codec")
 			}
-			dtmf, hasDTMF := chooseTelephoneEventForClock(answer, c.endpoint.cfg.Codecs, selected.ClockRate)
-			media := negotiatedMedia(answer, selected, nonZeroDuration(answer.PTime, currentMedia.PTime), nonZeroDuration(answer.MaxPTime, currentMedia.MaxPTime, c.endpoint.cfg.MaxPTime), dtmf, hasDTMF)
 			preconditionUpdate = &outgoingPreconditionUpdate{
 				response:     cloneSIPMessage(msg),
 				answer:       answer,
@@ -492,18 +527,31 @@ func (c *Call) answerFromFinalResponse(resp sip.Message) (sdpOffer, bool, error)
 	return dialog.answer, true, nil
 }
 
-func (c *Call) releaseCancelledInvite2xx(resp sip.Message) error {
+// Record the first accepted branch before the transaction dispatches any
+// further 2xx. Dial still needs the early dialogs to resolve a bodyless 200.
+func (c *Call) acceptInviteDialog(resp sip.Message) {
 	c.mu.Lock()
 	c.remoteTag = sip.HeaderTag(resp.Header("To"))
 	c.remoteTo = nonEmpty(resp.Header("To"), c.remoteTo)
+	c.remoteAllow = nonEmpty(resp.Header("Allow"), c.remoteAllow)
 	c.remoteURI = nonEmpty(sip.AddressURI(resp.Header("Contact")), sip.AddressURI(resp.Header("To")), c.remoteURI)
 	c.targetURI = c.remoteURI
 	c.routeSet = reverseValues(resp.HeaderList("Record-Route"))
-	c.earlyDialogs = nil
 	snap := c.dialogSnapshot()
 	c.mu.Unlock()
 
 	ack := snap.buildACK()
+	c.mu.Lock()
+	c.inviteACK = ack
+	c.mu.Unlock()
+	c.endpoint.rememberInviteACK(resp, ack)
+}
+
+func (c *Call) releaseCancelledInvite2xx() error {
+	c.mu.Lock()
+	c.earlyDialogs = nil
+	snap, ack := c.dialogSnapshot(), c.inviteACK
+	c.mu.Unlock()
 	bye := snap.buildBYE(reasonUserTriggered, c.nextCSeq())
 	ctx, cancel := c.endpoint.timeoutContext(callReleaseTimeout)
 	defer cancel()

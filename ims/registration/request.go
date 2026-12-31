@@ -3,7 +3,6 @@ package registration
 import (
 	"fmt"
 	"net"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -153,9 +152,9 @@ func (s *Registrar) buildRegisterRequestForFlow(auth *security.Authorization, le
 	msg.Headers.Add("Via", sip.BuildViaWithOptions(transport, state.ContactHost, viaPort, branch, sip.ViaOptions{
 		Keep: true,
 	}))
-	accessNetworkInfo := ""
-	if registerCanCarryAccessNetworkInfo(state.AccessNetworkInfo, auth, verify, flow) {
-		accessNetworkInfo = state.AccessNetworkInfo
+	accessNetworkInfo := s.CurrentAccessNetworkInfo()
+	if !registerCanCarryAccessNetworkInfo(accessNetworkInfo, auth, verify, flow) {
+		accessNetworkInfo = ""
 	}
 	sip.ClientRequestPolicy{
 		UserAgent:         state.UserAgent,
@@ -267,7 +266,7 @@ func securityServerSupportsTLS(values []string) bool {
 }
 
 func (s *Registrar) includePIDFForRegister() bool {
-	return slices.Contains(s.cfg.GeolocationPIDFRegister, pidf.GeolocationPIDFNonEmergencyWiFi)
+	return s.cfg.GeolocationCountry != "" && pidf.Enabled(s.cfg.GeolocationPIDFRegister, s.cfg.CellularAccess, false)
 }
 
 func (s *Registrar) setRegisterPIDFBody(msg *sip.Message, state State) {
@@ -327,7 +326,7 @@ func (s *Registrar) buildSubscribeWithDialog(subscription subscriptionDialog) si
 	}
 	msg := sip.NewRequest("SUBSCRIBE", requestURI)
 	msg.Headers.Add("Accept", regInfoContentType)
-	msg.Headers.Add("Expires", strconv.FormatInt(expiresSeconds(s.currentSubscribeExpires()), 10))
+	msg.Headers.Add("Expires", strconv.FormatInt(expiresSeconds(s.requestedSubscribeExpires()), 10))
 	msg.Headers.Add("Event", regEventPackage)
 	msg.Headers.Add("From", subscribeHeaderWithTag(subscription.localHeader, publicID, localTag))
 	msg.Headers.Add("To", subscribeHeaderWithTag(subscription.remoteHeader, publicID, subscription.remoteTag))
@@ -400,11 +399,13 @@ func (s *Registrar) registerContactValueForFlow(flow Flow, port int) string {
 		`audio`,
 		`+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel"`,
 		`+g.3gpp.mid-call`,
-		`+g.3gpp.nw-init-ussi`,
 		`+g.3gpp.ps2cs-srvcc-orig-pre-alerting`,
 		`+g.3gpp.smsip`,
 		`+g.3gpp.smsip-msisdn-less`,
 		`+g.3gpp.srvcc-alerting`,
+	}
+	if s.cfg.NetworkInitiatedUSSD {
+		params = append(params, "+g.3gpp.nw-init-ussi")
 	}
 	if s.cfg.IMEI != "" {
 		params = append(params, fmt.Sprintf(`+sip.instance="<%s>"`, imeiURN(s.cfg.IMEI)))

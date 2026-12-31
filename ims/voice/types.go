@@ -110,6 +110,7 @@ type MediaEvent struct {
 }
 
 type Endpoint struct {
+	inviteACKs             map[inviteACKKey]inviteACKEntry
 	cfg                    Config
 	sess                   *session.Stack
 	reg                    *registration.Registrar
@@ -208,6 +209,8 @@ type Call struct {
 	localHoldRTCPOff      bool
 	transport             MediaTransport
 	mediaGeneration       uint64
+	bearerLost            <-chan struct{}
+	bearerStop            chan struct{}
 	mediaResource         mediaResourceKey
 	qosMediaResource      mediaResourceKey
 	callDone              chan struct{}
@@ -245,17 +248,19 @@ type rtcpSendState struct {
 }
 
 type rtcpReceiveState struct {
-	initialized   bool
-	ssrc          uint32
-	baseSequence  uint16
-	maxSequence   uint16
-	cycles        uint32
-	received      uint32
-	expectedPrior uint32
-	receivedPrior uint32
-	jitter        uint32
-	transit       int64
-	lastArrival   time.Time
+	initialized    bool
+	ssrc           uint32
+	baseSequence   uint16
+	maxSequence    uint16
+	cycles         uint32
+	received       uint32
+	expectedPrior  uint32
+	receivedPrior  uint32
+	jitter         uint32
+	transit        int64
+	lastArrival    time.Time
+	lastSR         uint32
+	lastSRReceived time.Time
 }
 
 type earlyDialog struct {

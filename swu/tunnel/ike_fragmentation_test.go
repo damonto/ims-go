@@ -79,42 +79,48 @@ func TestIKEFragmentReassemblyRoundTrip(t *testing.T) {
 	}
 }
 
-func TestDefaultIKEFragmentSizeFitsRFC7383DatagramThresholds(t *testing.T) {
-	crypto := testIKECrypto()
-	payloads := []ike.Payload{
-		&ike.NotifyPayload{NotifyType: notifyTypeTemporaryFailure, Data: bytes.Repeat([]byte{0xab}, 1800)},
-	}
-	packets, err := crypto.SealIKEFragments(ike.Header{
-		InitiatorSPI: 0x0102030405060708,
-		ResponderSPI: 0x1112131415161718,
-		Version:      ikeVersion20,
-		ExchangeType: exchangeTypeInformational,
-		Flags:        flagInitiator,
-		MessageID:    3,
-	}, payloads, true, defaultIKEFragmentSize)
-	if err != nil {
-		t.Fatalf("SealIKEFragments() error = %v", err)
-	}
-	if len(packets) < 2 {
-		t.Fatalf("fragment count = %d, want multiple fragments", len(packets))
-	}
-
-	tests := []struct {
-		name         string
-		ipHeaderSize int
-		threshold    int
+func TestIKEFragmentSizeFitsRFC7383DatagramThresholds(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		ip         net.IP
+		natt       bool
+		negotiated bool
+		maxSize    int
+		ipHeader   int
+		mtu        int
 	}{
-		{name: "ipv4", ipHeaderSize: 20, threshold: 576},
-		{name: "ipv6", ipHeaderSize: 40, threshold: 1280},
-	}
-	for _, tt := range tests {
+		{"ipv4", net.IPv4(192, 0, 2, 1), false, true, 548, 20, 576},
+		{"ipv4 NAT-T", net.IPv4(192, 0, 2, 1), true, true, 544, 20, 576},
+		{"ipv6", net.ParseIP("2001:db8::1"), false, true, 1232, 40, 1280},
+		{"ipv6 NAT-T", net.ParseIP("2001:db8::1"), true, true, 1228, 40, 1280},
+		{"not negotiated", net.ParseIP("2001:db8::1"), true, false, 0, 40, 1280},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
-			const udpHeaderSize = 8
-			for i, packet := range packets {
-				wire := buildIKEWire(packet, true)
-				got := tt.ipHeaderSize + udpHeaderSize + len(wire)
-				if got > tt.threshold {
-					t.Fatalf("fragment %d IP datagram size = %d, threshold = %d", i+1, got, tt.threshold)
+			state := informationalState{ike: testIKECrypto(), peer: &net.UDPAddr{IP: tt.ip}, useNATT: tt.natt, ikeFragmentationSupported: tt.negotiated}
+			if got := ikeFragmentSize(state.peer, state.useNATT, state.ikeFragmentationSupported); got != tt.maxSize {
+				t.Fatalf("ikeFragmentSize() = %d, want %d", got, tt.maxSize)
+			}
+			// With the test CBC suite, 471 and 1159 are the last notify
+			// data lengths that fit before padding needs another block.
+			for _, length := range []int{471, 472, 900, 1159, 1160, 1800} {
+				payloads := []ike.Payload{&ike.NotifyPayload{NotifyType: notifyTypeTemporaryFailure, Data: bytes.Repeat([]byte{0xab}, length)}}
+				packets, err := state.sealInitiatorRequest(3, payloads)
+				if err != nil {
+					t.Fatal(err)
+				}
+				maxData := 471
+				if tt.ipHeader == 40 {
+					maxData = 1159
+				}
+				wantFragmented := tt.negotiated && length > maxData
+				if (len(packets) > 1) != wantFragmented {
+					t.Fatalf("payload length %d: got %d packets, want fragmented %v", length, len(packets), wantFragmented)
+				}
+				for i, p := range packets {
+					size := tt.ipHeader + 8 + len(buildIKEWire(p, tt.natt))
+					if tt.negotiated && size > tt.mtu {
+						t.Fatalf("fragment %d IP datagram size = %d, threshold = %d", i+1, size, tt.mtu)
+					}
 				}
 			}
 		})
@@ -573,9 +579,9 @@ func TestFragmentedRequestRetransmitFirstFragmentResendsCachedResponse(t *testin
 					initiatorSPI:              0x0102030405060708,
 					responderSPI:              0x1112131415161718,
 				}
-				wires, err := sealIKEPackets(crypto, createChildSAResponseHeader(state, messageID), payloads, state.localInitiator, state.ikeFragmentationSupported)
+				wires, err := crypto.SealIKEFragments(createChildSAResponseHeader(state, messageID), payloads, state.localInitiator, ikeFragmentSize(state.peer, state.useNATT, state.ikeFragmentationSupported))
 				if err != nil {
-					t.Fatalf("sealIKEPackets(create child response) error = %v", err)
+					t.Fatalf("SealIKEFragments(create child response) error = %v", err)
 				}
 				return buildIKEWires(wires, state.useNATT)
 			},

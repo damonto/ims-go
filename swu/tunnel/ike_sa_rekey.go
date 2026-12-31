@@ -273,7 +273,7 @@ func (rs ikeSARekeyState) sealIKESARekeyRequest(messageID uint32, next *ikeCrypt
 		Flags:        rs.initiatorFlag(),
 		MessageID:    messageID,
 	}
-	wires, err := sealIKEPackets(rs.ike, header, ikeSARekeyRequestPayloads(rs.ike, next), rs.localInitiator, rs.ikeFragmentationSupported)
+	wires, err := rs.ike.SealIKEFragments(header, ikeSARekeyRequestPayloads(rs.ike, next), rs.localInitiator, ikeFragmentSize(rs.peer, rs.useNATT, rs.ikeFragmentationSupported))
 	if err != nil {
 		return nil, fmt.Errorf("sealing create_child_sa request: %w", err)
 	}
@@ -413,14 +413,14 @@ func (rs ikeSARekeyState) sealOldIKESADelete(messageID uint32) ([][]byte, error)
 		Flags:        rs.initiatorFlag(),
 		MessageID:    messageID,
 	}
-	wires, err := sealIKEPackets(rs.ike, header, []ike.Payload{&ike.DeletePayload{ProtocolID: protocolIDIKE}}, rs.localInitiator, rs.ikeFragmentationSupported)
+	wires, err := rs.ike.SealIKEFragments(header, []ike.Payload{&ike.DeletePayload{ProtocolID: protocolIDIKE}}, rs.localInitiator, ikeFragmentSize(rs.peer, rs.useNATT, rs.ikeFragmentationSupported))
 	if err != nil {
 		return nil, err
 	}
 	return wires, nil
 }
 
-func (r ikeSARekeyResult) sealSelfDelete(messageID uint32, fragmentationSupported bool) ([][]byte, error) {
+func (r ikeSARekeyResult) sealSelfDelete(messageID uint32, fragmentSize int) ([][]byte, error) {
 	header := ike.Header{
 		InitiatorSPI: r.initiatorSPI,
 		ResponderSPI: r.responderSPI,
@@ -429,7 +429,7 @@ func (r ikeSARekeyResult) sealSelfDelete(messageID uint32, fragmentationSupporte
 		Flags:        r.initiatorFlag(),
 		MessageID:    messageID,
 	}
-	wires, err := sealIKEPackets(r.crypto, header, []ike.Payload{&ike.DeletePayload{ProtocolID: protocolIDIKE}}, r.localInitiator, fragmentationSupported)
+	wires, err := r.crypto.SealIKEFragments(header, []ike.Payload{&ike.DeletePayload{ProtocolID: protocolIDIKE}}, r.localInitiator, fragmentSize)
 	if err != nil {
 		return nil, err
 	}
@@ -451,7 +451,7 @@ func (s *Session) deleteRedundantIKESA(ctx context.Context, peer *net.UDPAddr, r
 	defer releaseRequest()
 	state := s.stageRedundantIKESAForDelete(peer, result)
 	defer s.removeRetiredIKESA(state)
-	wires, err := result.sealSelfDelete(0, state.ikeFragmentationSupported)
+	wires, err := result.sealSelfDelete(0, ikeFragmentSize(state.peer, state.useNATT, state.ikeFragmentationSupported))
 	if err != nil {
 		return fmt.Errorf("sealing redundant ike delete: %w", err)
 	}

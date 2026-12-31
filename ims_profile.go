@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -167,8 +168,8 @@ func (d *imsProfileDuration) UnmarshalJSON(data []byte) error {
 	return d.UnmarshalText([]byte(text))
 }
 
-func loadIMSProfile(card Card, configs *CarrierProfiles) (imsProfile, bool, error) {
-	profile, ok, err := parseIMSProfile(configs.json(), card)
+func (c Config) loadIMSProfile(card Card) (imsProfile, bool, error) {
+	profile, ok, err := matchIMSProfile(c.Carriers.json(), card, c.Logger)
 	if err != nil || !ok {
 		return profile, ok, err
 	}
@@ -184,7 +185,7 @@ func loadIMSProfile(card Card, configs *CarrierProfiles) (imsProfile, bool, erro
 	return profile, true, nil
 }
 
-func parseIMSProfile(raw []byte, card Card) (imsProfile, bool, error) {
+func matchIMSProfile(raw []byte, card Card, logger *slog.Logger) (imsProfile, bool, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	token, err := decoder.Token()
@@ -208,7 +209,7 @@ func parseIMSProfile(raw []byte, card Card) (imsProfile, bool, error) {
 	gid2 := normalizeGID(card.GID2())
 	var best imsProfile
 	bestScore := imsProfileMatchScore{}
-	found := false
+	var found, tied bool
 	for decoder.More() {
 		var profile imsProfile
 		if err := decoder.Decode(&profile); err != nil {
@@ -237,52 +238,58 @@ func parseIMSProfile(raw []byte, card Card) (imsProfile, bool, error) {
 		}
 
 		score := newIMSProfileMatchScore(profile)
-		if !found || score.betterThan(bestScore) {
-			best = profile
-			bestScore = score
-			found = true
+		switch {
+		case !found || score.betterThan(bestScore):
+			best, bestScore = profile, score
+			found, tied = true, false
+		case score == bestScore:
+			tied = true
 		}
 	}
 	if _, err := decoder.Token(); err != nil {
 		return imsProfile{}, false, fmt.Errorf("decode json: %w", err)
 	}
+	if tied && logger != nil {
+		logger.Warn("ambiguous IMS profile match, retaining earlier profile", "mcc", mcc, "mnc", mnc)
+	}
 	return best, found, nil
 }
 
 type imsProfileMatchScore struct {
-	conditions  int
+	weight      int
 	specificity int
 	length      int
 }
 
 func newIMSProfileMatchScore(profile imsProfile) imsProfileMatchScore {
-	imsiPrefix := strings.TrimSpace(profile.IMSIPrefix)
-	selectors := []string{
-		normalizeDigits(profile.ICCIDPrefix),
-		strings.TrimSpace(profile.SPN),
-		normalizeGID(profile.GID1),
-		normalizeGID(profile.GID2),
+	// AOSP CarrierResolver weights apply to matched selectors. MCC/MNC
+	// is common to all candidates. Preserve catalog ordering for ties.
+	imsi := strings.TrimSpace(profile.IMSIPrefix)
+	selectors := [...]struct {
+		value  string
+		weight int
+	}{
+		{imsi, 128},
+		{normalizeDigits(profile.ICCIDPrefix), 64},
+		{normalizeGID(profile.GID1), 32},
+		{normalizeGID(profile.GID2), 16},
+		{strings.TrimSpace(profile.SPN), 2},
 	}
-	score := imsProfileMatchScore{}
-	if imsiPrefix != "" {
-		score.conditions++
-		score.length += len(imsiPrefix)
-		score.specificity += len(imsiPrefix) - strings.Count(strings.ToLower(imsiPrefix), "x")
-	}
+	var score imsProfileMatchScore
 	for _, selector := range selectors {
-		if selector == "" {
+		if selector.value == "" {
 			continue
 		}
-		score.conditions++
-		score.length += len(selector)
-		score.specificity += len(selector)
+		score.weight += selector.weight
+		score.length += len(selector.value)
 	}
+	score.specificity = score.length - strings.Count(strings.ToLower(imsi), "x")
 	return score
 }
 
 func (s imsProfileMatchScore) betterThan(other imsProfileMatchScore) bool {
-	if s.conditions != other.conditions {
-		return s.conditions > other.conditions
+	if s.weight != other.weight {
+		return s.weight > other.weight
 	}
 	if s.specificity != other.specificity {
 		return s.specificity > other.specificity
@@ -365,7 +372,7 @@ func (c Config) withIMSProfile(profile imsProfile, card Card) Config {
 			wifi.Tunnel.NATTPort = profile.NATTPort
 		}
 		if wifi.Tunnel.SIPPort == 0 {
-			wifi.Tunnel.SIPPort = firstNonZero(profile.SIPPort, profile.IMSSIPServerPort)
+			wifi.Tunnel.SIPPort = firstNonZero(c.IMS.SIPServerPort, profile.SIPPort, profile.IMSSIPServerPort)
 		}
 		if len(wifi.Tunnel.DHGroups) == 0 {
 			wifi.Tunnel.DHGroups = cloneUint16s(profile.DHGroups)

@@ -153,8 +153,8 @@ func TestConfigNormalized(t *testing.T) {
 			wantIMSRetryBase: defaultIMSRegistrationRetryBase,
 			wantIMSRetryMax:  defaultIMSRegistrationRetryMax,
 			wantSIPPort:      5060,
-			wantSIPT1:        imssession.DefaultTransactionTimers().T1,
-			wantSIPTF:        imssession.DefaultTransactionTimers().TF,
+			wantSIPT1:        2 * time.Second,
+			wantSIPTF:        128 * time.Second,
 			wantSMSTR2:       15 * time.Second,
 		},
 		{
@@ -174,8 +174,8 @@ func TestConfigNormalized(t *testing.T) {
 			wantIMSRetryBase: defaultIMSRegistrationRetryBase,
 			wantIMSRetryMax:  defaultIMSRegistrationRetryMax,
 			wantSIPPort:      5060,
-			wantSIPT1:        imssession.DefaultTransactionTimers().T1,
-			wantSIPTF:        imssession.DefaultTransactionTimers().TF,
+			wantSIPT1:        2 * time.Second,
+			wantSIPTF:        128 * time.Second,
 			wantSMSTR2:       15 * time.Second,
 		},
 		{
@@ -197,8 +197,8 @@ func TestConfigNormalized(t *testing.T) {
 			wantIMSRetryBase: defaultIMSRegistrationRetryBase,
 			wantIMSRetryMax:  defaultIMSRegistrationRetryMax,
 			wantSIPPort:      5060,
-			wantSIPT1:        imssession.DefaultTransactionTimers().T1,
-			wantSIPTF:        imssession.DefaultTransactionTimers().TF,
+			wantSIPT1:        2 * time.Second,
+			wantSIPTF:        128 * time.Second,
 			wantSMSTR2:       15 * time.Second,
 		},
 		{
@@ -221,8 +221,8 @@ func TestConfigNormalized(t *testing.T) {
 			wantIMSRetryBase: defaultIMSRegistrationRetryBase,
 			wantIMSRetryMax:  defaultIMSRegistrationRetryMax,
 			wantSIPPort:      5060,
-			wantSIPT1:        imssession.DefaultTransactionTimers().T1,
-			wantSIPTF:        imssession.DefaultTransactionTimers().TF,
+			wantSIPT1:        2 * time.Second,
+			wantSIPTF:        128 * time.Second,
 			wantSMSTR2:       15 * time.Second,
 		},
 		{
@@ -453,14 +453,14 @@ func TestConfigNormalizedIMSErrorContextIsNotRepeated(t *testing.T) {
 func TestIMSConfigNormalizedUSSDDomain(t *testing.T) {
 	tests := []struct {
 		name    string
-		domain  string
-		want    string
+		domain  imsussd.Domain
+		want    imsussd.Domain
 		wantErr bool
 	}{
-		{name: "default", want: string(imsussd.DomainIMS)},
-		{name: "ims", domain: " IMS ", want: string(imsussd.DomainIMS)},
-		{name: "cs", domain: " CS ", want: string(imsussd.DomainCS)},
-		{name: "disabled", domain: " disabled ", want: string(imsussd.DomainDisabled)},
+		{name: "default", want: imsussd.DomainIMS},
+		{name: "ims", domain: " IMS ", want: imsussd.DomainIMS},
+		{name: "cs", domain: " CS ", want: imsussd.DomainCS},
+		{name: "disabled", domain: " disabled ", want: imsussd.DomainDisabled},
 		{name: "invalid", domain: "ussd-over-sip", wantErr: true},
 	}
 

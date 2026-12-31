@@ -35,7 +35,7 @@ func (c *Call) resetMediaResourcesLocked() {
 	c.localQoSStatus = qosStatusNone
 	c.mediaResource = mediaResourceKey{}
 	c.qosMediaResource = mediaResourceKey{}
-	c.mediaGeneration++
+	c.invalidateMediaBearerLocked()
 }
 
 func (c *Call) configureMediaResourceLocked(key mediaResourceKey) {
@@ -48,22 +48,17 @@ func (c *Call) configureMediaResourceLocked(key mediaResourceKey) {
 	}
 	c.localQoSStatus = qosStatusNone
 	c.qosMediaResource = mediaResourceKey{}
-	c.mediaGeneration++
+	c.invalidateMediaBearerLocked()
 }
 
 func (c *Call) openEarlyMedia(ctx context.Context, answer sdpOffer) error {
-	negotiated, ok := chooseCodec(answer, c.endpoint.cfg.Codecs)
+	answerMedia, ok := c.negotiateInviteAnswer(answer)
 	if !ok {
 		return errors.New("handling provisional call answer: no compatible codec")
 	}
 	if err := c.acceptRemotePayloadMappings(answer); err != nil {
 		return fmt.Errorf("handling provisional call answer: %w", err)
 	}
-	dtmf, hasDTMF := chooseTelephoneEventForClock(answer, c.endpoint.cfg.Codecs, negotiated.ClockRate)
-	c.mu.Lock()
-	current := c.media
-	c.mu.Unlock()
-	answerMedia := negotiatedMedia(answer, negotiated, nonZeroDuration(answer.PTime, current.PTime), nonZeroDuration(answer.MaxPTime, current.MaxPTime, c.endpoint.cfg.MaxPTime), dtmf, hasDTMF)
 	c.mu.Lock()
 	c.media = answerMedia
 	c.mu.Unlock()
@@ -96,6 +91,9 @@ func (c *Call) mediaTransport(action callAction) (MediaTransport, error) {
 	}
 	if c.transport == nil {
 		return nil, fmt.Errorf("%s: media transport is not configured", action)
+	}
+	if action == callActionWriteRTCP && !c.mediaBearerReadyLocked() {
+		return nil, errMediaBearerUnavailable
 	}
 	return c.transport, nil
 }
@@ -141,13 +139,79 @@ func (c *Call) prepareMedia(ctx context.Context) error {
 
 func (c *Call) openMedia(ctx context.Context) error {
 	c.mu.Lock()
-	transport := c.transport
-	localPort := c.localPort
 	media := c.media
 	localSDP := append([]byte(nil), c.localSDP...)
 	c.mu.Unlock()
+	if err := c.configureMedia(ctx, localSDP, media); err != nil {
+		return err
+	}
+	if c.endpoint.cfg.WaitMediaBearer != nil {
+		if err := c.confirmMediaResources(ctx, media); err != nil {
+			return err
+		}
+	}
+	c.endpoint.emitMedia(c, media)
+	return nil
+}
 
-	cfg := MediaConfig{
+// Rejecting an UPDATE or re-INVITE must preserve the current media flow
+// (RFC 3264 §4). Check the candidate bearer before moving the transport
+// or retiring the old bearer watcher.
+func (c *Call) applyRemoteMedia(ctx context.Context, answer []byte, media NegotiatedMedia) error {
+	c.mu.Lock()
+	key := newMediaResourceKey(c.localPort, media)
+	generation := c.mediaGeneration
+	wait := c.endpoint.cfg.WaitMediaBearer != nil && (c.qosMediaResource != key || c.bearerLost == nil)
+	c.mu.Unlock()
+
+	var lost <-chan struct{}
+	if wait {
+		var err error
+		lost, err = c.waitMediaResources(ctx, answer, media)
+		if err != nil {
+			return err
+		}
+	}
+	c.mu.Lock()
+	stale := c.closed || c.state == CallStateEnding || generation != c.mediaGeneration
+	current := c.bearerLost
+	c.mu.Unlock()
+	if stale {
+		return errors.New("updating call media: media transport changed")
+	}
+	if bearerStatus(lost) != nil || !wait && bearerStatus(current) != nil {
+		return errMediaBearerUnavailable
+	}
+	if err := c.configureMedia(ctx, answer, media); err != nil {
+		return err
+	}
+
+	c.mu.Lock()
+	if c.closed || c.state == CallStateEnding {
+		c.mu.Unlock()
+		return errors.New("updating call media: call ended")
+	}
+	c.media = media
+	var stop chan struct{}
+	if lost != nil {
+		c.invalidateMediaBearerLocked()
+		c.qosMediaResource = key
+		c.localQoSStatus = qosStatusSendRecv
+		stop = make(chan struct{})
+		c.bearerLost, c.bearerStop = lost, stop
+	}
+	c.mu.Unlock()
+	if lost != nil {
+		if err := c.watchMediaBearer(lost, stop); err != nil {
+			return err
+		}
+	}
+	c.endpoint.emitMedia(c, media)
+	return nil
+}
+
+func newMediaConfig(localPort int, localSDP []byte, media NegotiatedMedia) MediaConfig {
+	return MediaConfig{
 		LocalPort:        localPort,
 		LocalDescription: descriptionFromLocalSDP(localSDP),
 		RemoteIP:         append(net.IP(nil), media.RemoteIP...),
@@ -156,39 +220,43 @@ func (c *Call) openMedia(ctx context.Context) error {
 		RemoteRTCPPort:   media.RemoteRTCPPort,
 		RTCPMux:          media.RTCPMux,
 		Media:            cloneNegotiatedMedia(media),
-		OnPacket:         c.recordMediaPacket,
 	}
+}
+
+func (c *Call) configureMedia(ctx context.Context, localSDP []byte, media NegotiatedMedia) error {
+	c.mu.Lock()
+	previous := c.transport
+	prepared := c.mediaResource == (mediaResourceKey{})
+	localPort := c.localPort
+	c.mu.Unlock()
+
+	cfg := newMediaConfig(localPort, localSDP, media)
+	cfg.OnPacket = c.recordMediaPacket
 	resourceKey := newMediaResourceKey(localPort, media)
-	c.endpoint.emitMedia(c, media)
-	if transport != nil {
-		if configurable, ok := transport.(MediaTransportConfigurer); ok {
-			if err := configurable.ConfigureRemote(ctx, cfg); err != nil {
-				return fmt.Errorf("configuring voice media remote: %w", err)
-			}
-			c.mu.Lock()
-			if c.transport == transport {
-				c.configureMediaResourceLocked(resourceKey)
-			}
-			c.mu.Unlock()
-			return nil
-		}
-		if c.endpoint.cfg.OpenMedia == nil {
-			return nil
+	if configurable, ok := previous.(MediaTransportConfigurer); ok {
+		if err := configurable.ConfigureRemote(ctx, cfg); err != nil {
+			return fmt.Errorf("configuring voice media remote: %w", err)
 		}
 		c.mu.Lock()
-		if c.transport == transport {
-			c.transport = nil
-			c.resetMediaResourcesLocked()
+		defer c.mu.Unlock()
+		if c.transport != previous || c.closed {
+			return errors.New("configuring voice media remote: transport changed")
 		}
-		c.mu.Unlock()
-		if err := transport.Close(); err != nil {
-			return fmt.Errorf("closing prepared call media: %w", err)
-		}
+		c.configureMediaResourceLocked(resourceKey)
+		return nil
 	}
-
 	if c.endpoint.cfg.OpenMedia == nil {
 		return nil
 	}
+	// A prepared socket holds the local port for the initial offer. During
+	// renegotiation keep the active flow until its replacement succeeds.
+	if previous != nil && prepared {
+		if err := c.closeMedia(); err != nil {
+			return fmt.Errorf("closing prepared call media: %w", err)
+		}
+		previous = nil
+	}
+
 	transport, err := c.endpoint.cfg.OpenMedia(ctx, cfg)
 	if err != nil {
 		return fmt.Errorf("opening call media: %w", err)
@@ -197,22 +265,22 @@ func (c *Call) openMedia(ctx context.Context) error {
 		return errors.New("opening call media: media transport is nil")
 	}
 	c.mu.Lock()
-	if c.closed {
+	if c.closed || c.transport != previous {
 		c.mu.Unlock()
-		if err := transport.Close(); err != nil {
-			return fmt.Errorf("closing opened call media: %w", err)
-		}
-		return nil
+		return errors.Join(errors.New("opening call media: transport changed"), transport.Close())
 	}
 	c.transport = transport
 	c.configureMediaResourceLocked(resourceKey)
 	c.mu.Unlock()
+	if previous != nil && previous != transport {
+		if err := previous.Close(); err != nil {
+			c.endpoint.emitError(fmt.Errorf("closing replaced call media: %w", err))
+		}
+	}
 	return nil
 }
 
 func (c *Call) confirmMediaResources(ctx context.Context, media NegotiatedMedia) error {
-	wait := c.endpoint.cfg.WaitMediaReady
-
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -222,66 +290,99 @@ func (c *Call) confirmMediaResources(ctx context.Context, media NegotiatedMedia)
 	if c.qosMediaResource != resourceKey {
 		c.qosMediaResource = resourceKey
 		c.localQoSStatus = qosStatusNone
-		c.mediaGeneration++
+		c.invalidateMediaBearerLocked()
 	}
-	if normalizedQoSStatus(c.localQoSStatus) == qosStatusSendRecv {
+	bearer := c.endpoint.cfg.WaitMediaBearer
+	if normalizedQoSStatus(c.localQoSStatus) == qosStatusSendRecv && (bearer == nil || c.bearerLost != nil) {
+		err := bearerStatus(c.bearerLost)
 		c.mu.Unlock()
-		return nil
+		return err
 	}
-	if wait == nil {
+	if c.endpoint.cfg.WaitMediaReady == nil && bearer == nil {
 		c.mu.Unlock()
 		return errors.New("confirming call media resources: readiness callback is not configured")
 	}
 	generation := c.mediaGeneration
-	if c.callDone == nil {
-		c.callDone = make(chan struct{})
-	}
-	callDone := c.callDone
-	cfg := MediaConfig{
-		LocalPort:        c.localPort,
-		LocalDescription: descriptionFromLocalSDP(c.localSDP),
-		RemoteIP:         append(net.IP(nil), media.RemoteIP...),
-		RemotePort:       media.RemotePort,
-		RemoteRTCPIP:     append(net.IP(nil), media.RemoteRTCPIP...),
-		RemoteRTCPPort:   media.RemoteRTCPPort,
-		RTCPMux:          media.RTCPMux,
-		Media:            cloneNegotiatedMedia(media),
-	}
+	localSDP := append([]byte(nil), c.localSDP...)
 	c.mu.Unlock()
 
-	waitCtx, cancel := context.WithCancel(ctx)
-	waitCtx, cancel = cancelContextWithDone(waitCtx, cancel, callDone)
-	defer cancel()
-	if err := wait(waitCtx, cfg); err != nil {
-		c.mu.Lock()
-		stale := c.mediaGeneration != generation || c.qosMediaResource != resourceKey
-		closed := c.closed
-		c.mu.Unlock()
-		if stale {
-			return errors.New("confirming call media resources: media transport changed")
-		}
-		if closed {
-			return errors.New("confirming call media resources: call is closed")
-		}
-		return fmt.Errorf("confirming call media resources: %w", err)
-	}
+	lost, err := c.waitMediaResources(ctx, localSDP, media)
 
+	// Callbacks run without the call lock. Validate the same snapshot
+	// for success and failure before updating the current media flow.
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.closed {
+		c.mu.Unlock()
 		return errors.New("confirming call media resources: call is closed")
 	}
 	if c.mediaGeneration != generation || c.qosMediaResource != resourceKey {
+		c.mu.Unlock()
 		return errors.New("confirming call media resources: media transport changed")
 	}
+	if err != nil {
+		c.mu.Unlock()
+		return fmt.Errorf("confirming call media resources: %w", err)
+	}
+	if lost == nil || c.bearerLost != nil {
+		err := bearerStatus(c.bearerLost)
+		if err == nil {
+			c.localQoSStatus = qosStatusSendRecv
+		}
+		c.mu.Unlock()
+		return err
+	}
+	if err := bearerStatus(lost); err != nil {
+		c.mu.Unlock()
+		return err
+	}
+	stop := make(chan struct{})
+	c.bearerLost, c.bearerStop = lost, stop
 	c.localQoSStatus = qosStatusSendRecv
-	return nil
+	c.mu.Unlock()
+	return c.watchMediaBearer(lost, stop)
+}
+
+func (c *Call) waitMediaResources(ctx context.Context, localSDP []byte, media NegotiatedMedia) (<-chan struct{}, error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, errors.New("waiting for call media: call is closed")
+	}
+	if c.callDone == nil {
+		c.callDone = make(chan struct{})
+	}
+	done, localPort := c.callDone, c.localPort
+	c.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel = cancelContextWithDone(ctx, cancel, done)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if wait := c.endpoint.cfg.WaitMediaReady; wait != nil {
+		if err := wait(ctx, newMediaConfig(localPort, localSDP, media)); err != nil {
+			return nil, err
+		}
+	}
+	bearer := c.endpoint.cfg.WaitMediaBearer
+	if err := ctx.Err(); err != nil || bearer == nil {
+		return nil, err
+	}
+	lost, err := bearer(ctx, newMediaConfig(localPort, localSDP, media))
+	if err != nil {
+		return nil, err
+	}
+	if lost == nil {
+		return nil, errMediaBearerUnavailable
+	}
+	return lost, ctx.Err()
 }
 
 func (c *Call) confirmedQoSStatus(media NegotiatedMedia) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.qosMediaResource != newMediaResourceKey(c.localPort, media) {
+	if c.qosMediaResource != newMediaResourceKey(c.localPort, media) || bearerStatus(c.bearerLost) != nil {
 		return qosStatusNone
 	}
 	return normalizedQoSStatus(c.localQoSStatus)
@@ -318,6 +419,10 @@ func (c *Call) WritePacket(ctx context.Context, data []byte) error {
 	if c.transport == nil {
 		c.mu.Unlock()
 		return errors.New("writing call media: media transport is not configured")
+	}
+	if !c.mediaBearerReadyLocked() {
+		c.mu.Unlock()
+		return errMediaBearerUnavailable
 	}
 	if holdHasLocal(c.hold) || localMediaSendBlocked(c.media.Direction) {
 		c.mu.Unlock()
@@ -432,6 +537,14 @@ func (c *Call) WriteRTCP(ctx context.Context, data []byte) error {
 func (c *Call) recordMediaPacket(packet MediaPacket) {
 	c.receiveDTMF(packet)
 	c.mu.Lock()
+	if packet.RTCP && packet.RTCPSenderReport {
+		r := &c.rtcpRecv
+		if !r.initialized || r.ssrc == packet.RTCPSenderSSRC {
+			r.ssrc = packet.RTCPSenderSSRC
+			r.lastSR = uint32(packet.RTCPSenderNTP >> 16)
+			r.lastSRReceived = time.Now()
+		}
+	}
 	if !packet.RTCP && packet.RTPPayloadBytes > 0 {
 		c.recordRTPReceiveLocked(packet)
 	}
@@ -456,7 +569,7 @@ func (c *Call) recordRTPReceiveLocked(packet MediaPacket) {
 		nanos := now.UnixNano()
 		arrival = nanos/int64(time.Second)*int64(rate) + nanos%int64(time.Second)*int64(rate)/int64(time.Second)
 	}
-	if r.initialized && r.ssrc != packet.RTPSSRC {
+	if r.ssrc != packet.RTPSSRC {
 		*r = rtcpReceiveState{}
 	}
 	if !r.initialized {
@@ -502,7 +615,7 @@ func (c *Call) writeRTCPReport(done <-chan struct{}) {
 	}
 	cname := c.id
 	closed := c.closed
-	if closed || transport == nil {
+	if closed || transport == nil || !c.mediaBearerReadyLocked() {
 		c.mu.Unlock()
 		return
 	}
@@ -538,9 +651,6 @@ func (c *Call) rtcpReceiverReportBlockLocked() []byte {
 	extendedMax := r.cycles + uint32(r.maxSequence)
 	expected := extendedMax - uint32(r.baseSequence) + 1
 	lost := int64(expected) - int64(r.received)
-	if lost < 0 {
-		lost = 0
-	}
 	block := make([]byte, 24)
 	binary.BigEndian.PutUint32(block[0:4], r.ssrc)
 	expectedInterval := expected - r.expectedPrior
@@ -552,12 +662,20 @@ func (c *Call) rtcpReceiverReportBlockLocked() []byte {
 	}
 	c.rtcpRecv.expectedPrior = expected
 	c.rtcpRecv.receivedPrior = r.received
-	lost24 := uint32(min(lost, 0x7fffff))
+	// Duplicates can make cumulative loss negative (signed 24 bits).
+	lost24 := uint32(max(-0x800000, min(lost, 0x7fffff)))
 	block[5] = byte(lost24 >> 16)
 	block[6] = byte(lost24 >> 8)
 	block[7] = byte(lost24)
 	binary.BigEndian.PutUint32(block[8:12], extendedMax)
 	binary.BigEndian.PutUint32(block[12:16], r.jitter)
+	if !r.lastSRReceived.IsZero() {
+		// RFC 3550 § 6.4.1 uses the middle 32 NTP bits and 1/65536 s units.
+		elapsed := min(max(time.Since(r.lastSRReceived), 0), 65536*time.Second)
+		delay := min(elapsed*65536/time.Second, 1<<32-1)
+		binary.BigEndian.PutUint32(block[16:20], r.lastSR)
+		binary.BigEndian.PutUint32(block[20:24], uint32(delay))
+	}
 	return block
 }
 
@@ -756,8 +874,12 @@ func (c *Call) endAfterMediaEvent(done <-chan struct{}, reason mediaReleaseReaso
 		return
 	}
 	c.setState(CallStateEnding, cause)
+	c.releaseMediaDialog(done, cause, reason.sipReason())
+}
+
+func (c *Call) releaseMediaDialog(done <-chan struct{}, cause, sipReason string) {
 	ctx, cancel := contextWithDoneTimeout(done, callReleaseTimeout)
-	resp, err := c.endpoint.sess.Exchange(ctx, c.buildBYE(reason.sipReason()))
+	resp, err := c.endpoint.sess.Exchange(ctx, c.buildBYE(sipReason))
 	cancel()
 	if !byeReleaseCompleted(resp, err) {
 		c.endpoint.emitError(byeReleaseError(callActionEndAfterMediaEvent, resp, err))

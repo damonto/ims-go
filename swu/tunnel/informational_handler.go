@@ -104,7 +104,7 @@ func informationalResponseHeader(state informationalState, messageID uint32) ike
 }
 
 func (s *Session) sealInformationalResponse(state informationalState, messageID uint32, payloads []ike.Payload) ([][]byte, error) {
-	wires, err := sealIKEPackets(state.ike, informationalResponseHeader(state, messageID), payloads, state.localInitiator, state.ikeFragmentationSupported)
+	wires, err := state.ike.SealIKEFragments(informationalResponseHeader(state, messageID), payloads, state.localInitiator, ikeFragmentSize(state.peer, state.useNATT, state.ikeFragmentationSupported))
 	if err != nil {
 		return nil, fmt.Errorf("sealing informational response: %w", err)
 	}

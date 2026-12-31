@@ -40,7 +40,7 @@ func (c payloadContext) String() string {
 	}
 }
 
-func validateInboundInfo(msg sip.Message, requireRequestMarker bool) (Message, error) {
+func validateInboundInfo(msg sip.Message, requireMarker bool) (Message, error) {
 	if !msg.HeaderHasToken("Info-Package", infoPackage) {
 		return Message{}, fmt.Errorf("%w: missing Info-Package %q", errBadInfoPackage, infoPackage)
 	}
@@ -51,19 +51,17 @@ func validateInboundInfo(msg sip.Message, requireRequestMarker bool) (Message, e
 	if err != nil {
 		return Message{}, err
 	}
+	if payload.Request && payload.Notify {
+		return Message{}, errors.New("conflicting USSD markers")
+	}
 	if presence.hasErrorCode && payload.ErrorCode != 0 {
 		return payload, nil
 	}
 	if !presence.hasText {
 		return Message{}, errors.New("missing ussd-string element")
 	}
-	if !presence.hasLanguage {
-		return Message{}, errors.New("missing language element")
-	}
-	if requireRequestMarker {
-		if !payload.Request || payload.Notify {
-			return Message{}, errors.New("invalid network initiated USSD request marker")
-		}
+	if requireMarker && !payload.Request && !payload.Notify {
+		return Message{}, errors.New("missing network initiated USSD marker")
 	}
 	return payload, nil
 }

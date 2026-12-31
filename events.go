@@ -294,14 +294,14 @@ func (c *Client) publishError(snapshot ClientState, err error) {
 }
 
 func (c *Client) emitSMS(msg SMS) {
-	c.logger.Info("incoming SMS", "from", msg.From, "from_uri", msg.FromURI, "to", msg.To, "service_center", msg.ServiceCenter)
+	c.logger.Info("incoming SMS")
 	c.events.smsIncoming.publish(msg, func() {
 		c.logger.Debug("dropping sms event", "from", msg.From, "from_uri", msg.FromURI, "to", msg.To, "service_center", msg.ServiceCenter)
 	})
 }
 
 func (c *Client) emitSMSReport(report SMSReport) {
-	c.logger.Info("SMS status report", "recipient", report.Recipient, "service_center", report.ServiceCenter, "message_reference", report.MessageReference, "status", report.Status)
+	c.logger.Info("SMS status report", "message_reference", report.MessageReference, "status", report.Status)
 	c.events.smsReports.publish(report, func() {
 		c.logger.Debug("dropping sms status report event", "recipient", report.Recipient, "service_center", report.ServiceCenter, "message_reference", report.MessageReference, "status", report.Status)
 	})
@@ -315,7 +315,7 @@ func (c *Client) emitIncomingUSSD(event IncomingUSSD) {
 }
 
 func (c *Client) emitIncomingCall(event IncomingCall) {
-	c.logger.Info("incoming call", "from", event.From, "from_number", event.FromNumber)
+	c.logger.Info("incoming call")
 	c.events.voiceIn.publish(event, func() {
 		c.logger.Debug("dropping incoming call event", "from", event.From)
 	})

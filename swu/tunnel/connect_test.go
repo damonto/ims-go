@@ -42,7 +42,7 @@ func TestNewConnectStateUsesConfiguredDHGroup(t *testing.T) {
 				Card:        sessionTestCard{},
 				OuterRemote: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 500},
 				Config:      tt.cfg,
-			})
+			}, defaultAKAReauthLifetime)
 			if err != nil {
 				t.Fatalf("newConnectState() error = %v", err)
 			}
@@ -112,7 +112,7 @@ func TestConnectStateConsumeInitialAKAReauthIdentity(t *testing.T) {
 				if tt.wantConsumed {
 					wantStored = withoutAKAReauthState(initialState)
 				}
-				assertAKAIdentityState(t, storedCard.AKAIdentityState(), wantStored)
+				assertAKAIdentityState(t, storedCard.state, wantStored)
 			}
 			assertAKAIdentityState(t, state.initialAKAState, initialState)
 		})
@@ -190,7 +190,7 @@ func TestConnectStateDiscardRejectedAKAPseudonym(t *testing.T) {
 				if tt.wantDiscarded {
 					wantStored = usim.AKAIdentityState{}
 				}
-				assertAKAIdentityState(t, storedCard.AKAIdentityState(), wantStored)
+				assertAKAIdentityState(t, storedCard.state, wantStored)
 			}
 			assertAKAIdentityState(t, state.initialAKAState, initialState)
 		})
@@ -251,13 +251,13 @@ func TestAuthenticationFailureAdvancesAKAIdentityOnNextConnect(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			card := &akaStateTestCard{state: cloneAKAIdentityState(tt.initialState)}
+			card := &akaStateTestCard{state: cloneAKAIdentityState(tt.initialState), issued: time.Now()}
 			input := handshake.ConnectInput{
 				IMEI:        "356789012345678",
 				Card:        card,
 				OuterRemote: peer,
 			}
-			state, err := newConnectState(input)
+			state, err := newConnectState(input, defaultAKAReauthLifetime)
 			if err != nil {
 				t.Fatalf("newConnectState() error = %v", err)
 			}
@@ -307,9 +307,9 @@ func TestAuthenticationFailureAdvancesAKAIdentityOnNextConnect(t *testing.T) {
 				t.Fatalf("IKE_AUTH IDi = %v, want %q", idi, tt.wantInitialIdentity)
 			}
 
-			assertAKAIdentityState(t, card.AKAIdentityState(), tt.wantStoredState)
+			assertAKAIdentityState(t, card.state, tt.wantStoredState)
 
-			next, err := newConnectState(input)
+			next, err := newConnectState(input, defaultAKAReauthLifetime)
 			if err != nil {
 				t.Fatalf("newConnectState() after authentication failure error = %v", err)
 			}
@@ -2102,6 +2102,8 @@ func TestMatchesIKEMessageRequiresResponseContext(t *testing.T) {
 		want   bool
 	}{
 		{name: "valid response", header: validHeader, peer: peer, want: true},
+		{name: "translated source port", header: validHeader, peer: &net.UDPAddr{IP: peer.IP, Port: 61123}, want: true},
+		{name: "different scope", header: validHeader, peer: &net.UDPAddr{IP: peer.IP, Port: peer.Port, Zone: "other"}},
 		{name: "same id request is rejected", header: func() ike.Header { h := validHeader; h.Flags = flagInitiator; return h }(), peer: peer},
 		{name: "initiator response is rejected", header: func() ike.Header { h := validHeader; h.Flags = flagResponse | flagInitiator; return h }(), peer: peer},
 		{name: "wrong exchange is rejected", header: func() ike.Header { h := validHeader; h.ExchangeType = exchangeTypeInformational; return h }(), peer: peer},
@@ -2244,7 +2246,7 @@ func testIKESAInitResponse(t *testing.T, fragmentationSupported bool) (*connectS
 			IKEIntegrity:         []uint16{transformINTEGHMACSHA196},
 			IKEPRF:               []uint16{transformPRFHMACSHA1},
 		},
-	})
+	}, defaultAKAReauthLifetime)
 	if err != nil {
 		t.Fatalf("newConnectState() error = %v", err)
 	}
@@ -2307,4 +2309,29 @@ func mustUnmarshalIKEPacket(t *testing.T, wire []byte) ike.Packet {
 		t.Fatalf("UnmarshalBinary() error = %v", err)
 	}
 	return packet
+}
+
+func TestExchangeIKESAInitDetectsTranslatedSourcePort(t *testing.T) {
+	state, _, _, raw, local, remote := testIKESAInitResponse(t, false)
+	peer := cloneUDPAddr(remote)
+	peer.Port = 61123
+	conn := &fakePacketConn{local: local, readResults: []readResult{{data: raw, addr: peer}}}
+	session, err := Dial(t.Context(), Config{RemoteAddr: remote.String(), PacketConn: conn, Logger: testLogger()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := session.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := session.exchangeIKESAInit(t.Context(), state); err != nil {
+		t.Fatal(err)
+	}
+	if !state.natDetected || !state.useNATT {
+		t.Fatalf("NAT-D for %v, received from %v: natDetected=%t useNATT=%t", remote, peer, state.natDetected, state.useNATT)
+	}
+	if !sameUDPAddr(session.outerRemote, remote) {
+		t.Fatalf("configured peer changed to %v, want %v", session.outerRemote, remote)
+	}
 }

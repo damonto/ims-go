@@ -10,27 +10,40 @@ import (
 
 const minCookie2NotifyDataLength = 8
 
-func buildDeviceIdentityResponsePayload(payloads []ike.Payload, identity string) (*ike.NotifyPayload, bool, error) {
+func requestedDeviceIdentityType(payloads []ike.Payload) (byte, error) {
 	notify := ike.FindNotifyPayload(payloads, notifyTypeDeviceIdentity)
 	if notify == nil {
-		return nil, false, nil
+		return 0, nil
 	}
 	var request ike.DeviceIdentity
 	if err := request.UnmarshalBinary(notify.Data); err != nil {
-		return nil, false, err
+		return 0, err
 	}
 	if len(request.Value) != 0 {
-		return nil, false, nil
+		return 0, nil
 	}
-	response, err := ike.NewDeviceIdentity(identity, request.Type)
-	if err != nil {
+	return request.Type, nil
+}
+
+func buildDeviceIdentityResponsePayload(payloads []ike.Payload, identity string) (*ike.NotifyPayload, bool, error) {
+	requestType, err := requestedDeviceIdentityType(payloads)
+	if err != nil || requestType == 0 {
 		return nil, false, err
+	}
+	response, err := deviceIdentityResponse(identity, requestType)
+	return response, err == nil, err
+}
+
+func deviceIdentityResponse(identity string, requestType byte) (*ike.NotifyPayload, error) {
+	response, err := ike.NewDeviceIdentity(identity, requestType)
+	if err != nil {
+		return nil, err
 	}
 	data, err := response.MarshalBinary()
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	return &ike.NotifyPayload{ProtocolID: protocolIDUnset, NotifyType: notifyTypeDeviceIdentity, Data: data}, true, nil
+	return &ike.NotifyPayload{ProtocolID: protocolIDUnset, NotifyType: notifyTypeDeviceIdentity, Data: data}, nil
 }
 
 func appendCookie2ResponsePayloads(responsePayloads []ike.Payload, payloads []ike.Payload) ([]ike.Payload, error) {

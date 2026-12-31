@@ -40,7 +40,8 @@ type registerBinding struct {
 
 func registerResponseExpires(msg sip.Message, binding registerBinding, requested time.Duration) (time.Duration, error) {
 	matched := false
-	for _, value := range msg.HeadersByName("Contact") {
+	contacts := msg.HeadersByName("Contact")
+	for _, value := range contacts {
 		for _, part := range sip.SplitHeaderList(value) {
 			if !contactMatchesRegisterBinding(part, binding) {
 				continue
@@ -54,6 +55,11 @@ func registerResponseExpires(msg sip.Message, binding registerBinding, requested
 	}
 	if binding.regID != 0 && !matched {
 		return 0, fmt.Errorf("%w: reg-id %d", errRegisterBindingMissing, binding.regID)
+	}
+	// RFC 3261 §10.2.4 lists all current bindings. Tolerate a missing
+	// Contact on a single flow, but never apply another UA's lifetime.
+	if !matched && len(contacts) != 0 {
+		return 0, errRegisterBindingMissing
 	}
 	// Some peers quote the delta-seconds value. AOSP accepts that form too.
 	value := strings.TrimSpace(msg.Header("Expires"))
@@ -81,7 +87,7 @@ func contactMatchesRegisterBinding(value string, binding registerBinding) bool {
 	if instance != "" && binding.instance != "" && !strings.EqualFold(instance, binding.instance) {
 		return false
 	}
-	if sameRegisterContactURI(uri, binding.uri) {
+	if registerContactURIMatches(uri, binding.uri, binding.regID == 0) {
 		return true
 	}
 	return binding.regID != 0 && hasRegID && regID == binding.regID &&
@@ -94,6 +100,10 @@ func parseRegistrationID(value string) (uint32, bool) {
 }
 
 func sameRegisterContactURI(got, want string) bool {
+	return registerContactURIMatches(got, want, false)
+}
+
+func registerContactURIMatches(got, want string, allowRewrite bool) bool {
 	if sameContactURI(got, want) {
 		return true
 	}
@@ -101,9 +111,12 @@ func sameRegisterContactURI(got, want string) bool {
 	if gotURI.UnmarshalText([]byte(got)) != nil || wantURI.UnmarshalText([]byte(want)) != nil {
 		return false
 	}
-	if gotURI.scheme != wantURI.scheme ||
-		gotURI.userinfo != wantURI.userinfo ||
-		!sameSIPHostPort(gotURI.hostPort, wantURI.hostPort) {
+	if gotURI.scheme != wantURI.scheme || gotURI.userinfo != wantURI.userinfo {
+		return false
+	}
+	// Each registrar uses a unique random Contact user. A proxy may
+	// rewrite its host and port, but multiple flows require a stricter match.
+	if (!allowRewrite || wantURI.userinfo == "") && !sameSIPHostPort(gotURI.hostPort, wantURI.hostPort) {
 		return false
 	}
 	gotTransport, gotHasTransport := gotURI.parameters["transport"]
@@ -389,6 +402,10 @@ func (s *Registrar) checkRegisterResponse(msg sip.Message, flow Flow) (registerG
 	binding := s.registerBindingForFlow(flow)
 	expires, err := registerResponseExpires(msg, binding, s.requestedRegisterExpires())
 	if err != nil {
+		if binding.regID == 0 && errors.Is(err, errRegisterBindingMissing) {
+			s.setRegistered(false)
+			return registerGrant{}, initialRegistrationRequiredAfterError(err)
+		}
 		return registerGrant{}, err
 	}
 	if expires == 0 {
@@ -487,7 +504,10 @@ func (s *Registrar) resetRegistrationState() {
 	s.lastRegisterCallID = ""
 	s.lastRegisterCSeq = 0
 	s.subscribeExpires = 0
+	s.subscribeMinExpires = 0
+	s.subscribeRetryAt = time.Time{}
 	s.subscribeUnsupported = false
+	s.subscribeStarted = false
 	s.subscription = subscriptionDialog{}
 	s.regInfoVersion = 0
 	s.regInfoVersionSet = false

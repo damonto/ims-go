@@ -17,7 +17,7 @@ func (c *Client) reconnect(cause error) (*activeConn, error) {
 	if c.cfg.usesVoWiFi() {
 		c.recordSWUBackoff(cause, time.Now())
 	}
-	if terminalReconnectError(cause) {
+	if ConnectRetryBlocked(cause) {
 		return nil, cause
 	}
 
@@ -38,8 +38,10 @@ func (c *Client) reconnect(cause error) (*activeConn, error) {
 		}
 		c.logger.Info("preferred IMS registration released; restoring fallback flow", "reconnect_id", reconnectID)
 	}
-	initialDelay := time.Duration(0)
-	if !replaced {
+	var initialDelay time.Duration
+	if replaced {
+		initialDelay = ConnectRetryAfter(cause)
+	} else {
 		initialDelay = c.reconnectDelay(cause, backoff, registrationBackoff)
 	}
 	if initialDelay > 0 {
@@ -60,7 +62,7 @@ func (c *Client) reconnect(cause error) (*activeConn, error) {
 		if clientCtx.Err() != nil {
 			return nil, clientCtx.Err()
 		}
-		if terminalReconnectError(err) {
+		if ConnectRetryBlocked(err) {
 			return nil, err
 		}
 
@@ -73,43 +75,71 @@ func (c *Client) reconnect(cause error) (*activeConn, error) {
 	}
 }
 
-func terminalReconnectError(err error) bool {
-	return swutunnel.AccessRejected(err) || swutunnel.BackoffDeactivated(err) || errors.Is(err, errSWUBackoffDeactivated)
+// ConnectRetryBlocked reports whether the ePDG has rejected automatic retry for
+// the current access selection, including when a replacement client is used.
+func ConnectRetryBlocked(err error) bool {
+	_, blocked := connectRetryPolicy(err)
+	return blocked
 }
 
 func (c *Client) reconnectDelay(err error, backoff, registrationBackoff *reconnectBackoff) time.Duration {
-	useSWUBackoff := c.cfg.usesVoWiFi()
-	if useSWUBackoff && (swutunnel.ReactivationRequested(err) || swutunnel.PCSCFReselectionRequested(err)) {
-		return 0
+	carrierDelay := ConnectRetryAfter(err)
+	if c.cfg.usesVoWiFi() && (swutunnel.ReactivationRequested(err) || swutunnel.PCSCFReselectionRequested(err)) {
+		return carrierDelay
 	}
 	if registration.InitialRegistrationRequired(err) {
 		backoff = registrationBackoff
 	}
-	delay := max(backoff.Next(), reconnectRetryAfter(err))
-	if tunnelBackoff, ok := swutunnel.BackoffDelay(err); useSWUBackoff && ok {
-		delay = max(delay, tunnelBackoff)
-	}
+	return max(backoff.Next(), carrierDelay)
+}
+
+// ConnectRetryAfter reports the carrier-directed wait after a connection error.
+// A zero result leaves the retry schedule to the caller. A group of rejected
+// REGISTERs can resume at the earliest available peer, subject to independent
+// constraints such as a reg-event SUBSCRIBE delay.
+func ConnectRetryAfter(err error) time.Duration {
+	delay, _ := connectRetryPolicy(err)
 	return delay
 }
 
-// A full reconnect may rediscover any failed P-CSCF, so honor every attempt.
-func reconnectRetryAfter(err error) time.Duration {
-	joined, ok := errors.AsType[interface {
-		error
-		Unwrap() []error
-	}](err)
-	if !ok {
-		if unavailable, ok := errors.AsType[*retryDeadline](err); ok {
-			return max(0, time.Until(unavailable.until))
+// Each joined branch can carry an independent carrier instruction. Evaluate
+// each before combining them so error order cannot override a longer wait
+// or a terminal rejection.
+func connectRetryPolicy(err error) (delay time.Duration, blocked bool) {
+	for current := err; current != nil; current = errors.Unwrap(current) {
+		switch e := current.(type) {
+		case *pcscfRetryError:
+			// The earliest available address supersedes individual REGISTER waits.
+			return max(delay, time.Until(e.until)), false
+		case *retryDeadline:
+			return max(delay, time.Until(e.until)), false
+		case *wfcsetup.Error:
+			delay = max(delay, e.Result.RetryAfter)
+		case interface{ Unwrap() []error }:
+			for _, child := range e.Unwrap() {
+				childDelay, childBlocked := connectRetryPolicy(child)
+				delay = max(delay, childDelay)
+				blocked = blocked || childBlocked
+			}
+			return delay, blocked
 		}
-		delay, _ := registration.RetryAfterDelay(err)
-		return delay
 	}
-	var delay time.Duration
-	for _, cause := range joined.Unwrap() {
-		delay = max(delay, reconnectRetryAfter(cause))
+	registerDelay, _ := registration.RetryAfterDelay(err)
+	tunnelDelay, _ := swutunnel.BackoffDelay(err)
+	delay = max(delay, registerDelay, tunnelDelay)
+	if swutunnel.BackoffDeactivated(err) || errors.Is(err, errSWUBackoffDeactivated) {
+		return delay, true
 	}
-	return delay
+	if !swutunnel.AccessRejected(err) {
+		return delay, false
+	}
+	if errors.Is(err, swutunnel.ErrNoAPNSubscription) {
+		// TS 24.302 §7.2.2.2 permits retrying the same PLMN/APN once
+		// its explicit timer expires, including when the timer is zero.
+		policy, ok := swutunnel.BackoffPolicyFor(err)
+		return delay, !ok || policy.Scope != swutunnel.BackoffScopePLMNAPN
+	}
+	return delay, true
 }
 
 type reconnectBackoff struct {
@@ -186,7 +216,7 @@ func (r *connectionRunner) reconnectAfterIMSFailure(cause error) bool {
 }
 
 func (c *Client) handleReconnectError(err error) {
-	if terminalReconnectError(err) {
+	if ConnectRetryBlocked(err) {
 		c.emitStatusError(StatusFailed, err)
 	}
 }

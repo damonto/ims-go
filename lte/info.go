@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"time"
 )
 
 const (
@@ -27,9 +28,19 @@ type Config struct {
 	// PCSCFIPs replaces the P-CSCF addresses reported by the PDN when set.
 	PCSCFIPs          []net.IP
 	AccessNetworkInfo string
-	APN               string
-	PDNType           string
-	RequireVoPS       bool
+	// CurrentAccessNetworkInfo optionally supplies a current E-UTRAN PANI
+	// snapshot. It must be concurrency-safe and nonblocking. Return an empty
+	// string when the serving cell is unknown.
+	CurrentAccessNetworkInfo func() string
+	APN                      string
+	PDNType                  string
+	RequireVoPS              bool
+	// RequireDedicatedBearer rejects voice calls without dedicated bearer
+	// feedback. Otherwise devices without feedback retain transport readiness.
+	RequireDedicatedBearer bool
+	// VoiceBearerTimeout bounds establishment when the PDN exposes feedback.
+	// Zero uses 30 seconds. A shorter call deadline takes precedence.
+	VoiceBearerTimeout time.Duration
 }
 
 // PDNInfo describes the configured interface and addresses of an IMS PDN.
@@ -51,6 +62,12 @@ type Route struct {
 
 // Normalized trims text fields, fills LTE IMS defaults, and validates address overrides.
 func (c Config) Normalized() (Config, error) {
+	if c.VoiceBearerTimeout < 0 {
+		return Config{}, errors.New("voice bearer timeout must be non-negative")
+	}
+	if c.VoiceBearerTimeout == 0 {
+		c.VoiceBearerTimeout = 30 * time.Second
+	}
 	var err error
 	c.AccessNetworkInfo, err = NormalizeAccessNetworkInfo(c.AccessNetworkInfo)
 	if err != nil {
@@ -79,6 +96,9 @@ func (c Config) Normalized() (Config, error) {
 // NormalizeAccessNetworkInfo validates and canonicalizes an E-UTRAN
 // P-Access-Network-PDNInfo value supplied by the UE.
 func NormalizeAccessNetworkInfo(value string) (string, error) {
+	if strings.ContainsAny(value, "\r\n\x00") {
+		return "", errors.New("access network info: invalid control character")
+	}
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return "", nil

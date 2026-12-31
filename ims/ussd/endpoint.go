@@ -41,17 +41,29 @@ func New(cfg Config, sess *session.Stack, reg *registration.Registrar) (*Endpoin
 	return endpoint, nil
 }
 
+// Normalized returns the canonical service domain. The zero value selects IMS.
+func (d Domain) Normalized() (Domain, error) {
+	d = Domain(strings.ToLower(strings.TrimSpace(string(d))))
+	switch d {
+	case "":
+		return DomainIMS, nil
+	case DomainIMS, DomainCS, DomainDisabled:
+		return d, nil
+	default:
+		return "", fmt.Errorf("unsupported ussd domain %q", d)
+	}
+}
+
 func normalizeConfig(cfg Config) (Config, error) {
 	cfg.Language = strings.TrimSpace(cfg.Language)
 	cfg.PhoneContextDomain = strings.TrimSpace(cfg.PhoneContextDomain)
-	cfg.Domain = Domain(strings.ToLower(strings.TrimSpace(string(cfg.Domain))))
-	if cfg.Domain == "" {
-		cfg.Domain = DomainIMS
+	domain, err := cfg.Domain.Normalized()
+	if err != nil {
+		return Config{}, fmt.Errorf("creating USSD endpoint: %w", err)
 	}
-	switch cfg.Domain {
-	case DomainIMS, DomainCS, DomainDisabled:
-	default:
-		return Config{}, fmt.Errorf("creating USSD endpoint: unsupported domain %q", cfg.Domain)
+	cfg.Domain = domain
+	if domain != DomainIMS {
+		cfg.NetworkInitiatedSupported = false
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
@@ -111,7 +123,7 @@ func (s *Endpoint) Close() error {
 	}
 
 	for _, session := range sessions {
-		err = errors.Join(err, session.finishError(false))
+		err = errors.Join(err, session.finishError(false, 0))
 	}
 	s.bgWG.Wait()
 	return err
@@ -172,9 +184,7 @@ func (s *Endpoint) HandleResponse(ctx context.Context, msg sip.Message) (bool, e
 	if remoteTag != session.remoteTag {
 		return true, s.ackAndEndForkedDialog(ctx, session, msg)
 	}
-	session.mu.Lock()
 	ack := session.inviteACK
-	session.mu.Unlock()
 	if ack.StartLine == "" {
 		return false, nil
 	}
@@ -213,7 +223,7 @@ func (s *Endpoint) ackAndEndForkedDialog(ctx context.Context, base *Session, res
 	s.startBackgroundTask(func(done <-chan struct{}) {
 		endCtx, cancel := contextWithDoneTimeout(done, defaultQueuedRequestTimeout)
 		defer cancel()
-		if err := fork.endDirect(endCtx, ""); err != nil {
+		if err := fork.endDirect(endCtx); err != nil {
 			s.logger.Warn("ending forked USSD dialog", "call_id", fork.callID, "remote_tag", fork.remoteTag, "err", err)
 		}
 	})
@@ -283,6 +293,7 @@ func (s *Endpoint) handleIncomingInvite(ctx context.Context, req session.Request
 		}
 		return s.sess.WriteStatus(ctx, req, sipStatusNotAcceptableHere, "Not Acceptable Here")
 	}
+	payload.Language = defaultValue(payload.Language, defaultValue(s.cfg.Language, defaultLang))
 	session := s.newIncomingSession(req.Message, payload)
 	if err := s.sess.WriteStatus(ctx, req, sipStatusTrying, "Trying"); err != nil {
 		return fmt.Errorf("handling USSD INVITE: sending 100 Trying: %w", err)
@@ -312,7 +323,7 @@ func (s *Endpoint) handleIncomingInvite(ctx context.Context, req session.Request
 	}
 	session.markInviteFinalResponseSent()
 	session.startInviteOKRetransmit(req, session.inviteOK)
-	s.logger.Info("accepted network-initiated USSD", "call_id", session.callID, "target_uri", session.targetURI)
+	s.logger.Info("accepted network-initiated USSD", "call_id", session.callID)
 	return nil
 }
 
@@ -354,7 +365,7 @@ func (s *Endpoint) newIncomingSession(msg sip.Message, payload Message) *Session
 		responseKind:     kindFromPayload(payload),
 		ackCh:            make(chan struct{}),
 		state:            sessionStateWaitingACK,
-		events:           make(chan Message, 16),
+		events:           make(chan Message, maxPendingMessages+1),
 		remoteCSeqs:      map[string]struct{}{"INVITE|" + msg.Header("CSeq"): {}},
 	}
 }
@@ -453,40 +464,27 @@ func (s *Endpoint) startSession(ctx context.Context, start startRequest, invite,
 		inviteSeq:    start.inviteSeq,
 		localCSeq:    start.inviteSeq,
 		language:     start.language,
-		events:       make(chan Message, 16),
+		events:       make(chan Message, maxPendingMessages+1),
 		remoteCSeqs:  make(map[string]struct{}),
 		responseKind: dialogKindRequest,
 	}
 	validationErr := validateInviteOK(resp)
-	storeErr := s.storeSession(session)
 
 	// RFC 3261 section 13.2.2.4 requires an ACK for every INVITE 2xx,
 	// including an unacceptable response or a dialog we cannot retain.
-	ack := session.buildACK()
-	session.inviteACK = ack
-	if err := s.sess.Send(ctx, ack); err != nil {
+	session.inviteACK = session.buildACK()
+	storeErr := s.storeSession(session)
+	if err := s.sess.Send(ctx, session.inviteACK); err != nil {
 		session.finish(false)
 		return nil, fmt.Errorf("starting USSD: acknowledging 200 OK: %w", err)
 	}
 	if validationErr != nil {
 		validationErr = fmt.Errorf("starting USSD: validating 200 OK: %w", validationErr)
-		if storeErr != nil {
-			validationErr = errors.Join(validationErr, storeErr)
-		}
-		if endErr := session.endDirect(ctx, ""); endErr != nil {
-			validationErr = errors.Join(validationErr, endErr)
-		}
-		session.finish(false)
-		return nil, validationErr
 	}
-	if storeErr != nil {
-		if endErr := session.endDirect(ctx, ""); endErr != nil {
-			storeErr = errors.Join(storeErr, endErr)
-		}
-		session.finish(false)
-		return nil, storeErr
+	if err := errors.Join(validationErr, storeErr); err != nil {
+		return nil, errors.Join(err, session.endDirect(ctx))
 	}
-	s.logger.Info("started USSD session", "code", start.code, "call_id", start.callID, "target_uri", session.targetURI)
+	s.logger.Info("started USSD session", "call_id", start.callID)
 	return session, nil
 }
 
@@ -500,7 +498,7 @@ func (s *Endpoint) cancelInvite(invite sip.Message) {
 
 func (s *Session) startInviteOKRetransmit(req session.Request, resp sip.Message) {
 	s.mu.Lock()
-	if s.inviteOKStop != nil || s.state == sessionStateClosed {
+	if s.acked || s.inviteOKStop != nil || s.state == sessionStateClosed {
 		s.mu.Unlock()
 		return
 	}
@@ -572,7 +570,7 @@ func validateIncomingInvite(msg sip.Message) (Message, []byte, error) {
 	if err != nil {
 		return Message{}, nil, err
 	}
-	if !payload.Request || payload.Notify {
+	if payload.Request == payload.Notify {
 		return Message{}, nil, errors.New("invalid network initiated USSD request marker")
 	}
 	if !presence.hasText {

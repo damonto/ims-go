@@ -42,7 +42,7 @@ func (c *Call) handlePRACK(ctx context.Context, req session.Request) error {
 	prackAnsweredOffer := c.prackAnsweredOffer
 	provisionalAnswer := c.provisionalAnswer
 	state := c.state
-	media := c.media
+	localSDP := c.localSDP
 	localPort := c.localPort
 	inviteReq := c.incomingRequest
 	pending := c.pendingReliable
@@ -85,7 +85,7 @@ func (c *Call) handlePRACK(ctx context.Context, req session.Request) error {
 			c.finish(CallStateFailed, "PRACK SDP answer omitted negotiated preconditions")
 			return nil
 		}
-		negotiated, ok := chooseCodec(delayedAnswer, cfg.Codecs)
+		delayedAnswerMedia, ok = negotiateSDPAnswer(localSDP, delayedAnswer)
 		if !ok {
 			if err := c.endpoint.writeStatus(ctx, req, sipStatusNotAcceptableHere, "Not Acceptable Here"); err != nil {
 				return err
@@ -100,8 +100,6 @@ func (c *Call) handlePRACK(ctx context.Context, req session.Request) error {
 			c.finish(CallStateFailed, err.Error())
 			return nil
 		}
-		dtmf, hasDTMF := chooseTelephoneEventForClock(delayedAnswer, cfg.Codecs, negotiated.ClockRate)
-		delayedAnswerMedia = negotiatedMedia(delayedAnswer, negotiated, nonZeroDuration(delayedAnswer.PTime, media.PTime), nonZeroDuration(delayedAnswer.MaxPTime, media.MaxPTime, cfg.MaxPTime), dtmf, hasDTMF)
 		c.mu.Lock()
 		c.media = delayedAnswerMedia
 		c.remoteSDP = append([]byte(nil), body...)
@@ -204,7 +202,7 @@ func (c *Call) completeIncomingPRACK(done <-chan struct{}, followup incomingPRAC
 			return
 		}
 		c.startMediaInactivityWatch()
-		if c.preconditions || c.endpoint.cfg.WaitMediaReady != nil {
+		if c.preconditions || c.endpoint.cfg.WaitMediaReady != nil || c.endpoint.cfg.WaitMediaBearer != nil {
 			if err := c.confirmMediaResources(ctx, followup.delayedAnswerMedia); err != nil {
 				c.failIncomingMedia(ctx, followup.inviteRequest, err, c.preconditions)
 				return
@@ -227,7 +225,7 @@ func (c *Call) completeIncomingPRACK(done <-chan struct{}, followup incomingPRAC
 		preparedMedia := cloneNegotiatedMedia(c.media)
 		preparedOffer := c.remoteOffer
 		c.mu.Unlock()
-		if c.preconditions || c.endpoint.cfg.WaitMediaReady != nil {
+		if c.preconditions || c.endpoint.cfg.WaitMediaReady != nil || c.endpoint.cfg.WaitMediaBearer != nil {
 			if err := c.confirmMediaResources(ctx, preparedMedia); err != nil {
 				c.failIncomingMedia(ctx, followup.inviteRequest, err, c.preconditions)
 				return

@@ -19,12 +19,17 @@ import (
 	imsvoice "github.com/damonto/ims-go/ims/voice"
 	"github.com/damonto/ims-go/lte"
 	"github.com/damonto/ims-go/swu/tunnel"
+	"github.com/damonto/ims-go/wfcsetup"
 )
 
 type Config struct {
 	// Carriers and WFC supply application-owned discovery data.
-	Carriers          *CarrierProfiles
-	WFC               *ts43.WFCConfigs
+	Carriers *CarrierProfiles
+	WFC      *ts43.WFCConfigs
+	// OnWFCSetup receives decisions during setup and scheduled checks,
+	// including optional portals. Treat URLs, tokens and form data as private.
+	// Do not call Connect or Close from this callback.
+	OnWFCSetup        func(wfcsetup.Result)
 	Logger            *slog.Logger
 	ReconnectDelay    time.Duration
 	ReconnectMaxDelay time.Duration
@@ -63,7 +68,7 @@ type ServiceConfig struct {
 	HomeDomain            string
 	PhoneContextDomain    string
 	USSDLanguage          string
-	USSDDomain            string
+	USSDDomain            imsussd.Domain
 	UserAgent             string
 	AccessNetworkInfo     string
 	WLANNodeID            string
@@ -74,6 +79,9 @@ type ServiceConfig struct {
 	// RegistrationGroup enables RFC 5626 multiple registration. Share the
 	// same group between Clients that use the same USIM and IMS identity.
 	RegistrationGroup *registration.Group
+	// RegistrationRetryState optionally retains carrier retry deadlines when the caller
+	// replaces the client for the same subscriber and access. Nil uses per-client state.
+	RegistrationRetryState *RegistrationRetryState
 	// RegistrationID is the stable reg-id for this access flow.
 	RegistrationID uint32
 	// RegistrationPreference is both the local queue priority and Contact q
@@ -90,6 +98,7 @@ type ServiceConfig struct {
 	SIPServerPort             int
 	SIPTimers                 imssession.TransactionTimers
 	SMSDeliveryReportTimeout  time.Duration
+	SMSRetryPolicy            imssms.RetryPolicy
 	Voice                     imsvoice.Config
 
 	// AcceptIncomingSMS, if set, runs before reassembly and RP-ACK for each
@@ -110,6 +119,7 @@ func cloneConfig(c *Config) Config {
 	}
 	cloned := *c
 	cloned.Access = c.Access.clone()
+	cloned.IMS.SMSRetryPolicy = c.IMS.SMSRetryPolicy.Clone()
 	return cloned
 }
 
@@ -157,7 +167,7 @@ func (c Config) normalized(card Card) (Config, error) {
 	}
 	c.Access = accessCfg
 
-	profile, ok, err := loadIMSProfile(card, c.Carriers)
+	profile, ok, err := c.loadIMSProfile(card)
 	if err != nil {
 		return Config{}, err
 	}
@@ -285,11 +295,28 @@ func (c Config) normalizedIMS() (ServiceConfig, error) {
 			}
 		}
 	}
+	// TS 24.229 table 7.7.1 UE defaults apply on the radio access leg.
+	// Preserve per-timer settings and leave generic SIP stacks unchanged.
+	if c.usesVoLTE() || strings.HasPrefix(strings.ToLower(strings.TrimSpace(imsCfg.AccessNetworkInfo)), "ieee-802.11") || imsCfg.WLANNodeID != "" {
+		timers := &imsCfg.SIPTimers
+		if timers.T1 == 0 {
+			timers.T1 = 2 * time.Second
+		}
+		if timers.T2 == 0 {
+			timers.T2 = 16 * time.Second
+		}
+		if timers.T4 == 0 {
+			timers.T4 = 17 * time.Second
+		}
+		if timers.TD == 0 {
+			timers.TD = 128 * time.Second
+		}
+	}
 	imsCfg, err := imsCfg.Normalized()
 	if err != nil {
 		return ServiceConfig{}, err
 	}
-	if c.usesVoLTE() && imsCfg.AccessNetworkInfo == "" {
+	if c.usesVoLTE() && imsCfg.AccessNetworkInfo == "" && c.Access.VoLTE.CurrentAccessNetworkInfo == nil {
 		return ServiceConfig{}, errors.New("normalizing ims config: access network info is required for VoLTE")
 	}
 	if c.usesVoLTE() {
@@ -308,7 +335,6 @@ func (c ServiceConfig) Normalized() (ServiceConfig, error) {
 	c.HomeDomain = strings.TrimSpace(c.HomeDomain)
 	c.PhoneContextDomain = strings.TrimSpace(c.PhoneContextDomain)
 	c.USSDLanguage = strings.TrimSpace(c.USSDLanguage)
-	c.USSDDomain = strings.ToLower(strings.TrimSpace(c.USSDDomain))
 	c.UserAgent = strings.TrimSpace(c.UserAgent)
 	c.AccessNetworkInfo = strings.TrimSpace(c.AccessNetworkInfo)
 	c.WLANNodeID = strings.TrimSpace(c.WLANNodeID)
@@ -340,11 +366,7 @@ func (c ServiceConfig) Normalized() (ServiceConfig, error) {
 	if c.UseTelURIForPIDFXML {
 		c.Voice.UseTelURIForPIDFXML = true
 	}
-	if geolocationPIDFConfigured(c) && c.GeolocationCountry == "" {
-		c.GeolocationCountry = "US"
-		c.Voice.GeolocationCountry = "US"
-	}
-	if c.GeolocationCountry != "" && len(c.GeolocationCountry) != 2 {
+	if c.GeolocationCountry != "" && !pidf.ValidCountry(c.GeolocationCountry) {
 		return ServiceConfig{}, errors.New("normalizing ims config: geolocation country must be two letters")
 	}
 	timers, err := c.SIPTimers.Normalized()
@@ -366,13 +388,9 @@ func (c ServiceConfig) Normalized() (ServiceConfig, error) {
 	if c.RegisterExpires == 0 {
 		c.RegisterExpires = 600000 * time.Second
 	}
-	if c.USSDDomain == "" {
-		c.USSDDomain = string(imsussd.DomainIMS)
-	}
-	switch imsussd.Domain(c.USSDDomain) {
-	case imsussd.DomainIMS, imsussd.DomainCS, imsussd.DomainDisabled:
-	default:
-		return ServiceConfig{}, fmt.Errorf("normalizing ims config: unsupported ussd domain %q", c.USSDDomain)
+	c.USSDDomain, err = c.USSDDomain.Normalized()
+	if err != nil {
+		return ServiceConfig{}, fmt.Errorf("normalizing ims config: %w", err)
 	}
 	if c.AuthAlgorithm == "" {
 		c.AuthAlgorithm = security.AlgorithmAKAv1MD5
@@ -431,12 +449,6 @@ func (c ServiceConfig) Normalized() (ServiceConfig, error) {
 	}
 	c.Voice = voiceCfg
 	return c, nil
-}
-
-func geolocationPIDFConfigured(c ServiceConfig) bool {
-	return len(c.GeolocationPIDFRegister) > 0 ||
-		len(c.Voice.GeolocationPIDFInvite) > 0 ||
-		len(c.Voice.PIDFShortCodes) > 0
 }
 
 func defaultEPDGAddress(card Card) (string, error) {

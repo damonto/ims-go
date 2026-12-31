@@ -81,8 +81,8 @@ func (f nsdsFlow) checkActivationRecheck(ctx context.Context) (Result, error) {
 			result.RetryAfter = 0
 			return result, nil
 		}
-		if err := sleepContext(ctx, nsdsActivationRecheckInterval); err != nil {
-			return Result{}, err
+		if err := result.waitForRecheck(ctx, nsdsActivationRecheckInterval); err != nil {
+			return result, err
 		}
 	}
 }
@@ -132,10 +132,11 @@ func (f nsdsFlow) checkOnce(ctx context.Context) (Result, error) {
 	}
 
 	result := Result{
-		Scheme:  SchemeNSDS,
-		Carrier: f.profile.Carrier,
-		E911:    nsdsE911Info(status.LocationTC),
-		MSISDN:  status.MSISDN,
+		Scheme:          SchemeNSDS,
+		Carrier:         f.profile.Carrier,
+		E911:            nsdsE911Info(status.LocationTC),
+		LocationChecked: status.LocationChecked,
+		MSISDN:          status.MSISDN,
 	}
 	if !status.ServiceEntitled {
 		result.Action = ActionDenied
@@ -154,7 +155,8 @@ func (f nsdsFlow) checkOnce(ctx context.Context) (Result, error) {
 		result.Action = ActionAllowActivation
 		return result, nil
 	}
-	if !status.LocationTCOK() {
+	expired := result.E911 != nil && !result.E911.AIDExpiration.IsZero() && !result.E911.ValidAt(f.req.now())
+	if !status.LocationTCOK() || expired {
 		if f.req.Purpose == PurposeActivationRecheck {
 			result.Action = ActionWait
 			result.Pending = true
@@ -170,8 +172,6 @@ func (f nsdsFlow) checkOnce(ctx context.Context) (Result, error) {
 		}
 		f.req.logger().Warn("wfc nsds setup requires user action",
 			"carrier", f.profile.Carrier,
-			"url", status.LocationTC.ServerURL,
-			"data", status.LocationTC.ServerData,
 			"title", f.profile.Title,
 			"client", f.profile.ClientName,
 		)
@@ -544,7 +544,7 @@ func (c nsdsClient) post(ctx context.Context, payload []nsdsRequest) (nsdsRespon
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.serverURL, &raw)
 	if err != nil {
-		return nil, fmt.Errorf("building nsds request: %w", err)
+		return nil, fmt.Errorf("building nsds request: %w", redactRequestURL(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Content-Encoding", "gzip")
@@ -560,11 +560,11 @@ func (c nsdsClient) post(ctx context.Context, payload []nsdsRequest) (nsdsRespon
 
 	resp, err := setupHTTPClient(c.httpClient).Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("posting nsds request: %w", err)
+		return nil, fmt.Errorf("posting nsds request: %w", redactRequestURL(err))
 	}
 	defer logCloseError(c.logger, "closing nsds response body failed", resp.Body)
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, fmt.Errorf("posting nsds request: status %s", resp.Status)
+		return nil, fmt.Errorf("posting nsds request: http %d", resp.StatusCode)
 	}
 
 	body, bodyCloser, err := nsdsResponseBody(resp)
@@ -574,8 +574,12 @@ func (c nsdsClient) post(ctx context.Context, payload []nsdsRequest) (nsdsRespon
 	if bodyCloser != nil {
 		defer logCloseError(c.logger, "closing nsds response decompressor failed", bodyCloser)
 	}
+	data, err := readSetupResponse(body)
+	if err != nil {
+		return nil, fmt.Errorf("reading nsds response: %w", err)
+	}
 	var responses nsdsResponses
-	if err := json.NewDecoder(body).Decode(&responses); err != nil {
+	if err := json.Unmarshal(data, &responses); err != nil {
 		return nil, fmt.Errorf("decoding nsds response: %w", err)
 	}
 	return responses, nil

@@ -55,3 +55,19 @@ func TestBuildProducesValidXML(t *testing.T) {
 		})
 	}
 }
+
+func TestLocationPolicy(t *testing.T) {
+	if got := Build("sip:a@example.test", ""); len(got) != 0 {
+		t.Fatalf("unexpected location %s", got)
+	}
+	for _, tc := range []struct {
+		kind            int
+		cell, emergency bool
+	}{{1, false, false}, {2, false, true}, {3, true, false}, {4, true, true}} {
+		for typ := 1; typ <= 4; typ++ {
+			if Enabled([]int{typ}, tc.cell, tc.emergency) != (tc.kind == typ) {
+				t.Errorf("type %d, access %+v", typ, tc)
+			}
+		}
+	}
+}

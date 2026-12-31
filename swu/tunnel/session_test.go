@@ -53,11 +53,12 @@ type fakePacketConn struct {
 	readResults []readResult
 	readIndex   int
 
-	writeErr     error
-	writeBlock   <-chan struct{}
-	writeStarted chan struct{}
-	writeOnce    sync.Once
-	writes       [][]byte
+	writeErr      error
+	writeBlock    <-chan struct{}
+	writeStarted  chan struct{}
+	writeOnce     sync.Once
+	writes        [][]byte
+	lastWriteAddr net.Addr
 
 	closed bool
 }
@@ -80,7 +81,7 @@ func (c *fakePacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	return len(result.data), result.addr, nil
 }
 
-func (c *fakePacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+func (c *fakePacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	c.writeOnce.Do(func() {
 		if c.writeStarted != nil {
 			close(c.writeStarted)
@@ -98,6 +99,7 @@ func (c *fakePacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 		return 0, c.writeErr
 	}
 	c.writes = append(c.writes, append([]byte(nil), p...))
+	c.lastWriteAddr = addr
 	return len(p), nil
 }
 

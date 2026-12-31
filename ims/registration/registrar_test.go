@@ -1090,6 +1090,14 @@ func TestBuildRegisterIncludesGeolocationPIDFWhenConfigured(t *testing.T) {
 		cfg  Config
 	}{
 		{
+			name: "non emergency cellular register",
+			cfg: Config{
+				CellularAccess:          true,
+				GeolocationPIDFRegister: []int{pidf.GeolocationPIDFNonEmergencyCell},
+				GeolocationCountry:      "US",
+			},
+		},
+		{
 			name: "non emergency wifi register",
 			cfg: Config{
 				GeolocationPIDFRegister: []int{pidf.GeolocationPIDFNonEmergencyWiFi},
@@ -2937,7 +2945,7 @@ func TestRegisterStoresAssociatedURIsAndExpires(t *testing.T) {
 			},
 		},
 		{
-			name: "does not match unrelated userinfo",
+			name: "uses top level expires for own contact without lifetime",
 			headersFor: func(req sip.Message) []sip.Header {
 				uri, params := sip.AddressURIAndParams(req.Header("Contact"))
 				at := strings.IndexByte(uri, '@')
@@ -2947,6 +2955,7 @@ func TestRegisterStoresAssociatedURIsAndExpires(t *testing.T) {
 				contact := "sip:another-user" + uri[at:] + params
 				return []sip.Header{
 					{Name: "Contact", Value: contact + `;expires=1800`},
+					{Name: "Contact", Value: req.Header("Contact")},
 					{Name: "Expires", Value: "600"},
 				}
 			},
@@ -7127,5 +7136,27 @@ func TestCloseSecureResourcesWithRetiredUnprotectedTransport(t *testing.T) {
 				t.Fatalf("live reset closed secure transport")
 			}
 		})
+	}
+}
+
+func TestRegisterFollowsCurrentCell(t *testing.T) {
+	const fdd = "3GPP-E-UTRAN-FDD;utran-cell-id-3gpp=0010112341234567"
+	const tdd = "3GPP-E-UTRAN-TDD;utran-cell-id-3gpp=0010112341234568"
+	cell := fdd
+	svc := newTestService(t, Config{
+		AccessNetworkInfo:        fdd,
+		CurrentAccessNetworkInfo: func() string { return cell },
+		CellularAccess:           true, GeolocationCountry: "GB",
+		GeolocationPIDFRegister: []int{pidf.GeolocationPIDFNonEmergencyWiFi},
+	}, newUDPTransport(5062, 5060), stubCard{})
+	for _, next := range []string{fdd, tdd, ""} {
+		cell = next
+		msg := svc.buildRegister(nil, nil)
+		if got := msg.Header("P-Access-Network-Info"); got != next {
+			t.Fatalf("PANI = %q, want %q", got, next)
+		}
+		if msg.Header("Geolocation") != "" || len(msg.Body) != 0 {
+			t.Fatal("cellular REGISTER sent WiFi PIDF")
+		}
 	}
 }

@@ -831,6 +831,22 @@ func TestDialIncludesGeolocationPIDFWhenConfigured(t *testing.T) {
 		wantRequestURI      string
 	}{
 		{
+			name: "cellular call ignores WiFi policy",
+			cfg:  Config{CellularAccess: true, GeolocationPIDFInvite: []int{GeolocationPIDFNonEmergencyWiFi}, GeolocationCountry: "US"},
+			req:  DialRequest{To: "+12025550120"},
+		},
+		{
+			name:     "cellular emergency uses cellular policy",
+			cfg:      Config{CellularAccess: true, GeolocationPIDFInvite: []int{GeolocationPIDFEmergencyCell}, GeolocationCountry: "US"},
+			req:      DialRequest{To: "911", Emergency: true},
+			wantPIDF: true, wantCurrentLocation: true, wantRequestURI: emergencyServiceURNSOS,
+		},
+		{
+			name: "unknown country omits PIDF",
+			cfg:  Config{GeolocationPIDFInvite: []int{GeolocationPIDFNonEmergencyWiFi}},
+			req:  DialRequest{To: "+12025550120"},
+		},
+		{
 			name: "non emergency wifi setting adds pidf",
 			cfg: Config{
 				GeolocationPIDFInvite: []int{GeolocationPIDFNonEmergencyWiFi},
@@ -1502,6 +1518,13 @@ func TestDialHandlesRetransmittedInvite2xx(t *testing.T) {
 			transport.queue(ok200)
 			if !waitForCallTest(func() bool { return transport.countMethod("ACK") == 2 }) {
 				t.Fatalf("ACK count after retransmitted 2xx = %d, want 2", transport.countMethod("ACK"))
+			}
+			call.finish(CallStateEnded, "")
+			if handled, err := svc.HandleResponse(t.Context(), ok200); !handled || err != nil {
+				t.Fatalf("after call removal: handled %t, error %v", handled, err)
+			}
+			if acks := transport.messagesByMethod("ACK"); len(acks) != 3 || acks[2].Header("Via") != acks[0].Header("Via") {
+				t.Fatal("expected original ACK after call removal")
 			}
 		})
 	}
@@ -2512,12 +2535,26 @@ func TestDialDoesNotUseTerminatedEarlyDialogAnswer(t *testing.T) {
 					transport.queue(callStatus(msg, 200, "OK"))
 					transport.queue(earlyDialogTerminated(invite, "early-tag"))
 					transport.queue(callOKWithoutSDP(invite, "voicemail-tag"))
+				case "BYE":
+					if transport.countMethod("ACK") != 1 {
+						t.Error("expected ACK before BYE")
+					}
+					transport.queue(callStatus(msg, 200, "OK"))
 				}
 			}
 
 			_, err = svc.Dial(t.Context(), DialRequest{To: "sip:remote@example.com"})
 			if err == nil || !strings.Contains(err.Error(), "missing answer sdp") {
 				t.Fatalf("Dial() error = %v, want missing answer sdp", err)
+			}
+			if transport.countMethod("ACK") != 1 || transport.countMethod("BYE") != 1 {
+				t.Fatal("expected one ACK and one BYE for unusable 2xx")
+			}
+			if handled, err := svc.HandleResponse(t.Context(), callOKWithoutSDP(invite, "voicemail-tag")); err != nil || !handled {
+				t.Fatalf("retransmission handled %t, error %v", handled, err)
+			}
+			if transport.countMethod("ACK") != 2 || transport.countMethod("BYE") != 1 {
+				t.Fatal("must ACK retransmitted 2xx without another BYE")
 			}
 			if !waitForCallEvent(events, CallStateDialing, "early dialog terminated", time.Second) {
 				t.Fatal("early dialog terminated event was not observed")
@@ -2754,11 +2791,64 @@ func TestHangupAcceptsBYETerminationResponses(t *testing.T) {
 	}
 }
 
+func TestDialogSamplesCellOutsideCallLock(t *testing.T) {
+	sess, err := session.Open(session.Config{}, newVoiceStubTransport())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeStackAfterTest(t, sess)
+	var call *Call
+	cell := "3GPP-E-UTRAN-FDD;utran-cell-id-3gpp=0010112341234567"
+	reg, err := newTestRegistrar(registration.Config{
+		Logger:          testLogger(),
+		PrivateIdentity: "001010123456789@ims.example",
+		PublicIdentity:  "sip:001010123456789@ims.example",
+		HomeDomain:      "ims.example",
+		CurrentAccessNetworkInfo: func() string {
+			if call != nil {
+				if !call.mu.TryLock() {
+					t.Fatal("serving-cell callback invoked under call lock")
+				}
+				call.mu.Unlock()
+			}
+			return cell
+		},
+	}, sess, voiceStubCard{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := New(Config{Logger: testLogger()}, sess, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeEndpointAfterTest(t, svc)
+	req := DialRequest{To: "sip:remote@example.com"}
+	start, err := svc.newOutgoingInvite(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call = svc.newOutgoingCall(req, start)
+	if got := start.invite.Header("P-Access-Network-Info"); got != cell {
+		t.Fatalf("INVITE cell = %q", got)
+	}
+	cell = "3GPP-E-UTRAN-TDD;utran-cell-id-3gpp=0010112341234568"
+	call.acceptInviteDialog(callOK(start.invite))
+	if got := call.inviteACK.Header("P-Access-Network-Info"); got != cell {
+		t.Fatalf("ACK cell = %q", got)
+	}
+	cell = ""
+	if got := call.buildBYE(reasonUserTriggered).Header("P-Access-Network-Info"); got != "" {
+		t.Fatalf("BYE retained stale cell %q", got)
+	}
+}
+
 func TestDialReleasesForkedInvite2xx(t *testing.T) {
 	tests := []struct {
-		name string
+		name      string
+		immediate bool
 	}{
 		{name: "different final dialog is acked then released"},
+		{name: "back-to-back success responses", immediate: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2808,6 +2898,9 @@ func TestDialReleasesForkedInvite2xx(t *testing.T) {
 					forkedOK.Headers = sip.UpsertHeader(forkedOK.Headers, "To", sip.WithTag(msg.Header("To"), "", "forked-tag"))
 					forkedOK.Headers = sip.UpsertHeader(forkedOK.Headers, "Contact", "<sip:forked@192.0.2.11:5060>")
 					transport.queue(firstOK)
+					if tt.immediate {
+						transport.queue(forkedOK)
+					}
 				case "BYE":
 					transport.queue(callStatus(msg, 200, "OK"))
 				}
@@ -2816,7 +2909,9 @@ func TestDialReleasesForkedInvite2xx(t *testing.T) {
 			if _, err := svc.Dial(t.Context(), DialRequest{To: "sip:remote@example.com"}); err != nil {
 				t.Fatalf("Dial() error = %v", err)
 			}
-			transport.queue(forkedOK)
+			if !tt.immediate {
+				transport.queue(forkedOK)
+			}
 
 			if !waitForCallTest(func() bool { return transport.countMethod("ACK") == 2 && transport.countMethod("BYE") == 1 }) {
 				t.Fatalf("ACK/BYE count = %d/%d, want 2/1", transport.countMethod("ACK"), transport.countMethod("BYE"))
@@ -2830,6 +2925,12 @@ func TestDialReleasesForkedInvite2xx(t *testing.T) {
 			}
 			if got := byes[0].Header("Reason"); got != reasonUserTriggered {
 				t.Fatalf("forked BYE Reason = %q, want %q", got, reasonUserTriggered)
+			}
+			if handled, err := svc.HandleResponse(t.Context(), forkedOK); !handled || err != nil {
+				t.Fatalf("fork retransmission: handled %t, error %v", handled, err)
+			}
+			if acks := transport.messagesByMethod("ACK"); len(acks) != 3 || sip.HeaderTag(acks[2].Header("To")) != "forked-tag" || transport.countMethod("BYE") != 1 {
+				t.Fatal("expected another ACK and no second BYE for the fork")
 			}
 		})
 	}
@@ -3492,11 +3593,14 @@ func TestIncomingUPDATESessionRefresh(t *testing.T) {
 	}
 }
 
-func TestIncomingUPDATESessionRefreshWithOfferAnswersSDP(t *testing.T) {
+func TestIncomingSessionRefreshWithOffer(t *testing.T) {
 	tests := []struct {
-		name string
+		name, method string
+		reject       bool
 	}{
-		{name: "normal UPDATE refresh can carry offer"},
+		{name: "normal UPDATE refresh can carry offer", method: "UPDATE"},
+		{name: "rejected UPDATE retains old flow", method: "UPDATE", reject: true},
+		{name: "rejected re-INVITE retains old flow", method: "INVITE", reject: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -3517,6 +3621,12 @@ func TestIncomingUPDATESessionRefreshWithOfferAnswersSDP(t *testing.T) {
 			svc, err := New(Config{
 				Logger:       testLogger(),
 				SessionTimer: true,
+				WaitMediaBearer: func(_ context.Context, cfg MediaConfig) (<-chan struct{}, error) {
+					if tt.reject && cfg.RemotePort == 50000 {
+						return nil, errMediaBearerUnavailable
+					}
+					return make(chan struct{}), nil
+				},
 				OpenMedia: func(ctx context.Context, cfg MediaConfig) (MediaTransport, error) {
 					media.local = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: cfg.LocalPort}
 					if err := media.ConfigureRemote(ctx, cfg); err != nil {
@@ -3552,12 +3662,18 @@ func TestIncomingUPDATESessionRefreshWithOfferAnswersSDP(t *testing.T) {
 				t.Fatalf("storeCall() error = %v", err)
 			}
 
-			update := sip.NewRequest("UPDATE", "sip:001010123456789@192.0.2.20:5062")
+			if tt.reject {
+				call.media = NegotiatedMedia{RemoteIP: net.IPv4(192, 0, 2, 1), RemotePort: 49000}
+				if err := call.openMedia(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			update := sip.NewRequest(tt.method, "sip:001010123456789@192.0.2.20:5062")
 			update.Headers.Add("Via", "SIP/2.0/TCP 192.0.2.10:5060;branch=z9hG4bKupdateoffer")
 			update.Headers.Add("From", "<sip:caller@example.com>;tag=remote-tag")
 			update.Headers.Add("To", "<sip:001010123456789@example.com>;tag=local-tag")
 			update.Headers.Add("Call-ID", "update-offer-call")
-			update.Headers.Add("CSeq", "2 UPDATE")
+			update.Headers.Add("CSeq", "2 "+tt.method)
 			update.Headers.Add("Supported", "timer")
 			update.Headers.Add("Session-Expires", "600;refresher=uac")
 			update.Headers.Add("Content-Type", "application/sdp")
@@ -3569,6 +3685,24 @@ func TestIncomingUPDATESessionRefreshWithOfferAnswersSDP(t *testing.T) {
 			}
 			if !handled {
 				t.Fatal("HandleRequest() handled = false, want true")
+			}
+			if tt.reject {
+				if len(transport.messagesByStatus(sipStatusNotAcceptableHere, tt.method)) != 1 {
+					t.Fatalf("missing 488 for %s", tt.method)
+				}
+				if got := call.Media().RemotePort; got != 49000 {
+					t.Errorf("changed call port to %d after rejection", got)
+				}
+				if got := media.RemoteAddr().(*net.UDPAddr).Port; got != 49000 {
+					t.Errorf("changed transport port to %d after rejection", got)
+				}
+				if len(call.remotePayloads) != 0 {
+					t.Error("recorded payloads from a rejected offer")
+				}
+				if err := call.WriteRTCP(t.Context(), nil); err != nil {
+					t.Errorf("old flow unavailable: %v", err)
+				}
+				return
 			}
 			responses := transport.messagesByStatus(sipStatusOK, "UPDATE")
 			if len(responses) != 1 {
@@ -5509,9 +5643,11 @@ func TestIncomingInvitePreparesMediaBeforeRinging(t *testing.T) {
 
 func TestIncomingReliableInviteAnswerWaitsForPRACKBeforeRinging(t *testing.T) {
 	tests := []struct {
-		name string
+		name       string
+		loseBearer bool
 	}{
 		{name: "183 answer is reliable and 180 waits for PRACK plus media resource"},
+		{name: "bearer lost after 200 waits for ACK before BYE", loseBearer: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -5532,9 +5668,11 @@ func TestIncomingReliableInviteAnswerWaitsForPRACKBeforeRinging(t *testing.T) {
 			releasePrepare := make(chan struct{})
 			incoming := make(chan IncomingCall, 1)
 			events := make(chan CallEvent, 8)
+			lost := make(chan struct{})
 			media := &voiceMediaTransport{}
 			svc, err := New(Config{Logger: testLogger(),
 				ReliableProvisional: true,
+				WaitMediaBearer:     func(context.Context, MediaConfig) (<-chan struct{}, error) { return lost, nil },
 				PrepareMedia: func(ctx context.Context, cfg MediaConfig) (MediaTransport, error) {
 					prepareStarted <- struct{}{}
 					select {
@@ -5574,6 +5712,8 @@ func TestIncomingReliableInviteAnswerWaitsForPRACKBeforeRinging(t *testing.T) {
 			inviteOKCh := make(chan sip.Message, 1)
 			transport.onWrite = func(msg sip.Message) {
 				switch {
+				case msg.Method() == "BYE":
+					transport.queue(callStatus(msg, 200, "OK"))
 				case msg.StatusCode() == 183 && sip.CSeqMethod(msg.Header("CSeq")) == "INVITE":
 					progressCh <- msg
 				case msg.StatusCode() == 180 && sip.CSeqMethod(msg.Header("CSeq")) == "INVITE":
@@ -5683,6 +5823,23 @@ func TestIncomingReliableInviteAnswerWaitsForPRACKBeforeRinging(t *testing.T) {
 			}
 			if remote.Port != 50000 || !remote.IP.Equal(net.IPv4(192, 0, 2, 10)) {
 				t.Fatalf("media remote = %v, want 192.0.2.10:50000", remote)
+			}
+			if tt.loseBearer {
+				close(lost)
+				// Exercise the loss handler before injecting the ACK, without a
+				// scheduling assumption about the background observer.
+				call.mu.Lock()
+				stop := call.bearerStop
+				call.mu.Unlock()
+				call.handleBearerLoss(svc.bgDone, stop)
+				if got := transport.countMethod("BYE"); got != 0 || call.State() != CallStateAnswering {
+					t.Fatalf("before ACK: BYE count %d, state %s", got, call.State())
+				}
+				transport.queue(ackWithoutSDP(invite, inviteOK))
+				if !waitForCallEvent(events, CallStateEnded, errMediaBearerUnavailable.Error(), time.Second) || transport.countMethod("BYE") != 1 {
+					t.Fatalf("after ACK: BYE count %d, state %s", transport.countMethod("BYE"), call.State())
+				}
+				return
 			}
 			transport.queue(ackWithoutSDP(invite, inviteOK))
 			if !waitForCallEvent(events, CallStateActive, "", time.Second) {
@@ -5924,7 +6081,16 @@ func TestIncomingDelayedOfferAnswersInFinalOK(t *testing.T) {
 			incoming := make(chan IncomingCall, 1)
 			events := make(chan CallEvent, 8)
 			media := &voiceMediaTransport{}
+			ready := make(chan int, 1)
 			svc, err := New(Config{Logger: testLogger(),
+				WaitMediaReady: func(_ context.Context, cfg MediaConfig) error {
+					select {
+					case ready <- cfg.RemotePort:
+					default:
+						t.Error("duplicate readiness check")
+					}
+					return nil
+				},
 				PrepareMedia: func(ctx context.Context, cfg MediaConfig) (MediaTransport, error) {
 					media.local = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: cfg.LocalPort}
 					media.onPacket = cfg.OnPacket
@@ -5989,9 +6155,20 @@ func TestIncomingDelayedOfferAnswersInFinalOK(t *testing.T) {
 				t.Fatalf("200 OK INVITE Session-Expires = %q, want empty", got)
 			}
 
+			if len(ready) != 0 {
+				t.Fatal("checked readiness before SDP answer")
+			}
 			transport.queue(delayedOfferACK(invite, inviteOK))
 			if !waitForCallEvent(events, CallStateActive, "", time.Second) {
 				t.Fatalf("call state = %s, want active after ACK", got.Call.State())
+			}
+			select {
+			case port := <-ready:
+				if port != 50000 {
+					t.Fatalf("confirmed port = %d, want 50000", port)
+				}
+			default:
+				t.Error("activated delayed offer without checking readiness")
 			}
 			remote, ok := media.RemoteAddr().(*net.UDPAddr)
 			if !ok {
@@ -6003,12 +6180,15 @@ func TestIncomingDelayedOfferAnswersInFinalOK(t *testing.T) {
 		})
 	}
 }
+
 func TestCallHoldAndResumeSendReINVITEs(t *testing.T) {
 	tests := []struct {
 		name         string
 		rtcpDisabled bool
+		reject       bool
 	}{
 		{name: "local hold and resume modify dialog media"},
+		{name: "accepted hold fails to establish bearer", reject: true},
 		{name: "resume restores disabled RTCP", rtcpDisabled: true},
 	}
 	for _, tt := range tests {
@@ -6029,6 +6209,12 @@ func TestCallHoldAndResumeSendReINVITEs(t *testing.T) {
 			}
 			media := &voiceMediaTransport{}
 			svc, err := New(Config{Logger: testLogger(),
+				WaitMediaBearer: func(_ context.Context, cfg MediaConfig) (<-chan struct{}, error) {
+					if cfg.RemotePort == 50002 {
+						return nil, errMediaBearerUnavailable
+					}
+					return make(chan struct{}), nil
+				},
 				OpenMedia: func(ctx context.Context, cfg MediaConfig) (MediaTransport, error) {
 					media.local = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: cfg.LocalPort}
 					media.onPacket = cfg.OnPacket
@@ -6056,6 +6242,9 @@ func TestCallHoldAndResumeSendReINVITEs(t *testing.T) {
 
 			initialInvite := true
 			transport.onWrite = func(msg sip.Message) {
+				if msg.Method() == "BYE" {
+					transport.queue(callOK(msg))
+				}
 				if msg.Method() == "INVITE" {
 					resp := callOK(msg)
 					if tt.rtcpDisabled && initialInvite {
@@ -6063,8 +6252,14 @@ func TestCallHoldAndResumeSendReINVITEs(t *testing.T) {
 							[]byte("m=audio 50000 RTP/AVP 104 110\r\n"),
 							[]byte("m=audio 50000 RTP/AVP 104 110\r\nb=RS:0\r\nb=RR:0\r\n"), 1)
 					}
-					initialInvite = false
+					if tt.reject && !initialInvite {
+						resp.Body = bytes.Replace(resp.Body, []byte("m=audio 50000"), []byte("m=audio 50002"), 1)
+					}
 					transport.queue(resp)
+					if !tt.reject && !initialInvite && strings.Contains(string(msg.Body), "a=sendonly") {
+						transport.queue(resp)
+					}
+					initialInvite = false
 				}
 			}
 
@@ -6075,11 +6270,23 @@ func TestCallHoldAndResumeSendReINVITEs(t *testing.T) {
 			if tt.rtcpDisabled && !call.Media().RTCPDisabled {
 				t.Fatal("negotiated RTCPDisabled = false, want true")
 			}
+			if tt.reject {
+				if err := call.Hold(t.Context()); !errors.Is(err, errMediaBearerUnavailable) {
+					t.Fatalf("Hold() error = %v, want bearer failure", err)
+				}
+				if call.State() != CallStateFailed || transport.countMethod("ACK") != 2 || transport.countMethod("BYE") != 1 {
+					t.Errorf("failed hold: state=%v ACK=%d BYE=%d", call.State(), transport.countMethod("ACK"), transport.countMethod("BYE"))
+				}
+				return
+			}
 			if err := call.Hold(t.Context()); err != nil {
 				t.Fatalf("Hold() error = %v", err)
 			}
 			if got := call.HoldState(); got != CallHoldLocal {
 				t.Fatalf("hold state after Hold = %s, want %s", got, CallHoldLocal)
+			}
+			if !waitForCallTest(func() bool { return transport.countMethod("ACK") == 3 }) {
+				t.Fatalf("ACK count after consecutive hold responses = %d, want 3", transport.countMethod("ACK"))
 			}
 			if err := call.Resume(t.Context()); err != nil {
 				t.Fatalf("Resume() error = %v", err)
@@ -6108,8 +6315,20 @@ func TestCallHoldAndResumeSendReINVITEs(t *testing.T) {
 					}
 				}
 			}
-			if got := transport.countMethod("ACK"); got != 3 {
-				t.Fatalf("ACK count = %d, want initial plus hold plus resume", got)
+			if got := transport.countMethod("ACK"); got != 4 {
+				t.Fatalf("ACK count = %d, want initial plus two hold responses plus resume", got)
+			}
+			if handled, err := svc.HandleResponse(t.Context(), callOK(invites[1])); !handled || err != nil {
+				t.Fatalf("hold retransmission: handled %t, error %v", handled, err)
+			}
+			acks := transport.messagesByMethod("ACK")
+			if len(acks) != 5 {
+				t.Fatalf("got %d ACKs, want 5", len(acks))
+			}
+			for _, ack := range []sip.Message{acks[2], acks[4]} {
+				if ack.Header("Via") != acks[1].Header("Via") || ack.Header("CSeq") != acks[1].Header("CSeq") {
+					t.Fatal("expected original hold ACK for every retransmission")
+				}
 			}
 		})
 	}
@@ -6988,6 +7207,29 @@ func TestConfirmMediaResourcesRejectsStaleCompletion(t *testing.T) {
 	}
 }
 
+func TestRejectedRemoteOfferKeepsFixedTransport(t *testing.T) {
+	old := &voiceFixedMediaTransport{}
+	unavailable := errors.New("replacement unavailable")
+	call := &Call{
+		endpoint: &Endpoint{cfg: Config{
+			OpenMedia: func(context.Context, MediaConfig) (MediaTransport, error) {
+				return nil, unavailable
+			},
+		}},
+		transport: old,
+		media:     NegotiatedMedia{RemoteIP: net.IPv4(192, 0, 2, 10), RemotePort: 50000},
+	}
+	call.mediaResource = newMediaResourceKey(call.localPort, call.media)
+	next := call.media
+	next.RemotePort += 2
+	if err := call.applyRemoteMedia(t.Context(), nil, next); !errors.Is(err, unavailable) {
+		t.Fatalf("applyRemoteMedia() error = %v, want replacement failure", err)
+	}
+	if old.closed || call.transport != old || call.Media().RemotePort != 50000 {
+		t.Fatal("rejection discarded the active media flow")
+	}
+}
+
 func TestOpenMediaReplacementClearsLocalQoS(t *testing.T) {
 	old := &voiceFixedMediaTransport{}
 	call := &Call{
@@ -7091,13 +7333,15 @@ func TestConfirmedQoSStatusMatchesMediaResource(t *testing.T) {
 	}
 }
 
-func TestDialEndsAfterRTCPBye(t *testing.T) {
+func TestDialEndsAfterMediaLoss(t *testing.T) {
 	tests := []struct {
 		name      string
 		byeStatus int
 		byeReason string
 		wantError bool
+		bearer    bool
 	}{
+		{name: "dedicated bearer lost", byeStatus: 200, byeReason: "OK", bearer: true},
 		{name: "rtcp bye releases dialog", byeStatus: 200, byeReason: "OK"},
 		{name: "rtcp bye accepts missing dialog response", byeStatus: 481, byeReason: "Call/Transaction Does Not Exist"},
 		{name: "rtcp bye accepts request timeout response", byeStatus: 408, byeReason: "Request Timeout"},
@@ -7123,7 +7367,13 @@ func TestDialEndsAfterRTCPBye(t *testing.T) {
 			events := make(chan CallEvent, 16)
 			errCh := make(chan error, 1)
 			media := &voiceMediaTransport{local: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 40000}}
+			lost := make(chan struct{})
+			var wait func(context.Context, MediaConfig) (<-chan struct{}, error)
+			if tt.bearer {
+				wait = func(context.Context, MediaConfig) (<-chan struct{}, error) { return lost, nil }
+			}
 			svc, err := New(Config{Logger: testLogger(),
+				WaitMediaBearer:       wait,
 				RTPInactivityTimeout:  Duration(time.Second),
 				RTCPInactivityTimeout: Duration(time.Second),
 				OpenMedia: func(ctx context.Context, cfg MediaConfig) (MediaTransport, error) {
@@ -7168,17 +7418,23 @@ func TestDialEndsAfterRTCPBye(t *testing.T) {
 				t.Fatalf("Dial() error = %v", err)
 			}
 
-			media.notify(MediaPacket{RTCP: true, RTCPBye: true})
-			if !waitForCallEvent(events, CallStateEnded, "rtcp bye", time.Second) {
-				t.Fatalf("call state = %s, want %s after RTCP BYE", call.State(), CallStateEnded)
+			cause := "rtcp bye"
+			if tt.bearer {
+				cause = "media bearer lost"
+				close(lost)
+			} else {
+				media.notify(MediaPacket{RTCP: true, RTCPBye: true})
+			}
+			if !waitForCallEvent(events, CallStateEnded, cause, time.Second) {
+				t.Fatalf("call state = %s, want %s after media loss", call.State(), CallStateEnded)
 			}
 			select {
 			case closed := <-mediaClosedBeforeBYE:
 				if !closed {
-					t.Fatal("media transport was open while sending RTCP BYE release")
+					t.Fatal("media transport was open while sending BYE")
 				}
 			default:
-				t.Fatal("BYE was not sent after RTCP BYE")
+				t.Fatal("BYE was not sent after media loss")
 			}
 			byes := transport.messagesByMethod("BYE")
 			if len(byes) != 1 {

@@ -112,6 +112,7 @@ type Session struct {
 	routeSet         []string
 	inviteSeq        int64
 	localCSeq        int64
+	infoCSeq         int64
 	language         string
 	networkInitiated bool
 	responseKind     dialogKind
@@ -180,7 +181,6 @@ type multipartBodyPart struct {
 type queuedRequest struct {
 	msg     sip.Message
 	action  sessionAction
-	final   bool
 	timeout time.Duration
 }
 
@@ -189,12 +189,15 @@ type sessionAction uint8
 const (
 	sessionActionReplyUSSD sessionAction = iota
 	sessionActionEndUSSD
+	sessionActionConfirmUSSD
 )
 
 func (a sessionAction) String() string {
 	switch a {
 	case sessionActionReplyUSSD:
 		return "replying USSD"
+	case sessionActionConfirmUSSD:
+		return "confirming USSD notification"
 	case sessionActionEndUSSD:
 		return "ending USSD"
 	default:

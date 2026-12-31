@@ -54,6 +54,7 @@ func (s *Endpoint) Close() error {
 		return nil
 	}
 	s.closed = true
+	s.inviteACKs = nil
 	attachment := s.attachment
 	s.attachment = nil
 	calls := make([]*Call, 0, len(s.calls))
@@ -78,6 +79,8 @@ func (s *Endpoint) Close() error {
 
 func (s *Endpoint) HandleRequest(ctx context.Context, req session.Request) (bool, error) {
 	switch strings.ToUpper(req.Message.Method()) {
+	case "OPTIONS":
+		return s.handleOptions(ctx, req)
 	case "INVITE":
 		if sip.HeaderTag(req.Message.Header("To")) != "" {
 			call := s.lookupCallForMessage(req.Message)
@@ -114,6 +117,11 @@ func (s *Endpoint) HandleRequest(ctx context.Context, req session.Request) (bool
 func (s *Endpoint) HandleResponse(ctx context.Context, msg sip.Message) (bool, error) {
 	if !strings.EqualFold(sip.CSeqMethod(msg.Header("CSeq")), "INVITE") {
 		return false, nil
+	}
+	if msg.StatusCode() >= sipStatusOK && msg.StatusCode() < sipStatusMultipleChoices {
+		if ack, ok := s.cachedInviteACK(msg); ok {
+			return true, s.sess.Send(ctx, ack)
+		}
 	}
 	call := s.lookupCall(strings.TrimSpace(msg.Header("Call-ID")))
 	if call == nil {

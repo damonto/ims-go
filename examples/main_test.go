@@ -8,6 +8,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net"
 	"strings"
 	"testing"
@@ -83,15 +85,19 @@ func TestTCPAPDUTransmitterTransmit(t *testing.T) {
 	req := []byte{0x00, 0xA4, 0x04, 0x04, 0x07, 0xA0, 0x00, 0x00, 0x00, 0x87, 0x10, 0x02}
 	resp := []byte{0x61, 0x0F}
 	client, server := net.Pipe()
+	serverErr := make(chan error, 1)
 	t.Cleanup(func() {
-		if err := client.Close(); err != nil {
-			t.Errorf("client.Close() error = %v", err)
+		// Keep both ends open until Transmit has cleared its deadline.
+		if err := errors.Join(client.Close(), server.Close()); err != nil {
+			t.Errorf("closing test pipe: %v", err)
+		}
+		if err := <-serverErr; err != nil {
+			t.Errorf("server error = %v", err)
 		}
 	})
 
-	serverErr := make(chan error, 1)
 	go func() {
-		err := func() error {
+		serverErr <- func() error {
 			got, err := readTCPAPDUFrame(server)
 			if err != nil {
 				return err
@@ -101,7 +107,6 @@ func TestTCPAPDUTransmitterTransmit(t *testing.T) {
 			}
 			return writeTCPAPDUFrame(server, resp)
 		}()
-		serverErr <- errors.Join(err, server.Close())
 	}()
 
 	tx := &tcpAPDUTransmitter{
@@ -118,8 +123,22 @@ func TestTCPAPDUTransmitterTransmit(t *testing.T) {
 	if !bytes.Equal(got, resp) {
 		t.Fatalf("Transmit() = %X, want %X", got, resp)
 	}
-	if err := <-serverErr; err != nil {
-		t.Fatalf("server error = %v", err)
+}
+
+func TestTCPAPDUErrorOmitsRequest(t *testing.T) {
+	client, server := net.Pipe()
+	tx := &tcpAPDUTransmitter{conn: client, timeout: time.Second}
+	done := make(chan error, 1)
+	go func() {
+		_, err := readTCPAPDUFrame(server)
+		done <- errors.Join(err, server.Close())
+	}()
+	_, err := tx.Transmit(t.Context(), []byte{0xde, 0xad, 0xbe, 0xef})
+	if closeErr := errors.Join(tx.Close(), <-done); closeErr != nil {
+		t.Error(closeErr)
+	}
+	if !errors.Is(err, io.EOF) || strings.Contains(strings.ToUpper(err.Error()), "DEADBEEF") {
+		t.Fatal("unexpected error or exposed APDU")
 	}
 }
 
@@ -367,6 +386,10 @@ func TestParseWFCServiceFlowCallback(t *testing.T) {
 }
 
 func TestServeTCPAPDUConnForwardsAPDU(t *testing.T) {
+	var logs strings.Builder
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
 	req := []byte{0x00, 0xA4, 0x00, 0x04, 0x02, 0x3F, 0x00}
 	resp := []byte{0x90, 0x00}
 	client, server := net.Pipe()
@@ -398,6 +421,11 @@ func TestServeTCPAPDUConnForwardsAPDU(t *testing.T) {
 	}
 	if err := <-serverErr; err != nil {
 		t.Fatalf("serveTCPAPDUConn() error = %v", err)
+	}
+	for _, data := range [][]byte{req, resp} {
+		if !strings.Contains(logs.String(), fmt.Sprintf("apdu=%X", data)) {
+			t.Errorf("missing APDU debug trace for %X", data)
+		}
 	}
 }
 

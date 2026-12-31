@@ -11,7 +11,7 @@ import (
 	imsussd "github.com/damonto/ims-go/ims/ussd"
 )
 
-const ussdResultBufferSize = 16
+const maxPendingUSSDResults = 16
 const ussdCleanupTimeout = 3 * time.Second
 
 var (
@@ -44,18 +44,15 @@ type USSDSession struct {
 	mu      sync.Mutex
 	low     *imsussd.Session
 	results chan USSDResult
-	started bool
 	closed  bool
 	busy    bool
-
-	watchOnce sync.Once
 }
 
 func (s *USSDClient) Start() (*USSDSession, error) {
 	if _, err := s.client.currentUSSDClient(); err != nil {
 		return nil, fmt.Errorf("starting USSD: %w", err)
 	}
-	return newSession(s.client), nil
+	return newUSSDSession(s.client), nil
 }
 
 func (s *USSDSession) Send(ctx context.Context, code string) (USSDResult, error) {
@@ -69,14 +66,15 @@ func (s *USSDSession) Send(ctx context.Context, code string) (USSDResult, error)
 		return USSDResult{}, fmt.Errorf("sending USSD: %w", err)
 	}
 
-	s.client.logger.Info("sending USSD", "code", code)
+	s.client.logger.Info("sending USSD")
 	low, err := service.Start(ctx, code)
 	if err != nil {
 		return USSDResult{}, err
 	}
-	if err := s.attachLowSession(low, false); err != nil {
-		return USSDResult{}, fmt.Errorf("sending USSD: %w", err)
-	}
+	s.mu.Lock()
+	s.low = low
+	s.mu.Unlock()
+	go s.watchLowEvents(low.Events())
 
 	result, err := s.awaitResult(ctx)
 	if err != nil {
@@ -94,7 +92,48 @@ func (s *USSDSession) cleanupLowSession(ctx context.Context, low *imsussd.Sessio
 		s.client.logger.Debug("cleaning up USSD session", "err", err)
 	}
 	low.CloseLocal()
-	s.markClosed(low)
+	s.markClosed()
+}
+
+// Receive waits for the next message or session termination without sending
+// input. Use it after an automatically acknowledged notification. Canceling
+// the wait leaves the session open. Only one operation may run at a time.
+func (s *USSDSession) Receive(ctx context.Context) (USSDResult, error) {
+	s.mu.Lock()
+	if s.busy {
+		s.mu.Unlock()
+		return USSDResult{}, ErrUSSDInProgress
+	}
+	if s.low == nil {
+		closed := s.closed
+		s.mu.Unlock()
+		if closed {
+			return USSDResult{}, ErrUSSDClosed
+		}
+		return USSDResult{}, ErrUSSDNotStarted
+	}
+	s.busy = true
+	s.mu.Unlock()
+	defer s.finishOperation()
+	return s.awaitResult(ctx)
+}
+
+// Results delivers subsequent messages and closes when the session ends.
+// A slow consumer may miss intermediate messages. The buffer reserves room
+// for the final result. Closing before Send also closes this channel.
+// Use a single consumer. Reading Results consumes the same messages as Receive
+// and Reply. Use Respond to send user input when consuming this stream.
+func (s *USSDSession) Results() <-chan USSDResult { return s.results }
+
+// Respond sends input without consuming the next message. The Results consumer
+// receives the carrier's response. Concurrent send operations are rejected.
+func (s *USSDSession) Respond(ctx context.Context, text string) error {
+	low, err := s.beginActive()
+	if err != nil {
+		return fmt.Errorf("replying USSD: %w", err)
+	}
+	defer s.finishOperation()
+	return low.Reply(ctx, text)
 }
 
 func (s *USSDSession) Reply(ctx context.Context, text string) (USSDResult, error) {
@@ -117,26 +156,24 @@ func (s *USSDSession) Reply(ctx context.Context, text string) (USSDResult, error
 }
 
 func (s *USSDSession) Close(ctx context.Context) (USSDResult, error) {
-	low, started, err := s.beginClose()
+	low, err := s.beginClose()
 	if err != nil {
 		return USSDResult{}, fmt.Errorf("closing USSD: %w", err)
 	}
 	defer s.finishOperation()
 
-	receivedAt := time.Now()
-	if !started {
-		s.markClosed(nil)
-		s.client.logger.Info("USSD closed")
-		return USSDResult{Closed: true, ReceivedAt: receivedAt}, nil
+	if low != nil {
+		if err := low.End(ctx, ""); err != nil {
+			return USSDResult{}, err
+		}
 	}
-
-	if err := low.End(ctx, ""); err != nil {
-		return USSDResult{}, err
+	s.markClosed()
+	if low == nil {
+		// An unsent session has no event reader to close Results.
+		close(s.results)
 	}
-
-	s.markClosed(low)
 	s.client.logger.Info("USSD closed")
-	return USSDResult{Closed: true, ReceivedAt: receivedAt}, nil
+	return USSDResult{Closed: true, ReceivedAt: time.Now()}, nil
 }
 
 func (c *Client) currentUSSDClient() (*imsussd.Endpoint, error) {
@@ -144,11 +181,13 @@ func (c *Client) currentUSSDClient() (*imsussd.Endpoint, error) {
 }
 
 func (c *Client) handleUSSD(low *imsussd.Session, msg imsussd.Message) {
-	wrapper, err := c.bindUSSDSession(low, true)
-	if err != nil {
-		c.logger.Warn("binding ussd session", "err", err)
-		return
-	}
+	// The endpoint enqueues the INVITE message before this callback and
+	// handles retransmissions itself. IncomingUSSD carries that first message.
+	events := low.Events()
+	<-events
+	wrapper := newUSSDSession(c)
+	wrapper.low = low
+	go wrapper.watchLowEvents(events)
 
 	c.emitIncomingUSSD(IncomingUSSD{
 		Session:    wrapper,
@@ -157,111 +196,39 @@ func (c *Client) handleUSSD(low *imsussd.Session, msg imsussd.Message) {
 	})
 }
 
-func newSession(client *Client) *USSDSession {
+func newUSSDSession(client *Client) *USSDSession {
 	return &USSDSession{
 		client:  client,
-		results: make(chan USSDResult, ussdResultBufferSize),
+		results: make(chan USSDResult, maxPendingUSSDResults+1),
 	}
 }
 
-func (c *Client) bindUSSDSession(low *imsussd.Session, skipFirst bool) (*USSDSession, error) {
-	var session *USSDSession
-	c.withStateLock(func(*clientState) {
-		session = c.ussdSessions[low]
-		if session == nil {
-			session = newSession(c)
-			c.ussdSessions[low] = session
-		}
-	})
-
-	if err := session.attachLowSession(low, skipFirst); err != nil {
-		return nil, err
-	}
-	return session, nil
-}
-
-func (c *Client) forgetUSSDSession(low *imsussd.Session) {
-	if low == nil {
-		return
-	}
-	c.withStateLock(func(*clientState) {
-		delete(c.ussdSessions, low)
-	})
-}
-
-func (c *Client) clearUSSDSessionBindings() {
-	c.withStateLock(func(*clientState) {
-		c.ussdSessions = make(map[*imsussd.Session]*USSDSession)
-	})
-}
-
-func (s *USSDSession) attachLowSession(low *imsussd.Session, skipFirst bool) error {
-	s.mu.Lock()
-	switch {
-	case s.closed:
-		s.mu.Unlock()
-		return ErrUSSDClosed
-	case s.low != nil && s.low != low:
-		s.mu.Unlock()
-		return ErrUSSDAlreadyStarted
-	case s.low == low:
-		s.started = true
-		s.mu.Unlock()
-		return nil
-	default:
-		s.low = low
-		s.started = true
-		s.mu.Unlock()
-	}
-
-	s.watchOnce.Do(func() {
-		go s.watchLowEvents(low, skipFirst)
-	})
-	return nil
-}
-
-func (s *USSDSession) watchLowEvents(low *imsussd.Session, skipFirst bool) {
-	events := low.Events()
-	if events == nil {
-		return
-	}
-	if skipFirst {
-		_, ok := <-events
-		if !ok {
-			s.enqueueCloseOnly()
+// The attached dialog closes events on teardown. Only this reader sends
+// results, so it can leave the last slot available even for a stalled caller.
+func (s *USSDSession) watchLowEvents(events <-chan imsussd.Message) {
+	defer close(s.results)
+	for msg := range events {
+		if msg.Final {
+			s.markClosed()
+			s.results <- ussdResultFromMessage(msg)
 			return
 		}
-	}
-
-	for msg := range events {
-		result := ussdResultFromMessage(msg)
-		if result.Closed {
-			s.markClosed(low)
+		if len(s.results) < maxPendingUSSDResults {
+			s.results <- ussdResultFromMessage(msg)
+		} else {
+			s.client.logger.Debug("dropping USSD result")
 		}
-		s.enqueueResult(result)
 	}
-
-	s.enqueueCloseOnly()
-}
-
-func (s *USSDSession) enqueueResult(result USSDResult) {
-	select {
-	case s.results <- result:
-	default:
-		s.client.logger.Debug("dropping ussd result", "text", result.Message.Text, "closed", result.Closed)
-	}
-}
-
-func (s *USSDSession) enqueueCloseOnly() {
-	if !s.markClosed(s.currentLow()) {
-		return
-	}
-	s.enqueueResult(USSDResult{Closed: true, ReceivedAt: time.Now()})
+	s.markClosed()
+	s.results <- USSDResult{Closed: true, ReceivedAt: time.Now()}
 }
 
 func (s *USSDSession) awaitResult(ctx context.Context) (USSDResult, error) {
 	select {
-	case result := <-s.results:
+	case result, ok := <-s.results:
+		if !ok {
+			return USSDResult{}, ErrUSSDClosed
+		}
 		return result, nil
 	case <-ctx.Done():
 		return USSDResult{}, ctx.Err()
@@ -278,7 +245,7 @@ func (s *USSDSession) beginSend() error {
 	if s.closed {
 		return ErrUSSDClosed
 	}
-	if s.started || s.low != nil {
+	if s.low != nil {
 		return ErrUSSDAlreadyStarted
 	}
 
@@ -304,19 +271,19 @@ func (s *USSDSession) beginActive() (*imsussd.Session, error) {
 	return s.low, nil
 }
 
-func (s *USSDSession) beginClose() (*imsussd.Session, bool, error) {
+func (s *USSDSession) beginClose() (*imsussd.Session, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if s.busy {
-		return nil, false, ErrUSSDInProgress
+		return nil, ErrUSSDInProgress
 	}
 	if s.closed {
-		return nil, false, ErrUSSDClosed
+		return nil, ErrUSSDClosed
 	}
 
 	s.busy = true
-	return s.low, s.low != nil, nil
+	return s.low, nil
 }
 
 func (s *USSDSession) finishOperation() {
@@ -325,27 +292,10 @@ func (s *USSDSession) finishOperation() {
 	s.mu.Unlock()
 }
 
-func (s *USSDSession) markClosed(low *imsussd.Session) bool {
+func (s *USSDSession) markClosed() {
 	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return false
-	}
 	s.closed = true
-	current := s.low
 	s.mu.Unlock()
-
-	if low == nil {
-		low = current
-	}
-	s.client.forgetUSSDSession(low)
-	return true
-}
-
-func (s *USSDSession) currentLow() *imsussd.Session {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.low
 }
 
 func ussdResultFromMessage(msg imsussd.Message) USSDResult {

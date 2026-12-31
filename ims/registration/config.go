@@ -156,10 +156,7 @@ func normalizeConfig(cfg Config) (Config, error) {
 	}
 	cfg.GeolocationPIDFRegister = pidf.NormalizeTypes(cfg.GeolocationPIDFRegister)
 	cfg.GeolocationCountry = strings.ToUpper(strings.TrimSpace(cfg.GeolocationCountry))
-	if len(cfg.GeolocationPIDFRegister) > 0 && cfg.GeolocationCountry == "" {
-		cfg.GeolocationCountry = "US"
-	}
-	if cfg.GeolocationCountry != "" && len(cfg.GeolocationCountry) != 2 {
+	if cfg.GeolocationCountry != "" && !pidf.ValidCountry(cfg.GeolocationCountry) {
 		return Config{}, errors.New("normalizing registration config: geolocation country must be two letters")
 	}
 	if cfg.RegisterExpires == 0 {

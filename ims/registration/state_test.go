@@ -5,6 +5,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -31,6 +32,48 @@ func applyTestRegisterSuccess(t *testing.T, svc *Registrar, msg sip.Message) {
 		t.Fatal(err)
 	}
 	svc.applyRegisterSuccess(msg, grant)
+}
+
+func TestSingleRegistrationResponseContact(t *testing.T) {
+	const other = "<sip:other@192.0.2.1>;expires=900"
+	for _, tc := range []struct {
+		name, contact, expires string
+		want                   time.Duration
+	}{
+		{"omitted", "", "", time.Minute},
+		{"matched without lifetime", "<sip:USER@127.0.0.1:5062>", "", time.Minute},
+		{"rewritten address", "<sip:USER@192.0.2.1:6298;transport=tcp>;expires=90", "", 90 * time.Second},
+		{"other device", other, "", 0},
+		{"other device with top level lifetime", other, "120", 0},
+		{"other transport", "<sip:USER@192.0.2.1:6298;transport=udp>;expires=90", "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, transport := newBindingTestService(t, Config{RegisterExpires: time.Minute})
+			registerService(t, svc, transport)
+			transport.onWrite = func(data []byte) {
+				req := mustParseMessage(t, data)
+				resp := newResponse(req, 200, "OK")
+				if tc.contact != "" {
+					resp.Headers.Add("Contact", strings.Replace(tc.contact, "USER", svc.contactUser, 1))
+				}
+				if tc.expires != "" {
+					resp.Headers.Add("Expires", tc.expires)
+				}
+				transport.queue(resp)
+			}
+			err := svc.Refresh(t.Context())
+			state := svc.State()
+			if tc.want == 0 {
+				if !errors.Is(err, errRegisterBindingMissing) || !InitialRegistrationRequired(err) || state.Registered {
+					t.Fatalf("unmatched Contact: err = %v, registered = %v", err, state.Registered)
+				}
+				return
+			}
+			if err != nil || !state.Registered || state.RegisterExpires != tc.want {
+				t.Fatalf("Refresh() = %v, registered = %v, expires = %v, want %v", err, state.Registered, state.RegisterExpires, tc.want)
+			}
+		})
+	}
 }
 
 func TestBindingExpiresWithoutChangeListener(t *testing.T) {

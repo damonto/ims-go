@@ -10,7 +10,6 @@ import (
 	"sync"
 	"sync/atomic"
 
-	imsussd "github.com/damonto/ims-go/ims/ussd"
 	usim "github.com/damonto/wwan-go/sim"
 	usimcard "github.com/damonto/wwan-go/sim/card"
 )
@@ -43,7 +42,7 @@ type Client struct {
 	interfaceByName func(string) (*net.Interface, error)
 
 	state      clientState
-	pcscfRetry pcscfRetryState
+	pcscfRetry *RegistrationRetryState
 
 	events           eventHub
 	sms              SMSClient
@@ -53,7 +52,6 @@ type Client struct {
 	smsMemoryGateway atomic.Pointer[string]
 	smsReportsMu     sync.Mutex
 	smsReports       map[byte][]smsReportLink
-	ussdSessions     map[*imsussd.Session]*USSDSession
 }
 
 // New takes ownership of reader. The SIM state is loaded by Connect(ctx), so
@@ -81,7 +79,12 @@ func New(reader usimcard.Reader, cfg *Config) (*Client, error) {
 }
 
 func newClient(cfg Config) *Client {
+	retry := cfg.IMS.RegistrationRetryState
+	if retry == nil {
+		retry = new(RegistrationRetryState)
+	}
 	client := &Client{
+		pcscfRetry:      retry,
 		cfg:             cfg,
 		logger:          cfg.Logger.With("component", "ims-go"),
 		interfaceByName: net.InterfaceByName,
@@ -90,9 +93,8 @@ func newClient(cfg Config) *Client {
 			done:       make(chan struct{}),
 			status:     StatusIdle,
 		},
-		events:       newEventHub(),
-		smsReports:   make(map[byte][]smsReportLink),
-		ussdSessions: make(map[*imsussd.Session]*USSDSession),
+		events:     newEventHub(),
+		smsReports: make(map[byte][]smsReportLink),
 	}
 	client.sms.client = client
 	client.ussd.client = client

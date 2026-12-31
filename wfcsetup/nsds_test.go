@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -91,6 +93,7 @@ func TestNSDSCheckE911UpdateUsesBatchedChallengeResponse(t *testing.T) {
 			AuthenticateAKA: card.AKA,
 			Device:          Device{IMEI: "123456789012345", Model: "Pixel", SoftwareVersion: "16"},
 			Purpose:         PurposeEmergencyAddressUpdate,
+			Now:             locationTC.AIDExpiration.Add(-48 * time.Hour),
 		},
 		profile: nsdsProfile{
 			Carrier:    "AT&T",
@@ -111,7 +114,7 @@ func TestNSDSCheckE911UpdateUsesBatchedChallengeResponse(t *testing.T) {
 	if got.Websheet == nil || got.Websheet.URL != locationTC.ServerURL || got.Websheet.Data != locationTC.ServerData {
 		t.Fatalf("Websheet = %+v, want location websheet", got.Websheet)
 	}
-	if got.E911 == nil || got.E911.AddressID != "addr-1" {
+	if !got.LocationChecked || got.E911 == nil || got.E911.AddressID != "addr-1" {
 		t.Fatalf("E911 = %+v, want parsed location info", got.E911)
 	}
 	if calls != 3 {
@@ -221,4 +224,29 @@ func nsdsAKAChallengeText(t *testing.T) string {
 		t.Fatalf("MarshalText() error = %v", err)
 	}
 	return string(text)
+}
+
+func TestNSDSLimitsInflatedResponse(t *testing.T) {
+	var body bytes.Buffer
+	gz := gzip.NewWriter(&body)
+	if _, err := io.WriteString(gz, "[]"+strings.Repeat(" ", maxSetupResponseSize)); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	client := nsdsClient{
+		serverURL: "https://example.test",
+		httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			defer req.Body.Close()
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Encoding": {"gzip"}},
+				Body:       io.NopCloser(&body),
+			}, nil
+		})},
+	}
+	if _, err := client.post(t.Context(), nil); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("oversized gzip response: %v", err)
+	}
 }

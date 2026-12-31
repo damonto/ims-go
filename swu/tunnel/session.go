@@ -18,6 +18,8 @@ import (
 
 type Session struct {
 	conn                          net.PacketConn
+	nativeESP                     net.PacketConn
+	natDetected                   bool
 	owned                         bool
 	outerRemote                   *net.UDPAddr
 	outerNAT                      *net.UDPAddr
@@ -39,9 +41,11 @@ type Session struct {
 	attachmentsMu sync.RWMutex
 	attachments   []*sessionAttachment
 
-	closeCh   chan struct{}
-	closeOnce sync.Once
-	wg        sync.WaitGroup
+	closeCh          chan struct{}
+	closeOnce        sync.Once
+	closeSocketsOnce sync.Once
+	closeSocketsErr  error
+	wg               sync.WaitGroup
 }
 
 type inboundIKE struct {
@@ -75,7 +79,40 @@ func Dial(ctx context.Context, cfg Config) (*Session, error) {
 	if err := ensureDialContext(ctx, conn, owned); err != nil {
 		return nil, err
 	}
-	return newSession(cfg, conn, owned, remote), nil
+	s := newSession(cfg, conn, owned, remote)
+	if cfg.ListenESP != nil {
+		s.nativeESP, err = s.openNativeESP(ctx)
+		if err != nil {
+			return nil, errors.Join(err, s.closeSockets())
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, errors.Join(err, s.closeSockets())
+		}
+	}
+	return s, nil
+}
+
+func (s *Session) openNativeESP(ctx context.Context) (net.PacketConn, error) {
+	network := "ip4:50"
+	if s.outerRemote.IP.To4() == nil {
+		network = "ip6:50"
+	}
+	local, ok := s.conn.LocalAddr().(*net.UDPAddr)
+	if !ok || local == nil {
+		return nil, errors.New("opening native ESP socket: missing UDP local address")
+	}
+	bind := ""
+	if len(local.IP) != 0 {
+		bind = (&net.IPAddr{IP: local.IP, Zone: local.Zone}).String()
+	}
+	conn, err := s.cfg.ListenESP(ctx, network, bind)
+	if err != nil {
+		return nil, fmt.Errorf("opening native ESP socket: %w", err)
+	}
+	if conn == nil {
+		return nil, errors.New("opening native ESP socket: nil packet connection")
+	}
+	return conn, nil
 }
 
 func handshakeESPKeys(keys ESPKeys) handshake.ESPKeys {
@@ -165,6 +202,7 @@ func (s *Session) commitConnect(state *connectState) {
 	s.connected = true
 	s.connecting = false
 	s.useNATT = state.useNATT
+	s.natDetected = state.natDetected
 	s.ikeFragmentationSupported = state.ikeFragmentationSupported
 	s.tunnel = infoFromHandshake(state.established.Info)
 	s.ike = state.crypto
@@ -217,7 +255,10 @@ func (s *Session) commitConnect(state *connectState) {
 }
 
 func (s *Session) startBackgroundLoops() {
-	s.startBackgroundLoop(s.readLoop)
+	s.startBackgroundLoop(func() { s.readLoop(s.conn, s.handleOuterPacket) })
+	if s.nativeESP != nil {
+		s.startBackgroundLoop(func() { s.readLoop(s.nativeESP, s.handleNativeESP) })
+	}
 	s.startBackgroundLoop(s.livenessLoop)
 	s.startBackgroundLoop(s.natKeepaliveLoop)
 	s.startBackgroundLoop(s.ikeSARekeyLoop)
@@ -236,16 +277,26 @@ func (s *Session) Close() error {
 		s.logger.Debug("sending IKE delete request failed", "err", err)
 	}
 	s.closeSession()
+	err := s.closeSockets()
 	s.wg.Wait()
 	s.discardSecurityAssociations(nil)
-	if !s.owned {
-		return nil
-	}
-	closeErr := s.conn.Close()
-	if errors.Is(closeErr, net.ErrClosed) {
-		return nil
-	}
-	return closeErr
+	return err
+}
+
+func (s *Session) closeSockets() error {
+	s.closeSocketsOnce.Do(func() {
+		if s.owned && s.conn != nil {
+			if err := s.conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				s.closeSocketsErr = err
+			}
+		}
+		if s.nativeESP != nil {
+			if err := s.nativeESP.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				s.closeSocketsErr = errors.Join(s.closeSocketsErr, err)
+			}
+		}
+	})
+	return s.closeSocketsErr
 }
 
 func (s *Session) isClosed() bool {

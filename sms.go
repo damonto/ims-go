@@ -128,9 +128,11 @@ type SMSSubmissionUpdate struct {
 	State         SMSSubmissionState
 	RPCause       byte
 	HasRPCause    bool
-	Status        imssms.ReportStatus
-	HasStatus     bool
-	ReceivedAt    time.Time
+	// RetryAdvice describes a possible next action for an explicitly rejected segment.
+	RetryAdvice imssms.RetryAdvice
+	Status      imssms.ReportStatus
+	HasStatus   bool
+	ReceivedAt  time.Time
 }
 
 // Close stops per-submission tracking and closes Updates.
@@ -203,7 +205,7 @@ func (s *SMSClient) Send(ctx context.Context, to, text string) (SMSSubmission, e
 		return SMSSubmission{}, fmt.Errorf("sending SMS: %w", err)
 	}
 
-	s.client.logger.Info("sending SMS", "to", to)
+	s.client.logger.Info("sending SMS")
 	submittedAt := time.Now()
 	lowSubmission, err := low.Send(ctx, to, text)
 	if err != nil {
@@ -217,7 +219,7 @@ func (s *SMSClient) Send(ctx context.Context, to, text string) (SMSSubmission, e
 	if err != nil {
 		return submission, err
 	}
-	s.client.logger.Info("SMS submitted", "id", submission.ID, "to", submission.To, "segments", submission.SegmentCount)
+	s.client.logger.Info("SMS submitted", "id", submission.ID, "segments", submission.SegmentCount)
 	return submission, nil
 }
 
@@ -628,6 +630,7 @@ func smsSubmitUpdate(submissionID string, update imssms.SubmissionUpdate) SMSSub
 		State:         smsSubmissionState(update.State),
 		RPCause:       update.RPCause,
 		HasRPCause:    update.HasRPCause,
+		RetryAdvice:   update.RetryAdvice,
 		ReceivedAt:    update.At,
 	}
 }

@@ -2825,3 +2825,74 @@ func multipartSMSReport(t *testing.T, msg sip.Message) (xmlInfo, []byte) {
 	}
 	return info, rpdu
 }
+
+func TestSegmentRetryAdvice(t *testing.T) {
+	for _, tt := range []struct {
+		cause byte
+		want  RetryAdvice
+	}{
+		{0, NoRetry},
+		{1, NoRetry},
+		{11, NoRetry},
+		{38, NoRetry},
+		{41, RetryIMS},
+		{42, FallbackCS},
+		{70, RetryIMS},
+		{97, FallbackCS},
+		{111, NoRetry},
+	} {
+		if got := (RetryPolicy{}).Advice(tt.cause); got != tt.want {
+			t.Errorf("cause %d: %q", tt.cause, got)
+		}
+	}
+	p := RetryPolicy{RetryIMS: []byte{42, 41}, FallbackCS: []byte{41, 70}}
+	if p.Advice(41) != FallbackCS || p.Advice(42) != RetryIMS || p.Advice(70) != FallbackCS {
+		t.Error("carrier overrides not applied")
+	}
+}
+
+func TestSubmitDeadlineIncludesSIPExchange(t *testing.T) {
+	now := time.Now()
+	e := &Endpoint{pending: map[string]pendingEntry{"call": {reportCh: make(chan rpMessage, 1)}}}
+	deadline := now.Add(32 * time.Second)
+	e.activatePendingAsync(outboundSegment{callID: "call"}, submitResponse{reportDeadline: deadline})
+	if got := e.pending["call"].expiresAt; !got.Equal(deadline) {
+		t.Fatalf("deadline %v want %v", got, deadline)
+	}
+}
+
+func TestTR1MIncludesSIPWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transport := newServiceTransport()
+		sess, reg := registeredService(t, transport)
+		svc, err := New(Config{Logger: testLogger()}, sess, reg, serviceStubCard{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := errors.Join(svc.Close(), reg.Close(), sess.Close()); err != nil {
+				t.Error(err)
+			}
+		}()
+		transport.onWrite = func(data []byte) {
+			req := mustParseMessage(t, data)
+			if req.Method() == "MESSAGE" {
+				time.AfterFunc(8250*time.Millisecond, func() { transport.queue(newResponse(req, 202, "Accepted")) })
+			}
+		}
+		started := time.Now()
+		submission, err := svc.Send(t.Context(), "777", "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := (<-submission.Updates).State; got != SubmissionSubmittedToIMS {
+			t.Fatalf("first update = %v", got)
+		}
+		if got := (<-submission.Updates).State; got != SubmissionSubmitUnknown {
+			t.Fatalf("final update = %v", got)
+		}
+		if elapsed := time.Since(started); elapsed != 40*time.Second {
+			t.Fatalf("TR1M expired at %v", elapsed)
+		}
+	})
+}

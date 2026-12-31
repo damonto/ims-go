@@ -31,11 +31,29 @@ func NormalizeTypes(values []int) []int {
 	return out
 }
 
+// ValidCountry checks the syntax of a normalized two-letter country code.
+func ValidCountry(country string) bool {
+	return len(country) == 2 && country[0] >= 'A' && country[0] <= 'Z' && country[1] >= 'A' && country[1] <= 'Z'
+}
+
+// Enabled matches Android carrier settings against the actual access and service.
+func Enabled(types []int, cellular, emergency bool) bool {
+	kind := GeolocationPIDFNonEmergencyWiFi
+	if cellular {
+		kind = GeolocationPIDFNonEmergencyCell
+	}
+	if emergency {
+		kind++
+	}
+	return slices.Contains(types, kind)
+}
+
+// Build returns no location document if the country is unknown.
 func Build(entity string, country string) []byte {
 	entity = strings.TrimSpace(entity)
 	country = strings.ToUpper(strings.TrimSpace(country))
 	if country == "" {
-		country = "US"
+		return nil
 	}
 
 	var b bytes.Buffer

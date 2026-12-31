@@ -35,12 +35,12 @@ func (s *VoiceClient) Dial(ctx context.Context, req imsvoice.DialRequest) (*imsv
 	if err != nil {
 		return nil, fmt.Errorf("dialing call: %w", err)
 	}
-	s.client.logger.Info("dialing call", "to", req.To)
+	s.client.logger.Info("dialing call")
 	call, err := low.Dial(ctx, req)
 	if err != nil {
 		return nil, err
 	}
-	s.client.logger.Info("call confirmed", "call_id", call.ID(), "to", req.To)
+	s.client.logger.Info("call confirmed", "call_id", call.ID())
 	return call, nil
 }
 

@@ -29,6 +29,9 @@ func (c *Client) openTunnel(ctx context.Context, setup *connectSetup) (swutunnel
 	for attempt, remote := range remotes {
 		tunnelCfg := setup.tunnelCfg
 		tunnelCfg.RemoteAddr = remote
+		if deadline, ok := ctx.Deadline(); ok && len(remotes) > 1 {
+			tunnelCfg.IKESAInitTimeout = ikeInitBudget(time.Until(deadline), len(remotes)-attempt, tunnelCfg.IKESAInitTimeout)
+		}
 		c.connectionStage(setup.progressAttempt, stageEPDGIKEInit)
 		session, err := swutunnel.Dial(ctx, tunnelCfg)
 		if err == nil {
@@ -332,4 +335,14 @@ func swuPDNTypeRestrictionAPNFor(cfg swutunnel.Config) string {
 		return swutunnel.DefaultAPN
 	}
 	return apn
+}
+
+// Leave one share for IKE_AUTH and IMS setup. Only the initial exchange
+// receives this limit; authentication still uses the caller's deadline.
+func ikeInitBudget(remaining time.Duration, addresses int, configured time.Duration) time.Duration {
+	budget := max(time.Nanosecond, remaining/time.Duration(addresses+1))
+	if configured > 0 {
+		return min(budget, configured)
+	}
+	return budget
 }
