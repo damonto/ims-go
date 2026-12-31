@@ -212,7 +212,7 @@ const maxSIPCSeq = 1<<31 - 1
 func New(cfg Config, sess *session.Stack, card Card) (*Registrar, error) {
 	cfg, err := normalizeConfig(cfg)
 	if err != nil {
-		return nil, fmt.Errorf("creating IMS registrar: %w", err)
+		return nil, err
 	}
 
 	identity, err := resolveIdentity(cfg, card)

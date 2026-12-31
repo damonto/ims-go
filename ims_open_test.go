@@ -3,7 +3,6 @@ package ims
 import (
 	"errors"
 	"net"
-	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -21,7 +20,7 @@ func TestOpenIMSClosesTransportOnSessionError(t *testing.T) {
 	setup.imsCfg.SIPTimers.T1 = -time.Second
 
 	err := client.openIMS(t.Context(), setup)
-	if !errors.Is(err, transport.closeErr) || !strings.Contains(err.Error(), "T1") {
+	if !errors.Is(err, transport.closeErr) || err.Error() != "normalizing transaction timers: T1 must be >= 0\nclosing SIP transport" {
 		t.Fatalf("openIMS() = %v, want timer and transport close errors", err)
 	}
 	if err := setup.closeIMS(); err != nil {

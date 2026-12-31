@@ -109,7 +109,7 @@ func (c *Client) ConnectAfterWFCActivation(ctx context.Context) error {
 func (c *Client) connect(ctx context.Context, purpose wfcsetup.Purpose) error {
 	done, ok := c.reserveCloseTask()
 	if !ok {
-		return fmt.Errorf("connecting client: %w", ErrClientClosed)
+		return ErrClientClosed
 	}
 
 	c.logger.Info("connecting client")
@@ -127,7 +127,7 @@ func (c *Client) connect(ctx context.Context, purpose wfcsetup.Purpose) error {
 	progressAttempt := active.progressAttempt
 	runDone := c.startConnectionRunner(active, done)
 	if err := stack.sip.WaitStarted(ctx); err != nil {
-		wrapped := fmt.Errorf("connecting client: waiting for IMS session start: %w", err)
+		wrapped := fmt.Errorf("IMS session startup: %w", err)
 		c.finishConnectionProgress(progressAttempt, wrapped)
 		wrapped = errors.Join(wrapped, c.cancelConnectStart(active, runDone))
 		c.emitConnectFailure(ctx, wrapped)

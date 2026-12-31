@@ -3,6 +3,7 @@ package wfcsetup
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,27 @@ import (
 const testAKAChallenge = "AQIAfBcBAAABBQAAXOZSkCjxysgE43GWqHJvgQIFAABrikWGrekAALNU4TxmCDPoCwUAAJT0nqXeAYlqzT0UGXINENWBBQAA7z3fhImkg+vcCKWIZBdvuYIJAAAPRUFp7KWFo+Thr78Qj9hEkB2zA0i6KakODsufBC+BJQ=="
 const testTelusAKAChallengeResponse = "AgIAKBcBAAADAwBAx58CpZ/Jo48LBQAAkfZGP8zKZP5Pr0jlb913NA=="
 const testO2AKAChallengeResponse = "AgIAKBcBAAADAwBAx58CpZ/Jo48LBQAA4F7rN+J4dlTRddqJyg9UYw=="
+
+func TestCarrierChallengeDecodeError(t *testing.T) {
+	card := testCard{}
+	tests := []struct {
+		carrier string
+		answer  func(context.Context, string) (string, error)
+	}{
+		{"telus", telusClient{Card: card, AuthenticateAKA: card.AKA}.challengeResponse},
+		{"o2 uk", o2UKClient{Card: card, AuthenticateAKA: card.AKA}.challengeResponse},
+	}
+	for _, tt := range tests {
+		t.Run(tt.carrier, func(t *testing.T) {
+			_, err := tt.answer(t.Context(), "!!!!")
+			cause := base64.CorruptInputError(0)
+			want := tt.carrier + ": decoding eap-aka challenge: " + cause.Error()
+			if !errors.Is(err, cause) || err.Error() != want {
+				t.Fatalf("challengeResponse() error = %v, want %q with base64 cause", err, want)
+			}
+		})
+	}
+}
 
 func TestDecodeEAPAKAChallengeRejectsAKAPrime(t *testing.T) {
 	wire, err := (eapaka.AKAMessage{

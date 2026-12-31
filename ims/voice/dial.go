@@ -61,8 +61,9 @@ func (s *Endpoint) Dial(ctx context.Context, req DialRequest) (*Call, error) {
 			call.stopRingbackTimer()
 			closeErr := call.closeMedia()
 			s.removeCall(start.callID)
-			call.setState(CallStateFailed, fmt.Sprintf("session timer retry: invalid Min-SE %q", resp.Header("Min-SE")))
-			return nil, errors.Join(fmt.Errorf("dialing call: session timer retry: invalid Min-SE %q", resp.Header("Min-SE")), closeErr)
+			err := fmt.Errorf("INVITE 422 response: invalid Min-SE %q", resp.Header("Min-SE"))
+			call.setState(CallStateFailed, err.Error())
+			return nil, errors.Join(err, closeErr)
 		}
 		if minSE <= lastMinSE {
 			break
@@ -141,13 +142,11 @@ func (s *Endpoint) Dial(ctx context.Context, req DialRequest) (*Call, error) {
 	}
 
 	if err := call.openMedia(ctx); err != nil {
-		err = call.releaseAcknowledgedInviteFailure(err, reasonMediaBearerReleased)
-		return nil, fmt.Errorf("dialing call: %w", err)
+		return nil, call.releaseAcknowledgedInviteFailure(err, reasonMediaBearerReleased)
 	}
 	call.startMediaInactivityWatch()
 	if err := call.applySessionTimerUACResponse(resp, true); err != nil {
-		err = call.releaseAcknowledgedInviteFailure(err, reasonMediaBearerReleased)
-		return nil, fmt.Errorf("dialing call: %w", err)
+		return nil, call.releaseAcknowledgedInviteFailure(err, reasonMediaBearerReleased)
 	}
 	if err := call.establishMedia(CallStateConfirmed); err != nil {
 		return nil, fmt.Errorf("dialing call: %w", call.releaseAcknowledgedInviteFailure(err, reasonMediaBearerReleased))

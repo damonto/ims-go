@@ -4,7 +4,6 @@ package ims
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net"
 	"sync"
@@ -68,7 +67,7 @@ func New(reader usimcard.Reader, cfg *Config) (*Client, error) {
 	}
 	raw = raw.trimmed()
 	if err := raw.validate(); err != nil {
-		return nil, errors.Join(fmt.Errorf("creating client: %w", err), wrapCloseError(closeActionReader, reader.Close()))
+		return nil, errors.Join(err, wrapCloseError(closeActionReader, reader.Close()))
 	}
 	if raw.Terminal.ID == "" {
 		return nil, errors.Join(errors.New("creating client: terminal id is empty"), wrapCloseError(closeActionReader, reader.Close()))

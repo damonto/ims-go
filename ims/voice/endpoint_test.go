@@ -1920,8 +1920,8 @@ func TestDialRejectsInvalidMinSEOnSessionIntervalRetry(t *testing.T) {
 			if err == nil {
 				t.Fatal("Dial() error = nil, want invalid Min-SE")
 			}
-			if !strings.Contains(err.Error(), "session timer retry: invalid Min-SE") {
-				t.Fatalf("Dial() error = %v, want invalid Min-SE", err)
+			if want := fmt.Sprintf("INVITE 422 response: invalid Min-SE %q", tt.minSE); err.Error() != want {
+				t.Fatalf("Dial() error = %q, want %q", err, want)
 			}
 			if invites != 1 {
 				t.Fatalf("INVITE count = %d, want 1", invites)

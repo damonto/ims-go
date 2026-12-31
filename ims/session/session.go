@@ -4,7 +4,6 @@ package session
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net"
 	"sync"
@@ -98,7 +97,7 @@ func Open(c Config, primary Transport) (*Stack, error) {
 	}
 	c, err := c.Normalized()
 	if err != nil {
-		return nil, fmt.Errorf("opening session: %w", err)
+		return nil, err
 	}
 	stack := &Stack{
 		sendGate:       make(chan struct{}, 1),

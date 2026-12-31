@@ -46,7 +46,7 @@ func (s *Endpoint) buildDeliveryReportMessage(target string, body []byte, inRepl
 	}
 	payload, contentType, err := buildMultipartPayload(xmlInfo{To: strings.TrimSpace(info.From)}, body)
 	if err != nil {
-		return sip.Message{}, fmt.Errorf("building sms delivery report multipart body: %w", err)
+		return sip.Message{}, fmt.Errorf("building sms delivery report: %w", err)
 	}
 
 	msg, err := s.buildMessage(target, payload, inReplyTo)

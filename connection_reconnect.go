@@ -3,7 +3,6 @@ package ims
 import (
 	"context"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/damonto/ims-go/ims/registration"
@@ -179,13 +178,12 @@ func sleepContext(ctx context.Context, delay time.Duration) error {
 }
 
 func (r *connectionRunner) reconnectAfterIMSFailure(cause error) bool {
-	runErr := fmt.Errorf("running IMS loop: %w", cause)
 	r.active.scope.stop()
 	if !r.client.detachActive(r.active) {
 		return false
 	}
 
-	runErr = errors.Join(runErr, r.client.closeActive(r.active))
+	runErr := errors.Join(cause, r.client.closeActive(r.active))
 	if r.client.cfg.usesVoWiFi() {
 		r.client.clearSWUPDNTypeRestrictionAfterDisconnect(cause)
 	}

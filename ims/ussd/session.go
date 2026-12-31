@@ -38,7 +38,7 @@ func (s *Session) reply(ctx context.Context, reply Message) error {
 	reply.Language = s.currentLanguage()
 	payload, err := s.marshalDialogPayload(reply)
 	if err != nil {
-		return fmt.Errorf("replying USSD: encoding XML payload: %w", err)
+		return fmt.Errorf("replying USSD: %w", err)
 	}
 	return s.sendOrQueue(ctx, s.buildInfo(payload), sessionActionReplyUSSD)
 }
@@ -59,7 +59,7 @@ func (s *Session) End(ctx context.Context, text string) error {
 	if strings.TrimSpace(text) != "" {
 		encoded, err := s.marshalDialogPayload(Message{Text: text, Language: s.currentLanguage(), Final: true})
 		if err != nil {
-			return fmt.Errorf("ending USSD: encoding XML payload: %w", err)
+			return fmt.Errorf("ending USSD: %w", err)
 		}
 		payload = encoded
 	}

@@ -422,7 +422,7 @@ func (s *Session) writeProtectedWire(ctx context.Context, action ikeAction, cryp
 		}
 	}
 	if err := s.writeOuter(ctx, wire, peer); err != nil {
-		return fmt.Errorf("%s: writing packet: %w", action, err)
+		return fmt.Errorf("%s: %w", action, err)
 	}
 	now := time.Now()
 	if s.addIKESAOutboundBytes(protectedBytes, now) {

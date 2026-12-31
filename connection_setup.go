@@ -24,7 +24,7 @@ type connectSetup struct {
 
 func (c *Client) connectOnce(ctx context.Context, internal bool, purpose wfcsetup.Purpose) (_ *activeConn, resultErr error) {
 	if err := c.state.reserveConnect(internal); err != nil {
-		return nil, fmt.Errorf("connecting client: %w", err)
+		return nil, err
 	}
 	progressAttempt := c.beginConnectionProgress("")
 	defer func() {
@@ -123,7 +123,7 @@ func (c *Client) ensureReady(ctx context.Context, purpose wfcsetup.Purpose, prog
 	c.state.mu.Lock()
 	if c.state.closed {
 		c.state.mu.Unlock()
-		return fmt.Errorf("connecting client: %w", ErrClientClosed)
+		return ErrClientClosed
 	}
 	reader, cfg, card := c.reader, c.cfg, c.card
 	if c.state.wfcRecheckRequired || (!c.state.wfcRefreshAt.IsZero() && !time.Now().Before(c.state.wfcRefreshAt)) {
@@ -165,7 +165,7 @@ func (c *Client) ensureReady(ctx context.Context, purpose wfcsetup.Purpose, prog
 		return checkErr
 	}
 	if c.state.closed {
-		return fmt.Errorf("connecting client: %w", ErrClientClosed)
+		return ErrClientClosed
 	}
 	if cached {
 		// NSDS can supply the MSISDN for the first time on recheck.
@@ -207,7 +207,7 @@ func (c *Client) commitConnect(setup *connectSetup) (*activeConn, error) {
 	}
 
 	if err := c.state.commitActive(active); err != nil {
-		return nil, fmt.Errorf("connecting client: %w", err)
+		return nil, err
 	}
 	c.notifyRegistrationChange()
 	if setup.setupStop != nil {

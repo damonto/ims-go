@@ -80,11 +80,11 @@ type connectState struct {
 func (s *Session) Connect(ctx context.Context, req ConnectRequest) error {
 	state, finish, err := s.prepareConnect(req)
 	if err != nil {
-		return fmt.Errorf("connecting swu session: %w", err)
+		return err
 	}
 	defer finish()
 	if err := s.connectAttempt(ctx, state); err != nil {
-		return fmt.Errorf("connecting swu session: %w", err)
+		return err
 	}
 	s.commitConnect(state)
 	s.startBackgroundLoops()

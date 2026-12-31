@@ -108,10 +108,10 @@ func (id xmlCorrelationID) marshalXML(encoder *xml.Encoder) error {
 	if sender == "" || receiver == "" || hlrID == "" {
 		return errors.New("marshaling sms xml Correlation-ID: sender, receiver, and HLR-ID are required")
 	}
-	if err := validateXMLSIPURI("Correlation-ID Sender", sender); err != nil {
+	if err := validateXMLSIPURI("sms xml Correlation-ID Sender", sender); err != nil {
 		return err
 	}
-	if err := validateXMLSIPURI("Correlation-ID Receiver", receiver); err != nil {
+	if err := validateXMLSIPURI("sms xml Correlation-ID Receiver", receiver); err != nil {
 		return err
 	}
 	start := xml.StartElement{Name: xml.Name{Local: "Correlation-ID"}}
@@ -176,8 +176,8 @@ func (xi *xmlInfo) UnmarshalText(data []byte) error {
 					return fmt.Errorf("parsing sms xml To: %w", err)
 				}
 				out.To = strings.TrimSpace(value)
-				if err := validateXMLSIPURI("To", out.To); err != nil {
-					return fmt.Errorf("parsing sms xml To: %w", err)
+				if err := validateXMLSIPURI("sms xml To", out.To); err != nil {
+					return err
 				}
 				depth--
 			case "From":
@@ -190,8 +190,8 @@ func (xi *xmlInfo) UnmarshalText(data []byte) error {
 					return fmt.Errorf("parsing sms xml From: %w", err)
 				}
 				out.From = strings.TrimSpace(value)
-				if err := validateXMLSIPURI("From", out.From); err != nil {
-					return fmt.Errorf("parsing sms xml From: %w", err)
+				if err := validateXMLSIPURI("sms xml From", out.From); err != nil {
+					return err
 				}
 				depth--
 			case "Correlation-ID":
@@ -288,7 +288,7 @@ func decodeXMLCorrelationID(decoder *xml.Decoder, documentNamespace string) (xml
 					return xmlCorrelationID{}, fmt.Errorf("decoding Sender: %w", err)
 				}
 				out.Sender = strings.TrimSpace(value)
-				if err := validateXMLSIPURI("Correlation-ID Sender", out.Sender); err != nil {
+				if err := validateXMLSIPURI("Sender", out.Sender); err != nil {
 					return xmlCorrelationID{}, err
 				}
 				depth--
@@ -301,7 +301,7 @@ func decodeXMLCorrelationID(decoder *xml.Decoder, documentNamespace string) (xml
 					return xmlCorrelationID{}, fmt.Errorf("decoding Receiver: %w", err)
 				}
 				out.Receiver = strings.TrimSpace(value)
-				if err := validateXMLSIPURI("Correlation-ID Receiver", out.Receiver); err != nil {
+				if err := validateXMLSIPURI("Receiver", out.Receiver); err != nil {
 					return xmlCorrelationID{}, err
 				}
 				depth--
@@ -338,11 +338,11 @@ func xmlElementInDocumentNamespace(name xml.Name, documentNamespace string) bool
 }
 
 func (xi xmlInfo) validate() error {
-	if err := validateXMLSIPURI("To", xi.To); err != nil {
-		return fmt.Errorf("marshaling sms xml To: %w", err)
+	if err := validateXMLSIPURI("sms xml To", xi.To); err != nil {
+		return err
 	}
-	if err := validateXMLSIPURI("From", xi.From); err != nil {
-		return fmt.Errorf("marshaling sms xml From: %w", err)
+	if err := validateXMLSIPURI("sms xml From", xi.From); err != nil {
+		return err
 	}
 	if outcome := strings.TrimSpace(xi.DeliveryOutcome); outcome != "" && !validDeliveryOutcome(outcome) {
 		return fmt.Errorf("marshaling sms xml Delivery-Outcome: unsupported value %q", outcome)

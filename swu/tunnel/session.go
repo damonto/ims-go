@@ -66,7 +66,7 @@ const (
 func Dial(ctx context.Context, cfg Config) (*Session, error) {
 	cfg, err := cfg.Normalized()
 	if err != nil {
-		return nil, fmt.Errorf("normalizing session config: %w", err)
+		return nil, err
 	}
 	remote, err := resolveDialRemote(cfg)
 	if err != nil {

@@ -142,7 +142,7 @@ func (c telusClient) challengeResponse(ctx context.Context, challenge string) (s
 		Kind:         akaChallengeKindEAPAKA,
 	})
 	if err != nil {
-		return "", fmt.Errorf("answering telus eap-aka challenge: %w", err)
+		return "", fmt.Errorf("telus: %w", err)
 	}
 	return response, nil
 }

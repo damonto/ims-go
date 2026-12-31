@@ -330,7 +330,7 @@ func (s *clientState) restoreIMS(active *activeConn, ims imsStack, access access
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return fmt.Errorf("connecting client: %w", ErrClientClosed)
+		return ErrClientClosed
 	}
 	if s.active != active {
 		return errors.New("active connection changed")

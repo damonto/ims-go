@@ -250,11 +250,7 @@ func (c Config) normalizedTunnel() (tunnel.Config, error) {
 	if tunnelCfg.SIPPort == 0 && c.IMS.SIPServerPort != 0 {
 		tunnelCfg.SIPPort = c.IMS.SIPServerPort
 	}
-	tunnelCfg, err := tunnelCfg.Normalized()
-	if err != nil {
-		return tunnel.Config{}, fmt.Errorf("normalizing tunnel config: %w", err)
-	}
-	return tunnelCfg, nil
+	return tunnelCfg.Normalized()
 }
 
 func (c Config) normalizedIMS() (ServiceConfig, error) {
@@ -371,7 +367,7 @@ func (c ServiceConfig) Normalized() (ServiceConfig, error) {
 	}
 	timers, err := c.SIPTimers.Normalized()
 	if err != nil {
-		return ServiceConfig{}, fmt.Errorf("normalizing ims config: %w", err)
+		return ServiceConfig{}, err
 	}
 	c.SIPTimers = timers
 	if c.Transport == "" {
@@ -445,7 +441,7 @@ func (c ServiceConfig) Normalized() (ServiceConfig, error) {
 	}
 	voiceCfg, err := c.Voice.Normalized()
 	if err != nil {
-		return ServiceConfig{}, fmt.Errorf("normalizing ims config: %w", err)
+		return ServiceConfig{}, err
 	}
 	c.Voice = voiceCfg
 	return c, nil

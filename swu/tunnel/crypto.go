@@ -132,7 +132,7 @@ func (c *ikeCrypto) DeriveIKEKeys(peerPublic []byte) error {
 	}
 	skeyseed, err := c.prfSum(skeyseedNonce, shared)
 	if err != nil {
-		return fmt.Errorf("deriving ike keys: %w", err)
+		return err
 	}
 	seed := make([]byte, 0, len(nonce)+16)
 	seed = append(seed, nonce...)
@@ -142,11 +142,11 @@ func (c *ikeCrypto) DeriveIKEKeys(peerPublic []byte) error {
 	seed = append(seed, spi...)
 	integKeyLen, err := integKeyLength(c.integ)
 	if err != nil {
-		return fmt.Errorf("deriving ike keys: %w", err)
+		return err
 	}
 	encrKeyLen, err := encryptionKeyMaterialLength(c.encr, c.encrKeyBits)
 	if err != nil {
-		return fmt.Errorf("deriving ike keys: %w", err)
+		return err
 	}
 	total := (3 * c.prfLength()) + (2 * integKeyLen) + (2 * encrKeyLen)
 	stream, err := c.prfPlus(skeyseed, seed, total)

@@ -266,13 +266,13 @@ func (c *Call) exchangeSessionRefresh(ctx context.Context, req sip.Message) (sip
 		if errors.Is(err, context.DeadlineExceeded) {
 			return sip.Message{}, err
 		}
-		return sip.Message{}, fmt.Errorf("sending %s session refresh: %w", req.Method(), err)
+		return sip.Message{}, fmt.Errorf("sending %s: %w", req.Method(), err)
 	}
 	if ack.StartLine != "" {
 		ackCtx, stop := context.WithTimeout(ctx, callReleaseTimeout)
 		defer stop()
 		if err := c.endpoint.sess.Send(ackCtx, ack); err != nil {
-			return sip.Message{}, fmt.Errorf("acknowledging session refresh re-INVITE: %w", err)
+			return sip.Message{}, fmt.Errorf("acknowledging re-INVITE: %w", err)
 		}
 	}
 	return resp, nil
@@ -282,7 +282,7 @@ func (c *Call) retrySessionRefreshesWithMinSE(ctx context.Context, req sip.Messa
 	for resp.StatusCode() == sipStatusSessionIntervalTooSmall {
 		minSE, ok := parseMinSessionSeconds(resp.Header("Min-SE"))
 		if !ok {
-			return sip.Message{}, fmt.Errorf("session timer retry: invalid Min-SE %q", resp.Header("Min-SE"))
+			return sip.Message{}, fmt.Errorf("%s 422 response: invalid Min-SE %q", req.Method(), resp.Header("Min-SE"))
 		}
 		c.mu.Lock()
 

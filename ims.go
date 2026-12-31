@@ -3,7 +3,6 @@ package ims
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"time"
 
@@ -51,7 +50,7 @@ func (c *Client) openIMS(ctx context.Context, setup *connectSetup) error {
 		OpenReliableTransport: accessIMS.OpenReliableSIP,
 	}, accessIMS.SIP)
 	if err != nil {
-		return errors.Join(fmt.Errorf("opening IMS session: %w", err), accessIMS.SIP.Close())
+		return errors.Join(err, accessIMS.SIP.Close())
 	}
 	setup.ims.sip = imsSession
 

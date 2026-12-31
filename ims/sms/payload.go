@@ -168,7 +168,7 @@ func buildMultipartPayload(info xmlInfo, rpdu []byte) ([]byte, string, error) {
 	}
 	xmlBody, err := info.MarshalText()
 	if err != nil {
-		return nil, "", fmt.Errorf("marshaling sms xml body: %w", err)
+		return nil, "", err
 	}
 	if _, err := xmlPart.Write(xmlBody); err != nil {
 		return nil, "", fmt.Errorf("writing sms xml part: %w", err)

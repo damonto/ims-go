@@ -1367,6 +1367,13 @@ func TestDecodeXMLInfoRejectsNonSIPURIs(t *testing.T) {
 	}
 }
 
+func TestMultipartPayloadReportsInvalidXMLAddress(t *testing.T) {
+	_, _, err := buildMultipartPayload(xmlInfo{To: "alice@example.net"}, nil)
+	if err == nil || err.Error() != `sms xml To "alice@example.net" is not a SIP URI` {
+		t.Fatalf("buildMultipartPayload() error = %v, want invalid XML To address", err)
+	}
+}
+
 func TestMarshalXMLInfoRejectsNonSIPURIs(t *testing.T) {
 	tests := []struct {
 		name string

@@ -430,6 +430,11 @@ func TestConfigNormalizedIMSErrorContextIsNotRepeated(t *testing.T) {
 			want: `normalizing ims config: unsupported transport "sctp"`,
 		},
 		{
+			name: "invalid SIP timer",
+			cfg:  ServiceConfig{SIPTimers: imssession.TransactionTimers{T1: -time.Second}},
+			want: "normalizing transaction timers: T1 must be >= 0",
+		},
+		{
 			name: "unsupported ussd domain",
 			cfg:  ServiceConfig{USSDDomain: "ussd-over-sip"},
 			want: `normalizing ims config: unsupported ussd domain "ussd-over-sip"`,

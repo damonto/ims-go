@@ -60,7 +60,7 @@ func eapAKAChallengeResponse(ctx context.Context, input eapAKAResponseInput) (st
 func decodeEAPAKAChallenge(text string, kind akaChallengeKind) (eapaka.AKAChallenge, error) {
 	data, err := base64.StdEncoding.DecodeString(text)
 	if err != nil {
-		return eapaka.AKAChallenge{}, fmt.Errorf("decoding base64: %w", err)
+		return eapaka.AKAChallenge{}, err
 	}
 	var message eapaka.AKAMessage
 	if err := message.UnmarshalBinary(data); err != nil {

@@ -98,20 +98,12 @@ func (a *voWiFiAccess) pcscfInfo() swutunnel.Info {
 
 func (a *voWiFiAccess) openSIPTransport(ctx context.Context, cfg accessIMSConfig, pcscfIPs []net.IP) (imssession.Transport, net.IP, error) {
 	if cfg.Transport == "udp" {
-		udpTransport, selectedIP, err := a.dialPCSCFUDP(ctx, pcscfIPs)
-		if err != nil {
-			return nil, nil, fmt.Errorf("dialing IMS UDP transport: %w", err)
-		}
-		return udpTransport, selectedIP, nil
+		return a.dialPCSCFUDP(ctx, pcscfIPs)
 	}
 	if cfg.Transport != "tcp" {
 		return nil, nil, fmt.Errorf("opening IMS transport: unsupported transport %q", cfg.Transport)
 	}
-	tcpTransport, selectedIP, err := a.dialPCSCFTCP(ctx, pcscfIPs)
-	if err != nil {
-		return nil, nil, fmt.Errorf("dialing ims tcp transport: %w", err)
-	}
-	return tcpTransport, selectedIP, nil
+	return a.dialPCSCFTCP(ctx, pcscfIPs)
 }
 
 func (a *voWiFiAccess) openSecurity(selectedPCSCF net.IP, cfg accessIMSConfig, associations *ipsectransport.SecurityAssociations) imsSecurity {
@@ -217,7 +209,7 @@ func (a *voWiFiAccess) Close() error {
 	return err
 }
 
-func (a *voWiFiAccess) dialPCSCFTCP(ctx context.Context, pcscfIPs []net.IP) (*ipsectransport.NetstackTCPConn, net.IP, error) {
+func (a *voWiFiAccess) dialPCSCFTCP(ctx context.Context, pcscfIPs []net.IP) (imssession.Transport, net.IP, error) {
 	candidates := pcscfIPs
 	if len(candidates) == 0 {
 		candidates = []net.IP{nil}
@@ -231,12 +223,12 @@ func (a *voWiFiAccess) dialPCSCFTCP(ctx context.Context, pcscfIPs []net.IP) (*ip
 		if err == nil {
 			return tcpTransport, tcpRemoteIP(tcpTransport), nil
 		}
-		errs = errors.Join(errs, fmt.Errorf("dialing P-CSCF %s: %w", ipLabel(ip), err))
+		errs = errors.Join(errs, fmt.Errorf("P-CSCF %s (TCP): %w", ipLabel(ip), err))
 	}
 	return nil, nil, errs
 }
 
-func (a *voWiFiAccess) dialPCSCFUDP(ctx context.Context, pcscfIPs []net.IP) (*ipsectransport.NetstackUDPConn, net.IP, error) {
+func (a *voWiFiAccess) dialPCSCFUDP(ctx context.Context, pcscfIPs []net.IP) (imssession.Transport, net.IP, error) {
 	candidates := pcscfIPs
 	if len(candidates) == 0 {
 		candidates = []net.IP{nil}
@@ -250,7 +242,7 @@ func (a *voWiFiAccess) dialPCSCFUDP(ctx context.Context, pcscfIPs []net.IP) (*ip
 		if err == nil {
 			return udpTransport, udpRemoteIP(udpTransport), nil
 		}
-		errs = errors.Join(errs, fmt.Errorf("dialing P-CSCF %s: %w", ipLabel(ip), err))
+		errs = errors.Join(errs, fmt.Errorf("P-CSCF %s (UDP): %w", ipLabel(ip), err))
 	}
 	return nil, nil, errs
 }

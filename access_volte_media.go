@@ -113,12 +113,12 @@ func (t *volteMediaTransport) ConfigureRemote(ctx context.Context, cfg imsvoice.
 	default:
 	}
 	if len(cfg.RemoteIP) == 0 || cfg.RemotePort == 0 {
-		return errors.New("configuring voice media remote: remote address is required")
+		return errors.New("remote address is required")
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.closed {
-		return errors.New("configuring voice media remote: transport is closed")
+		return errors.New("transport is closed")
 	}
 	if err := t.applyRemoteConfig(cfg); err != nil {
 		return err
@@ -130,7 +130,7 @@ func (t *volteMediaTransport) ConfigureRemote(ctx context.Context, cfg imsvoice.
 func (t *volteMediaTransport) applyRemoteConfig(cfg imsvoice.MediaConfig) error {
 	remote, err := imsvoice.MediaRemoteFromConfig(cfg)
 	if err != nil {
-		return fmt.Errorf("configuring voice media remote: %w", err)
+		return err
 	}
 	t.remote = remote
 	return nil

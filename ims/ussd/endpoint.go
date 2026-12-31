@@ -407,7 +407,7 @@ func (s *Endpoint) newStart(code string) (startRequest, sip.Message, error) {
 func (s *Endpoint) buildInviteBody(code, language string) (string, []byte, error) {
 	payload, err := (xmlBody{Message: Message{Text: code, Language: language}}).MarshalText()
 	if err != nil {
-		return "", nil, fmt.Errorf("starting USSD: encoding XML payload: %w", err)
+		return "", nil, fmt.Errorf("starting USSD: %w", err)
 	}
 	boundary := "ussd-" + sip.RandomAlphaNum(12)
 	body, err := (multipartBody{Boundary: boundary, Parts: []multipartBodyPart{
@@ -424,7 +424,7 @@ func (s *Endpoint) buildInviteBody(code, language string) (string, []byte, error
 		},
 	}}).MarshalBinary()
 	if err != nil {
-		return "", nil, fmt.Errorf("starting USSD: building multipart body: %w", err)
+		return "", nil, fmt.Errorf("starting USSD: %w", err)
 	}
 	return boundary, body, nil
 }

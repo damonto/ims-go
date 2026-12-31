@@ -121,7 +121,7 @@ func (t *netstackMediaTransport) ConfigureRemote(ctx context.Context, cfg imsvoi
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.closed {
-		return errors.New("configuring voice media remote: transport is closed")
+		return errors.New("transport is closed")
 	}
 	if err := t.applyRemoteConfig(cfg); err != nil {
 		return err
@@ -133,7 +133,7 @@ func (t *netstackMediaTransport) ConfigureRemote(ctx context.Context, cfg imsvoi
 func (t *netstackMediaTransport) applyRemoteConfig(cfg imsvoice.MediaConfig) error {
 	remote, err := imsvoice.MediaRemoteFromConfig(cfg)
 	if err != nil {
-		return fmt.Errorf("configuring voice media remote: %w", err)
+		return err
 	}
 	t.remote = remote
 	return nil

@@ -111,7 +111,7 @@ func (f *akaAuthFlow) finishSuccess(ctx context.Context, serverPayloads []ike.Pa
 	storeAKAIdentityState(f.card, f.pendingState)
 	authValue, err := f.crypto.ComputeInitiatorAuth(f.ikeInitRequest, f.responderNonce, f.idiRaw)
 	if err != nil {
-		return nil, 0, fmt.Errorf("computing initiator auth: %w", err)
+		return nil, 0, err
 	}
 	finalAuthPayloads := []ike.Payload{&ike.AuthPayload{Method: authMethodSharedKeyMIC, Data: authValue}}
 	finalAuthPayloads, err = f.appendDeviceIdentityResponsePayload(finalAuthPayloads, serverPayloads)
@@ -151,7 +151,7 @@ func (f *akaAuthFlow) verifyResponderPostEAPAuth(payloads []ike.Payload) error {
 	}
 	want, err := f.crypto.ComputeResponderAuth(f.ikeInitResponse, f.initiatorNonce, f.idrRaw)
 	if err != nil {
-		return fmt.Errorf("verifying responder auth: %w", err)
+		return err
 	}
 	if !hmac.Equal(auth.Data, want) {
 		return errors.New("responder auth verification failed")

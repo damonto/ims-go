@@ -214,7 +214,7 @@ func (c o2UKClient) challengeResponse(ctx context.Context, challenge string) (st
 		Kind:         akaChallengeKindEAPAKA,
 	})
 	if err != nil {
-		return "", fmt.Errorf("answering o2 uk eap-aka challenge: %w", err)
+		return "", fmt.Errorf("o2 uk: %w", err)
 	}
 	return response, nil
 }

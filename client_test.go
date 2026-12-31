@@ -2387,8 +2387,8 @@ func TestIMSRunnerReconnectsAfterPrimaryTransportFailure(t *testing.T) {
 
 	select {
 	case err := <-events.Errors:
-		if !strings.Contains(err.Error(), "running IMS loop") || !errors.Is(err, readErr) {
-			t.Fatalf("error event = %v, want IMS loop wrapping read failure", err)
+		if !strings.HasPrefix(err.Error(), "running IMS session: ") || !errors.Is(err, readErr) {
+			t.Fatalf("error event = %v, want session error wrapping read failure", err)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("waiting for IMS loop error event")
