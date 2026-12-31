@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	imssip "github.com/damonto/ims-go/ims/sip"
@@ -171,6 +172,105 @@ func TestRegistrationSnapshotsAndChanges(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRegistrationExpiresDuringRetryAfter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := newStandaloneClient(t)
+		closeClientAfterTest(t, client)
+		transport := newGatedCancelTransport(5062, 5060)
+		close(transport.cancelReadRelease)
+		start := time.Now()
+		var registerTimes []time.Duration
+		transport.onWrite = func(data []byte) {
+			req, err := imssip.ParseMessage(data)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			resp := newIMSResponse(req, 200, "OK")
+			switch req.Method() {
+			case "REGISTER":
+				registerTimes = append(registerTimes, time.Since(start))
+				switch len(registerTimes) {
+				case 1:
+					resp = newUnauthorizedRegisterResponse(req, testNonce())
+				case 3:
+					resp = newIMSResponse(req, 503, "Service Unavailable")
+					resp.Headers.Add("Retry-After", "10")
+				default:
+					resp.Headers.Add("Contact", req.Header("Contact")+";expires=12")
+					resp.Headers.Add("P-Associated-URI", "<tel:+15551234567>")
+				}
+			case "SUBSCRIBE":
+				resp.Headers.Set("To", req.Header("To")+";tag=remote")
+				resp.Headers.Add("Expires", "60")
+			}
+			transport.queueRead(resp)
+		}
+		setup := &connectSetup{
+			scope:  newConnectionScope(),
+			imsCfg: client.cfg.IMS,
+			access: smsStartupProbeAccess{transport},
+		}
+		t.Cleanup(func() {
+			if err := setup.rollback(); err != nil {
+				t.Error(err)
+			}
+		})
+		if err := client.openIMS(t.Context(), setup); err != nil {
+			t.Fatal(err)
+		}
+		active, err := client.commitConnect(setup)
+		if err != nil {
+			t.Fatal(err)
+		}
+		events := client.Events()
+		defer events.Close()
+		done, ok := client.reserveCloseTask()
+		if !ok {
+			t.Fatal("client closed")
+		}
+		client.startConnectionRunner(active, done)
+
+		// The refresh at 6s must wait until 16s. Only the binding expires at 12s.
+		registered := RegistrationInfo{
+			Registered:     true,
+			AssociatedURIs: []string{"tel:+15551234567"},
+			MSISDN:         "+15551234567",
+		}
+		for _, step := range []struct {
+			second  int
+			want    RegistrationInfo
+			changed bool
+		}{
+			{6, registered, false},
+			{11, registered, false},
+			{12, RegistrationInfo{}, true},
+			{15, RegistrationInfo{}, false},
+			{16, registered, true},
+		} {
+			time.Sleep(time.Duration(step.second)*time.Second - time.Since(start))
+			synctest.Wait()
+			changed := false
+			select {
+			case <-events.RegistrationChanged:
+				changed = true
+			default:
+			}
+			if changed != step.changed {
+				t.Errorf("at %ds: RegistrationChanged = %t, want %t", step.second, changed, step.changed)
+			}
+			got := client.Registration()
+			if got.Registered != step.want.Registered || got.MSISDN != step.want.MSISDN || got.MSISDNAmbiguous != step.want.MSISDNAmbiguous ||
+				!slices.Equal(got.AssociatedURIs, step.want.AssociatedURIs) {
+				t.Errorf("at %ds: Registration() = %+v, want %+v", step.second, got, step.want)
+			}
+		}
+		if want := []time.Duration{0, 0, 6 * time.Second, 16 * time.Second}; !slices.Equal(registerTimes, want) {
+			t.Errorf("REGISTER times = %v, want %v", registerTimes, want)
+		}
+	})
 }
 
 func TestRegistrationConcurrentIMSCleanup(t *testing.T) {

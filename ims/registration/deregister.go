@@ -45,8 +45,16 @@ func (s *Registrar) deregister(ctx context.Context, mode secureCleanupMode) (ret
 }
 
 func (s *Registrar) deregisterCurrent(ctx context.Context, ownsRegistration bool, mode secureCleanupMode) error {
-	if !s.isRegistered() {
+	s.mu.Lock()
+	expiresAt := s.bindingExpiresAt
+	s.mu.Unlock()
+	if expiresAt.IsZero() {
 		return nil
+	}
+	// Expiry leaves the flow available for a retry. Explicit deregistration
+	// still releases it, but there is no binding left to remove on the wire.
+	if !time.Now().Before(expiresAt) {
+		return s.clearRegistrationState(mode)
 	}
 	if !ownsRegistration {
 		if err := s.clearRegistrationState(mode); err != nil {

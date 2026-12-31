@@ -160,7 +160,9 @@ func (s *Registrar) adjustRegisterExpiresFrom423(resp sip.Message, adjusted *boo
 	if !ok {
 		return errors.New("invalid Min-Expires in 423 response")
 	}
-	s.setRegisterExpires(max(s.currentRegisterExpires(), minExpires))
+	s.mu.Lock()
+	s.requestedExpires = max(s.requestedExpires, minExpires)
+	s.mu.Unlock()
 	*adjusted = true
 	return nil
 }
@@ -187,7 +189,7 @@ func (s *Registrar) handleRefreshRegistration(ctx context.Context, resp sip.Mess
 		if err := s.verifyAuthenticationInfo(resp, auth); err != nil {
 			return false, err
 		}
-		singleRegistration, err := s.validateRegisterSuccessForFlow(resp, state.flow)
+		grant, err := s.checkRegisterResponse(resp, state.flow)
 		if err != nil {
 			return false, err
 		}
@@ -196,8 +198,7 @@ func (s *Registrar) handleRefreshRegistration(ctx context.Context, resp sip.Mess
 			s.registrationCommitMu.Unlock()
 			return false, errRegistrationStopped
 		}
-		s.applyRegisterCapability(singleRegistration)
-		s.applyRegisterSuccess(resp)
+		s.applyRegisterSuccess(resp, grant)
 		s.registrationCommitMu.Unlock()
 		return true, nil
 	case sipStatusUnauthorized, sipStatusProxyAuthenticationRequired:

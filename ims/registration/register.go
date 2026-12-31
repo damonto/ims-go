@@ -231,15 +231,14 @@ func (s *Registrar) completeRegistration(ctx context.Context, challenge security
 		if err := s.verifyAuthenticationInfo(resp, auth); err != nil {
 			return err
 		}
-		singleRegistration, err := s.validateRegisterSuccess(resp)
+		grant, err := s.checkRegisterResponse(resp, s.CurrentFlow())
 		if err != nil {
 			return err
 		}
 		if err := s.commitRegisterSecurity(pendingSecurity); err != nil {
 			return err
 		}
-		s.applyRegisterCapability(singleRegistration)
-		s.applyRegisterSuccess(resp)
+		s.applyRegisterSuccess(resp, grant)
 		committedSecurity = true
 		return nil
 	}

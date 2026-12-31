@@ -77,7 +77,7 @@ func (s *Registrar) reauthenticateRefresh(ctx context.Context, challengeResp sip
 		if resp.StatusCode() != sipStatusOK {
 			return fmt.Errorf("expected 200 after AKAv2 re-authentication, got %w", registerResponseError(resp))
 		}
-		singleRegistration, err := s.validateRegisterSuccessForFlow(resp, nextFlow)
+		grant, err := s.checkRegisterResponse(resp, nextFlow)
 		if err != nil {
 			return err
 		}
@@ -87,8 +87,7 @@ func (s *Registrar) reauthenticateRefresh(ctx context.Context, challengeResp sip
 			return errRegistrationStopped
 		}
 		s.commitReauthentication(challenge, authorizationHeader, nextFlow, nil, nil, password)
-		s.applyRegisterCapability(singleRegistration)
-		s.applyRegisterSuccess(resp)
+		s.applyRegisterSuccess(resp, grant)
 		s.registrationCommitMu.Unlock()
 		return nil
 	}
@@ -154,7 +153,7 @@ func (s *Registrar) reauthenticateRefresh(ctx context.Context, challengeResp sip
 	if resp.StatusCode() != sipStatusOK {
 		return fmt.Errorf("expected 200 after re-authentication, got %w", registerResponseError(resp))
 	}
-	singleRegistration, err := s.validateRegisterSuccessForFlow(resp, nextFlow)
+	grant, err := s.checkRegisterResponse(resp, nextFlow)
 	if err != nil {
 		return err
 	}
@@ -172,8 +171,7 @@ func (s *Registrar) reauthenticateRefresh(ctx context.Context, challengeResp sip
 	oldServerAttachments := s.replaceSecureServerAttachments(inboundAttachments)
 	oldResponseAttachments := s.replaceSecureResponseAttachments(responseAttachments)
 	s.commitReauthentication(challenge, authorizationHeader, nextFlow, ck, ik, password)
-	s.applyRegisterCapability(singleRegistration)
-	s.applyRegisterSuccess(resp)
+	s.applyRegisterSuccess(resp, grant)
 	s.registrationCommitMu.Unlock()
 	committed = true
 	s.closeOldSecurityAfterNewInbound(
@@ -304,6 +302,7 @@ func (s *Registrar) Maintain(ctx context.Context) error {
 	registerTimer := time.NewTimer(s.refreshInterval())
 	defer registerTimer.Stop()
 	registerTimerC := registerTimer.C
+	registerRefreshChanged := (<-chan struct{})(s.registerRefreshChanged)
 	subscribeTimer := time.NewTimer(s.subscribeRefreshInterval())
 	defer subscribeTimer.Stop()
 	subscribeTimerC := subscribeTimer.C
@@ -312,6 +311,7 @@ func (s *Registrar) Maintain(ctx context.Context) error {
 	stopMaintenance := func() {
 		maintenanceStop = nil
 		registerTimerC = nil
+		registerRefreshChanged = nil
 		subscribeTimerC = nil
 		subscribeRefreshRequests = nil
 		stopTimer(registerTimer)
@@ -326,6 +326,8 @@ func (s *Registrar) Maintain(ctx context.Context) error {
 			stopMaintenance()
 		case err := <-s.registrationEvents:
 			return err
+		case <-registerRefreshChanged:
+			resetTimer(registerTimer, s.refreshInterval())
 		case <-subscribeRefreshRequests:
 			if channelClosed(s.registrationMaintenanceStop) {
 				stopMaintenance()
@@ -334,6 +336,12 @@ func (s *Registrar) Maintain(ctx context.Context) error {
 			s.refreshSubscription(ctx)
 			resetTimer(subscribeTimer, s.subscribeRefreshInterval())
 		case <-registerTimerC:
+			// A NOTIFY or a concurrent REGISTER can have changed the deadline
+			// while the previous timer was ready.
+			if next := s.refreshInterval(); next > 0 {
+				registerTimer.Reset(next)
+				continue
+			}
 			if err := s.maintainRegistration(ctx); err != nil {
 				if hasJoinedErrors(err) {
 					return err
@@ -348,7 +356,6 @@ func (s *Registrar) Maintain(ctx context.Context) error {
 				return err
 			}
 			s.logger.Info("IMS registration refreshed", "next_refresh", s.refreshInterval())
-			registerTimer.Reset(s.refreshInterval())
 		case <-subscribeTimerC:
 			if channelClosed(s.registrationMaintenanceStop) {
 				stopMaintenance()

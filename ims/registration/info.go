@@ -9,6 +9,8 @@ import (
 // Info contains the identities supplied by the network for a current registration.
 // MSISDN is empty unless the associated identities identify one global number.
 type Info struct {
+	// Registered reports whether the local Contact binding is still valid.
+	// A reg-event subscription may outlive that binding.
 	Registered     bool
 	AssociatedURIs []string
 	MSISDN         string
@@ -19,7 +21,7 @@ type Info struct {
 // Info returns a detached snapshot without exposing SIP security state.
 func (s *Registrar) Info() Info {
 	s.mu.Lock()
-	info := Info{Registered: s.state.Registered}
+	info := Info{Registered: s.registeredLocked()}
 	if info.Registered {
 		info.AssociatedURIs = slices.Clone(s.state.AssociatedURIs)
 	}

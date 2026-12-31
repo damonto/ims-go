@@ -44,7 +44,12 @@ type subscribeExchangeResult struct {
 type regInfoRegistrationEntry struct {
 	AOR      string
 	State    string
-	Contacts map[string]regInfoContact
+	Contacts map[string]regInfoContactEntry
+}
+
+type regInfoContactEntry struct {
+	regInfoContact
+	version int
 }
 
 func (s *Registrar) Subscribe(ctx context.Context) (retErr error) {
@@ -528,14 +533,20 @@ func regInfoContentTypeMatches(value string) bool {
 
 func (s *Registrar) applyRegInfo(info regInfo) (bool, error) {
 	s.mu.Lock()
-	var versionGap bool
+	var changed, versionGap bool
 	var currentVersion, receivedVersion int
 	defer func() {
+		s.mu.Unlock()
+		if changed {
+			s.notifyRegistrationChange()
+		}
 		if versionGap {
 			s.logger.Debug("registration event version gap", "current", currentVersion, "received", receivedVersion)
 		}
 	}()
-	defer s.mu.Unlock()
+	if s.closed {
+		return false, nil
+	}
 
 	version, ok := info.version()
 	if !ok {
@@ -576,6 +587,7 @@ func (s *Registrar) applyRegInfo(info regInfo) (bool, error) {
 	fullState := strings.EqualFold(strings.TrimSpace(info.State), regInfoStateFull)
 	foundOwnContact := false
 	foundActiveContact := false
+	var lifetime time.Duration
 	var networkTermination bool
 	var networkEvent string
 	var initialRequired bool
@@ -591,7 +603,7 @@ func (s *Registrar) applyRegInfo(info regInfo) (bool, error) {
 			initialReason = "registration terminated"
 		}
 		for _, contact := range reg.Contacts {
-			if !contactMatchesCurrentBinding(contact, state, contactURI, registerCallID, registerCSeq) {
+			if !contactMatchesCurrentBinding(contact.regInfoContact, state, contactURI, registerCallID, registerCSeq) {
 				continue
 			}
 			foundOwnContact = true
@@ -600,9 +612,23 @@ func (s *Registrar) applyRegInfo(info regInfo) (bool, error) {
 					continue
 				}
 				foundActiveContact = true
-				s.state.Registered = true
-				if expires, ok := contact.expiresDuration(); ok {
-					s.state.RegisterExpires = expires
+				// RFC 3680 §§5.1–5.2: expires is relative to the NOTIFY
+				// that supplied it. A partial update can leave old rows intact.
+				if contact.version != version {
+					continue
+				}
+				// Like AOSP, keep the existing deadline for an active contact
+				// with zero remaining seconds. Only termination removes it
+				// early (TS 24.229 §5.1.1.7). A shortened event cannot renew it.
+				expires, ok := parseExpires(contact.ExpiresAttr)
+				if !ok || expires == 0 {
+					continue
+				}
+				if strings.TrimSpace(contact.Event) == regInfoContactEventShortened && expires > time.Until(s.bindingExpiresAt) {
+					continue
+				}
+				if lifetime == 0 || expires < lifetime {
+					lifetime = expires
 				}
 				continue
 			}
@@ -619,15 +645,18 @@ func (s *Registrar) applyRegInfo(info regInfo) (bool, error) {
 	}
 
 	if networkTermination && !foundActiveContact {
-		s.state.Registered = false
+		changed = s.setBindingExpiryLocked(time.Time{})
 		return refresh, networkDeregisteredError(networkEvent)
 	}
 	if (initialRequired && !foundActiveContact) || (fullState && (!foundOwnContact || !foundActiveContact)) {
-		s.state.Registered = false
+		changed = s.setBindingExpiryLocked(time.Time{})
 		if initialReason == "" {
 			initialReason = "registration event full state missing current contact"
 		}
 		return refresh, initialRegistrationRequiredFromRegInfo(initialReason)
+	}
+	if lifetime > 0 && !s.bindingExpiresAt.IsZero() {
+		changed = s.applyBindingLifetimeLocked(lifetime, true)
 	}
 	return refresh, nil
 }
@@ -684,16 +713,19 @@ func (s *Registrar) updateRegInfoTable(info regInfo) {
 		entry, ok := s.regInfoRegistrations[id]
 		if !ok {
 			entry = regInfoRegistrationEntry{
-				Contacts: make(map[string]regInfoContact, len(reg.Contact)),
+				Contacts: make(map[string]regInfoContactEntry, len(reg.Contact)),
 			}
 		}
 		entry.AOR = strings.TrimSpace(reg.AOR)
 		entry.State = strings.TrimSpace(reg.State)
 		if entry.Contacts == nil {
-			entry.Contacts = make(map[string]regInfoContact, len(reg.Contact))
+			entry.Contacts = make(map[string]regInfoContactEntry, len(reg.Contact))
 		}
 		for _, contact := range reg.Contact {
-			entry.Contacts[strings.TrimSpace(contact.ID)] = cloneRegInfoContact(contact)
+			entry.Contacts[strings.TrimSpace(contact.ID)] = regInfoContactEntry{
+				regInfoContact: cloneRegInfoContact(contact),
+				version:        s.regInfoVersion,
+			}
 		}
 		s.regInfoRegistrations[id] = entry
 	}

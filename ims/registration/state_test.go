@@ -1,13 +1,121 @@
 package registration
 
 import (
+	"errors"
 	"maps"
 	"math"
+	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/damonto/ims-go/ims/sip"
 )
+
+func newBindingTestService(t *testing.T, cfg Config) (*Registrar, *stubTransport) {
+	t.Helper()
+	transport := newTCPTransport(5062, 5060)
+	svc := newTestService(t, cfg, transport, stubCard{})
+	t.Cleanup(func() {
+		if err := errors.Join(svc.Close(), svc.sess.Close()); err != nil {
+			t.Errorf("closing registration: %v", err)
+		}
+	})
+	return svc, transport
+}
+
+func applyTestRegisterSuccess(t *testing.T, svc *Registrar, msg sip.Message) {
+	t.Helper()
+	grant, err := svc.checkRegisterResponse(msg, svc.CurrentFlow())
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.applyRegisterSuccess(msg, grant)
+}
+
+func TestBindingExpiresWithoutChangeListener(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc, _ := newBindingTestService(t, Config{RegisterExpires: 30 * time.Second})
+		ok := sip.NewResponse(200, "OK")
+		ok.Headers.Add("Expires", `"10"`)
+		applyTestRegisterSuccess(t, svc, ok)
+
+		// A 423 changes the requested duration, but only a successful
+		// REGISTER can grant that duration.
+		time.Sleep(5 * time.Second)
+		tooBrief := sip.NewResponse(423, "Interval Too Brief")
+		tooBrief.Headers.Add("Min-Expires", "60")
+		var adjusted bool
+		if err := svc.adjustRegisterExpiresFrom423(tooBrief, &adjusted); err != nil {
+			t.Fatal(err)
+		}
+		if !svc.State().Registered || !svc.Info().Registered {
+			t.Fatal("binding expired before its deadline")
+		}
+		if got := svc.buildRegister(nil, nil).Header("Expires"); got != "60" {
+			t.Fatalf("requested lifetime after 423 = %q, want 60", got)
+		}
+		if got := svc.State().RegisterExpires; got != 10*time.Second {
+			t.Fatalf("granted lifetime after 423 = %v, want 10s", got)
+		}
+		time.Sleep(5 * time.Second)
+		if svc.State().Registered || svc.Info().Registered {
+			t.Fatal("423 extended the current binding")
+		}
+	})
+}
+
+func TestRefreshZeroLifetimeRequiresInitialRegistration(t *testing.T) {
+	svc, transport := newBindingTestService(t, Config{})
+	registerService(t, svc, transport)
+	transport.onWrite = func(data []byte) {
+		req := mustParseMessage(t, data)
+		transport.queue(newResponse(req, 200, "OK", sip.Header{Name: "Expires", Value: "0"}))
+	}
+	err := svc.Refresh(t.Context())
+	if got := svc.State(); !InitialRegistrationRequired(err) || got.Registered || got.RegisterExpires != 0 {
+		t.Fatalf("Refresh() error = %v, registered = %t, expires = %v, want initial registration", err, got.Registered, got.RegisterExpires)
+	}
+}
+
+func TestBindingExpiresWhileAwaitingReplacementNotify(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var svc *Registrar
+		var states []bool
+		svc, _ = newBindingTestService(t, Config{
+			RegisterExpires: 2 * time.Second,
+			OnRegistrationChange: func() {
+				states = append(states, svc.Info().Registered)
+			},
+		})
+		applyTestRegisterSuccess(t, svc, sip.NewResponse(200, "OK"))
+		svc.retireSingleRegistration()
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if !slices.Equal(states, []bool{true, false}) {
+			t.Fatalf("registration changes = %v, want [true false]", states)
+		}
+	})
+}
+
+func TestDeregisterAfterBindingExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc, transport := newBindingTestService(t, Config{RegisterExpires: 10 * time.Second})
+		resp := sip.NewResponse(200, "OK")
+		resp.Headers.Add("Service-Route", "<sip:scscf.example.test;lr>")
+		applyTestRegisterSuccess(t, svc, resp)
+		time.Sleep(10 * time.Second)
+		if svc.Info().Registered || len(svc.State().ServiceRoutes) == 0 {
+			t.Fatal("expiry should preserve the flow for a pending retry")
+		}
+		if err := svc.Deregister(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if countWrites(transport) != 0 || len(svc.State().ServiceRoutes) != 0 {
+			t.Fatal("Deregister should clear the expired flow locally")
+		}
+	})
+}
 
 func TestComparableSIPURIUnmarshalText(t *testing.T) {
 	tests := []struct {

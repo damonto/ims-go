@@ -38,20 +38,34 @@ type registerBinding struct {
 	regID    uint32
 }
 
-func registerResponseExpires(msg sip.Message, binding registerBinding) (time.Duration, bool) {
+func registerResponseExpires(msg sip.Message, binding registerBinding, requested time.Duration) (time.Duration, error) {
+	matched := false
 	for _, value := range msg.HeadersByName("Contact") {
 		for _, part := range sip.SplitHeaderList(value) {
-			_, params := sip.AddressURIAndParams(part)
 			if !contactMatchesRegisterBinding(part, binding) {
 				continue
 			}
-			if expires, ok := parseExpires(sip.HeaderParam(params, "expires")); ok && expires > 0 {
-				return expires, true
+			matched = true
+			_, params := sip.AddressURIAndParams(part)
+			if expires, ok := parseExpires(sip.HeaderParam(params, "expires")); ok {
+				return expires, nil
 			}
 		}
 	}
-	expires, ok := parseExpires(msg.Header("Expires"))
-	return expires, ok && expires > 0
+	if binding.regID != 0 && !matched {
+		return 0, fmt.Errorf("%w: reg-id %d", errRegisterBindingMissing, binding.regID)
+	}
+	// Some peers quote the delta-seconds value. AOSP accepts that form too.
+	value := strings.TrimSpace(msg.Header("Expires"))
+	if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
+		value = value[1 : len(value)-1]
+	}
+	if expires, ok := parseExpires(value); ok {
+		return expires, nil
+	}
+	// Keep accepting peers that omit both lifetimes. Use the whole seconds
+	// actually requested on the wire.
+	return time.Duration(expiresSeconds(requested)) * time.Second, nil
 }
 
 func contactMatchesRegisterBinding(value string, binding registerBinding) bool {
@@ -302,10 +316,7 @@ func (s *Registrar) registerBindingForFlow(flow Flow) registerBinding {
 	}
 }
 
-func (s *Registrar) applyAssociatedURI(msg sip.Message) bool {
-	uris := associatedURIsFromMessage(msg)
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Registrar) setAssociatedURIsLocked(uris []string) bool {
 	changed := !slices.Equal(s.state.AssociatedURIs, uris)
 	s.state.AssociatedURIs = uris
 	if len(uris) == 0 {
@@ -346,22 +357,12 @@ func serviceRoutesFromMessage(msg sip.Message) []string {
 	return routes
 }
 
-func (s *Registrar) currentRegisterExpires() time.Duration {
+// A shortened binding changes the renewal time, not the duration requested
+// in the next REGISTER (TS 24.229 §§5.1.1.4.1, 5.1.1.5A).
+func (s *Registrar) requestedRegisterExpires() time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.state.RegisterExpires > 0 {
-		return s.state.RegisterExpires
-	}
-	return s.cfg.RegisterExpires
-}
-
-func (s *Registrar) setRegisterExpires(expires time.Duration) {
-	if expires <= 0 {
-		return
-	}
-	s.mu.Lock()
-	s.state.RegisterExpires = expires
-	s.mu.Unlock()
+	return s.requestedExpires
 }
 
 func expiresSeconds(expires time.Duration) int64 {
@@ -369,34 +370,37 @@ func expiresSeconds(expires time.Duration) int64 {
 }
 
 func (s *Registrar) refreshInterval() time.Duration {
-	return refreshIntervalFor(s.currentRegisterExpires())
-}
-
-func (s *Registrar) applyRegisterExpires(msg sip.Message) {
-	expires, ok := registerResponseExpires(msg, s.currentRegisterBinding())
-	if !ok {
-		return
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.registerRefreshAt.IsZero() {
+		return refreshIntervalFor(s.cfg.RegisterExpires)
 	}
-	s.setRegisterExpires(expires)
+	return max(0, time.Until(s.registerRefreshAt))
 }
 
-func (s *Registrar) validateRegisterSuccess(msg sip.Message) (bool, error) {
-	return s.validateRegisterSuccessForFlow(msg, s.CurrentFlow())
+type registerGrant struct {
+	expires            time.Duration
+	singleRegistration bool
 }
 
-func (s *Registrar) validateRegisterSuccessForFlow(msg sip.Message, flow Flow) (bool, error) {
-	if !s.multipleRegistration() {
-		return s.cfg.RegistrationGroup != nil, nil
-	}
+// Match the binding before a single-registration fallback drops the reg-id
+// used for this request (TS 24.229 §5.1.1.4.1, RFC 3261 §10.2.4).
+func (s *Registrar) checkRegisterResponse(msg sip.Message, flow Flow) (registerGrant, error) {
 	binding := s.registerBindingForFlow(flow)
-	for _, value := range msg.HeadersByName("Contact") {
-		for _, contact := range sip.SplitHeaderList(value) {
-			if contactMatchesRegisterBinding(contact, binding) {
-				return !msg.HeaderHasToken("Require", "outbound"), nil
-			}
-		}
+	expires, err := registerResponseExpires(msg, binding, s.requestedRegisterExpires())
+	if err != nil {
+		return registerGrant{}, err
 	}
-	return false, fmt.Errorf("%w: reg-id %d", errRegisterBindingMissing, binding.regID)
+	if expires == 0 {
+		// An explicit zero also invalidates a previously active binding.
+		// Do not promote the proposed flow or displace another owner.
+		s.setRegistered(false)
+		return registerGrant{}, initialRegistrationRequiredAfterError(errors.New("REGISTER granted a zero lifetime"))
+	}
+	return registerGrant{
+		expires:            expires,
+		singleRegistration: s.cfg.RegistrationGroup != nil && (binding.regID == 0 || !msg.HeaderHasToken("Require", "outbound")),
+	}, nil
 }
 
 func (s *Registrar) applyRegisterCapability(singleRegistration bool) {
@@ -417,17 +421,21 @@ func (s *Registrar) applyRegisterCapability(singleRegistration bool) {
 	s.logger.Info("IMS registrar does not support multiple registration; using one preferred flow", "registration_id", s.cfg.RegistrationID)
 }
 
-func (s *Registrar) applyRegisterSuccess(msg sip.Message) {
-	s.resetRegInfoState()
+func (s *Registrar) applyRegisterSuccess(msg sip.Message, grant registerGrant) {
+	s.applyRegisterCapability(grant.singleRegistration)
+	// Reginfo versions belong to the subscription, which survives a REGISTER
+	// refresh (RFC 3680 §5.2). A duplicate NOTIFY must not move the new deadline.
 	s.rememberRegisterTransaction(msg)
-	identitiesChanged := s.applyAssociatedURI(msg)
 	s.applyServiceRoutes(msg)
 	s.applyAuthenticationInfo(msg)
-	s.applyRegisterExpires(msg)
-	s.extendActiveSecureAssociationLifetime(s.secureAssociationExpiresAt(time.Now()))
-	s.setRegistered(true)
+	uris := associatedURIsFromMessage(msg)
+	s.mu.Lock()
+	identitiesChanged := s.setAssociatedURIsLocked(uris)
+	changed := s.applyBindingLifetimeLocked(grant.expires, false)
+	s.mu.Unlock()
+	s.extendActiveSecureAssociationLifetime(s.secureAssociationExpiresAt(time.Now(), grant.expires))
 	s.applyRegisterKeepAlive(msg)
-	if identitiesChanged {
+	if changed || identitiesChanged {
 		s.notifyRegistrationChange()
 	}
 }
@@ -444,12 +452,13 @@ func (s *Registrar) resetRegistrationState() {
 	callID, sessionID, tag, _ := sip.NewTransaction()
 
 	s.mu.Lock()
-	s.state.Registered = false
+	changed := s.setBindingExpiryLocked(time.Time{})
 	s.state.AssociatedURIs = nil
 	s.state.DefaultPublicID = s.state.PublicIdentity
 	s.state.SIPPublicID = ""
 	s.state.TelPublicID = ""
 	s.state.RegisterExpires = s.cfg.RegisterExpires
+	s.requestedExpires = s.cfg.RegisterExpires
 	s.state.Flow = Flow{}
 	s.state.ServiceRoutes = nil
 	s.state.SecurityClient = nextFlow.SecurityClient
@@ -485,7 +494,9 @@ func (s *Registrar) resetRegistrationState() {
 	s.regInfoRegistrations = make(map[string]regInfoRegistrationEntry)
 	s.mu.Unlock()
 	s.releaseRegistrationOwnership()
-	s.notifyRegistrationChange()
+	if changed {
+		s.notifyRegistrationChange()
+	}
 }
 
 func (s *Registrar) rememberRegisterTransaction(msg sip.Message) {
@@ -502,8 +513,13 @@ func (s *Registrar) rememberRegisterTransaction(msg sip.Message) {
 
 func (s *Registrar) setRegistered(registered bool) {
 	s.mu.Lock()
-	changed := s.state.Registered != registered
-	s.state.Registered = registered
+	var changed bool
+	if registered {
+		changed = s.applyBindingLifetimeLocked(s.state.RegisterExpires, false)
+	} else {
+		s.state.RegisterExpires = 0
+		changed = s.setBindingExpiryLocked(time.Time{})
+	}
 	s.mu.Unlock()
 	if !registered {
 		s.releaseRegistrationOwnership()
@@ -511,6 +527,75 @@ func (s *Registrar) setRegistered(registered bool) {
 	if changed {
 		s.notifyRegistrationChange()
 	}
+}
+
+// A 423 changes the requested duration without renewing the current binding.
+// Only a successful REGISTER or a fresh reginfo lifetime moves the deadline.
+func (s *Registrar) applyBindingLifetimeLocked(expires time.Duration, fromNotify bool) bool {
+	if s.closed || s.registrationMaintenanceStopped {
+		return false
+	}
+	now := time.Now()
+	expiresAt := now.Add(expires)
+	refreshAt := expiresAt.Add(-min(600*time.Second, expires/2))
+	// A NOTIFY reports remaining time. Halving it again on every update
+	// could postpone renewal indefinitely (TS 24.229 §5.1.1.4.1).
+	if !fromNotify || !now.Before(s.bindingExpiresAt) || refreshAt.Before(s.registerRefreshAt) {
+		s.registerRefreshAt = refreshAt
+	}
+	s.state.RegisterExpires = expires
+	changed := s.setBindingExpiryLocked(expiresAt)
+	// Coalesce updates. Maintain always reads the latest absolute deadline.
+	select {
+	case s.registerRefreshChanged <- struct{}{}:
+	default:
+	}
+	return changed
+}
+
+// setBindingExpiryLocked reports whether listeners need a new snapshot.
+// A zero time clears the binding. An elapsed deadline retains the flow for
+// a pending Retry-After without extending the binding (RFC 3261 §10.2.2).
+func (s *Registrar) setBindingExpiryLocked(expiresAt time.Time) bool {
+	now := time.Now()
+	registered := now.Before(expiresAt)
+	changed := registered != now.Before(s.bindingExpiresAt)
+	s.bindingExpiresAt = expiresAt
+	if !registered {
+		s.registerRefreshAt = time.Time{}
+	}
+	if s.bindingExpiryCancel != nil {
+		close(s.bindingExpiryCancel)
+		s.bindingExpiryCancel = nil
+		// Clearing a binding can race its pending expiry notification.
+		changed = changed || !registered
+	}
+	if !registered || s.cfg.OnRegistrationChange == nil {
+		return changed
+	}
+
+	cancel := make(chan struct{})
+	s.bindingExpiryCancel = cancel
+	timer := time.NewTimer(time.Until(expiresAt))
+	// A replaced flow stops refreshing while it awaits the network NOTIFY.
+	// Its deadline still applies until renewal, explicit removal, or Close.
+	s.maintenanceWG.Go(func() {
+		defer timer.Stop()
+		select {
+		case <-cancel:
+			return
+		case <-timer.C:
+		}
+		s.mu.Lock()
+		if s.bindingExpiryCancel != cancel {
+			s.mu.Unlock()
+			return
+		}
+		s.bindingExpiryCancel = nil
+		s.mu.Unlock()
+		s.notifyRegistrationChange()
+	})
+	return changed
 }
 
 func (s *Registrar) releaseRegistrationOwnership() {
@@ -522,5 +607,10 @@ func (s *Registrar) releaseRegistrationOwnership() {
 func (s *Registrar) isRegistered() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.state.Registered
+	return s.registeredLocked()
+}
+
+// Snapshots must be accurate even before the expiry notification runs.
+func (s *Registrar) registeredLocked() bool {
+	return time.Now().Before(s.bindingExpiresAt)
 }

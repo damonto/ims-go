@@ -1411,7 +1411,7 @@ func TestRegisterSuccessMaintainsSecureAssociationLifetime(t *testing.T) {
 			}
 
 			resp := newResponse(svc.buildRegister(nil, nil), 200, "OK", sip.Header{Name: "Expires", Value: strconv.Itoa(int(tt.response / time.Second))})
-			svc.applyRegisterSuccess(resp)
+			applyTestRegisterSuccess(t, svc, resp)
 			got := svc.currentSecureAssociationExpiresAt()
 
 			switch {
@@ -1455,10 +1455,8 @@ func TestSecureAssociationLifetimeUsesIMSGrace(t *testing.T) {
 					t.Fatalf("applyRegisterChallenge() error = %v", err)
 				}
 			}
-			svc.setRegisterExpires(tt.expires)
-
 			now := time.Unix(1000, 0)
-			got := svc.secureAssociationExpiresAt(now)
+			got := svc.secureAssociationExpiresAt(now, tt.expires)
 			if tt.want == 0 {
 				if !got.IsZero() {
 					t.Fatalf("secureAssociationExpiresAt() = %v, want zero", got)
@@ -6795,7 +6793,7 @@ func TestRegisterSuccessStartsRFC6223KeepAlive(t *testing.T) {
 			useRegistrationKeepAliveInterval(t, svc, 10*time.Millisecond)
 			closeRegistrarAfterTest(t, svc)
 
-			svc.applyRegisterSuccess(registerResponseWithViaKeep(svc, "30"))
+			applyTestRegisterSuccess(t, svc, registerResponseWithViaKeep(svc, "30"))
 			waitForWriteCount(t, tt.transport, 1)
 			tt.assertData(t, transportWriteAt(t, tt.transport, 0))
 		})
@@ -6816,7 +6814,7 @@ func TestRegisterSuccessSkipsKeepAliveWhenTransportDisablesIt(t *testing.T) {
 			useRegistrationKeepAliveInterval(t, svc, time.Millisecond)
 			closeRegistrarAfterTest(t, svc)
 
-			svc.applyRegisterSuccess(registerResponseWithViaKeep(svc, "30"))
+			applyTestRegisterSuccess(t, svc, registerResponseWithViaKeep(svc, "30"))
 			time.Sleep(10 * time.Millisecond)
 			if got := countWrites(transport.stubTransport); got != 0 {
 				t.Fatalf("keepalive write count = %d, want 0", got)
@@ -6844,13 +6842,13 @@ func TestRegisterSuccessStopsRFC6223KeepAliveWhenNotRenegotiated(t *testing.T) {
 			svc := newTestService(t, Config{}, transport, stubCard{})
 			closeRegistrarAfterTest(t, svc)
 
-			svc.applyRegisterSuccess(registerResponseWithViaKeep(svc, "30"))
+			applyTestRegisterSuccess(t, svc, registerResponseWithViaKeep(svc, "30"))
 			keepalive := currentRegistrationKeepAlive(t, svc)
 			if keepalive == nil {
 				t.Fatal("registrationKeepAlive = nil, want active keepalive")
 			}
 
-			svc.applyRegisterSuccess(registerResponseWithoutViaKeep(svc))
+			applyTestRegisterSuccess(t, svc, registerResponseWithoutViaKeep(svc))
 			if got := currentRegistrationKeepAlive(t, svc); got != nil {
 				t.Fatal("registrationKeepAlive is still active after response without keep")
 			}
@@ -6887,7 +6885,7 @@ func TestMaintainReturnsRFC6223KeepAliveFailure(t *testing.T) {
 				errCh <- svc.Maintain(t.Context())
 			}()
 
-			svc.applyRegisterSuccess(registerResponseWithViaKeep(svc, "30"))
+			applyTestRegisterSuccess(t, svc, registerResponseWithViaKeep(svc, "30"))
 
 			select {
 			case err := <-errCh:
@@ -6914,7 +6912,7 @@ func TestDeregisterStopsRFC6223KeepAlive(t *testing.T) {
 			svc := newTestService(t, Config{}, transport, stubCard{})
 			registerService(t, svc, transport)
 
-			svc.applyRegisterSuccess(registerResponseWithViaKeep(svc, "30"))
+			applyTestRegisterSuccess(t, svc, registerResponseWithViaKeep(svc, "30"))
 			keepalive := currentRegistrationKeepAlive(t, svc)
 			if keepalive == nil {
 				t.Fatal("registrationKeepAlive = nil, want active keepalive")
@@ -6957,7 +6955,7 @@ func TestCloseStopsRFC6223KeepAlive(t *testing.T) {
 			transport := newTCPTransport(5062, 5060)
 			svc := newTestService(t, Config{}, transport, stubCard{})
 
-			svc.applyRegisterSuccess(registerResponseWithViaKeep(svc, "30"))
+			applyTestRegisterSuccess(t, svc, registerResponseWithViaKeep(svc, "30"))
 			keepalive := currentRegistrationKeepAlive(t, svc)
 			if keepalive == nil {
 				t.Fatal("registrationKeepAlive = nil, want active keepalive")

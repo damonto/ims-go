@@ -557,11 +557,11 @@ func contextWithDoneDeadline(done <-chan struct{}, deadline time.Time) (context.
 	}
 }
 
-func (s *Registrar) secureAssociationExpiresAt(now time.Time) time.Time {
+func (s *Registrar) secureAssociationExpiresAt(now time.Time, granted time.Duration) time.Time {
 	if s.currentSecurityVerify() == nil {
 		return time.Time{}
 	}
-	return now.Add(s.currentRegisterExpires() + secureAssociationLifetimeGrace)
+	return now.Add(granted + secureAssociationLifetimeGrace)
 }
 
 func (s *Registrar) currentSecureAssociationExpiresAt() time.Time {

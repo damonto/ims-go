@@ -63,6 +63,53 @@ func TestMultipleRegistrationRequestFields(t *testing.T) {
 	}
 }
 
+func TestRegisterMatchesExpiresBeforeSingleFlowFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		own     string
+		other   string
+		wantErr bool
+	}{
+		{"another binding expired", "120", "0", false},
+		{"own binding expired", "0", "120", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, transport := newBindingTestService(t, Config{
+				IMEI: "123456789012345", RegistrationGroup: &Group{},
+				RegistrationID: 1, RegistrationPreference: 1000,
+			})
+			transport.onWrite = func(data []byte) {
+				req := mustParseMessage(t, data)
+				if countWrites(transport) == 1 {
+					transport.queue(newUnauthorizedRegisterResponse(req, testNonce, 0))
+					return
+				}
+				// No Require: outbound. Match the response using the reg-id
+				// sent in this request, before falling back to one flow.
+				contact := req.Header("Contact")
+				other := strings.Replace(contact, "reg-id=1", "reg-id=2", 1)
+				transport.queue(newResponse(req, 200, "OK",
+					sip.Header{Name: "Contact", Value: other + ";expires=" + tc.other},
+					sip.Header{Name: "Contact", Value: contact + ";expires=" + tc.own},
+					sip.Header{Name: "Expires", Value: "600"}))
+			}
+			err := svc.Register(t.Context())
+			if tc.wantErr {
+				if !InitialRegistrationRequired(err) || svc.Info().Registered || !svc.multipleRegistration() {
+					t.Fatalf("expired binding accepted: err=%v registered=%t multiple=%t", err, svc.Info().Registered, svc.multipleRegistration())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := svc.State(); !got.Registered || got.RegisterExpires != 120*time.Second || svc.multipleRegistration() {
+				t.Fatalf("registered=%t expires=%v multiple=%t, want true, 120s, false", got.Registered, got.RegisterExpires, svc.multipleRegistration())
+			}
+		})
+	}
+}
+
 func TestValidateMultipleRegistrationSuccess(t *testing.T) {
 	tests := []struct {
 		name                  string
@@ -113,16 +160,16 @@ func TestValidateMultipleRegistrationSuccess(t *testing.T) {
 				}
 			}
 			resp.Headers.Add("Contact", contact)
-			singleRegistration, err := svc.validateRegisterSuccess(resp)
+			grant, err := svc.checkRegisterResponse(resp, svc.CurrentFlow())
 			if tt.wantErr != nil {
 				if !errors.Is(err, tt.wantErr) {
-					t.Fatalf("validateRegisterSuccess() error = %v, want %v", err, tt.wantErr)
+					t.Fatalf("checkRegisterResponse() error = %v, want %v", err, tt.wantErr)
 				}
 			} else if err != nil {
-				t.Fatalf("validateRegisterSuccess() error = %v", err)
+				t.Fatalf("checkRegisterResponse() error = %v", err)
 			}
-			if singleRegistration != tt.wantSingle {
-				t.Fatalf("single registration = %t, want %t", singleRegistration, tt.wantSingle)
+			if grant.singleRegistration != tt.wantSingle {
+				t.Fatalf("single registration = %t, want %t", grant.singleRegistration, tt.wantSingle)
 			}
 			if !svc.multipleRegistration() {
 				t.Fatal("validation changed registration capability")
@@ -131,7 +178,7 @@ func TestValidateMultipleRegistrationSuccess(t *testing.T) {
 				return
 			}
 
-			svc.applyRegisterCapability(singleRegistration)
+			svc.applyRegisterSuccess(resp, grant)
 			if got := svc.multipleRegistration(); got != tt.wantMultiple {
 				t.Fatalf("multipleRegistration() = %t, want %t", got, tt.wantMultiple)
 			}
@@ -148,7 +195,6 @@ func TestValidateMultipleRegistrationSuccess(t *testing.T) {
 				t.Fatalf("Supported = %q, outbound = %t, want %t", request.Header("Supported"), got, tt.wantMultiple)
 			}
 
-			svc.applyRegisterSuccess(resp)
 			if !svc.State().Registered {
 				t.Fatal("registration was not accepted after successful response")
 			}
@@ -480,9 +526,9 @@ func TestRegisterResponseExpiresMatchesRegistrationID(t *testing.T) {
 			for _, contact := range contacts {
 				resp.Headers.Add("Contact", contact)
 			}
-			got, ok := registerResponseExpires(resp, tt.binding)
-			if !ok || got != tt.want {
-				t.Fatalf("registerResponseExpires() = %v, %t, want %v, true", got, ok, tt.want)
+			got, err := registerResponseExpires(resp, tt.binding, defaultIMSExpires)
+			if err != nil || got != tt.want {
+				t.Fatalf("registerResponseExpires() = %v, %v, want %v, nil", got, err, tt.want)
 			}
 		})
 	}

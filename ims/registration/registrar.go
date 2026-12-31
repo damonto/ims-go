@@ -64,8 +64,8 @@ type Config struct {
 	GeolocationCountry        string
 	UseTelURIForPIDFXML       bool
 	Logger                    *slog.Logger
-	// OnRegistrationChange must return promptly; consumers read Info for the
-	// latest state. It can run during establishment, refresh, or cleanup.
+	// OnRegistrationChange must return promptly. Consumers read Info for the
+	// latest state. Calls during establishment, refresh, expiry or cleanup may overlap.
 	// It must not re-enter registration or cleanup operations on this registrar.
 	OnRegistrationChange func()
 	// OnRegisterStage observes initial registration synchronously and must return promptly.
@@ -154,6 +154,10 @@ type Registrar struct {
 	cseq                int64
 	lastRegisterCallID  string
 	lastRegisterCSeq    int64
+	requestedExpires    time.Duration
+	registerRefreshAt   time.Time
+	bindingExpiresAt    time.Time
+	bindingExpiryCancel chan struct{}
 
 	subscribeExpires     time.Duration
 	subscribeUnsupported bool
@@ -164,6 +168,7 @@ type Registrar struct {
 	regInfoRegistrations map[string]regInfoRegistrationEntry
 
 	registrationEvents          chan error
+	registerRefreshChanged      chan struct{}
 	subscribeRefreshRequests    chan struct{}
 	registrationMaintenanceStop chan struct{}
 	registrationReplacementDone chan struct{}
@@ -239,8 +244,10 @@ func New(cfg Config, sess *session.Stack, card Card) (*Registrar, error) {
 		callID:                      callID,
 		sessionID:                   sessionID,
 		tag:                         tag,
+		requestedExpires:            cfg.RegisterExpires,
 		regInfoRegistrations:        make(map[string]regInfoRegistrationEntry),
 		registrationEvents:          make(chan error, 1),
+		registerRefreshChanged:      make(chan struct{}, 1),
 		subscribeRefreshRequests:    make(chan struct{}, 1),
 		registrationMaintenanceStop: make(chan struct{}),
 		registrationReplacementDone: make(chan struct{}),

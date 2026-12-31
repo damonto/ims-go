@@ -9,7 +9,6 @@ import (
 	"io"
 	"strconv"
 	"strings"
-	"time"
 )
 
 var (
@@ -295,15 +294,6 @@ func (i regInfo) version() (int, bool) {
 		return 0, false
 	}
 	return int(version), true
-}
-
-func (c regInfoContact) expiresDuration() (time.Duration, bool) {
-	value := strings.TrimSpace(c.ExpiresAttr)
-	seconds, err := strconv.Atoi(value)
-	if err != nil || seconds <= 0 {
-		return 0, false
-	}
-	return time.Duration(seconds) * time.Second, true
 }
 
 func (c regInfoContact) active() bool {

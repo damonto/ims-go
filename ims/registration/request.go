@@ -34,7 +34,7 @@ func (s *Registrar) buildRegisterForFlowWithAuthorizationHeader(auth *security.A
 	if auth == nil {
 		legacyAuthorization = s.initialAuthorizationValue()
 	}
-	return s.buildRegisterRequestForFlow(auth, legacyAuthorization, verify, flow, s.registerContactValueForFlow(flow, contactPort), expiresSeconds(s.currentRegisterExpires()), viaPort, authorizationHeader)
+	return s.buildRegisterRequestForFlow(auth, legacyAuthorization, verify, flow, s.registerContactValueForFlow(flow, contactPort), expiresSeconds(s.requestedRegisterExpires()), viaPort, authorizationHeader)
 }
 
 func (s *Registrar) buildDeregister(auth *security.Authorization, verify *security.Param) sip.Message {

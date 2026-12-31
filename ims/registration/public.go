@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/damonto/ims-go/ims/security"
 	"github.com/damonto/ims-go/ims/session"
@@ -18,6 +19,7 @@ func (s *Registrar) State() State {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	state := s.state
+	state.Registered = s.registeredLocked()
 	state.AssociatedURIs = slices.Clone(state.AssociatedURIs)
 	state.Flow = s.flow.clone()
 	state.ServiceRoutes = append([]string(nil), state.Flow.ServiceRoutes...)
@@ -74,10 +76,16 @@ func (s *Registrar) StrictDialogRequestPolicy(routes []string) sip.ClientRequest
 }
 
 func (s *Registrar) Close() error {
-	s.stopRegistrationMaintenance()
+	s.mu.Lock()
+	s.stopRegistrationMaintenanceLocked()
+	changed := s.setBindingExpiryLocked(time.Time{})
+	s.mu.Unlock()
 	s.maintenanceWG.Wait()
 	err := errors.Join(s.closeSecureResources(), s.closeAttachment())
-	s.setRegistered(false)
+	s.releaseRegistrationOwnership()
+	if changed {
+		s.notifyRegistrationChange()
+	}
 	return err
 }
 

@@ -66,7 +66,10 @@ func TestRegistrationInfoCopiesIdentities(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			uris := []string{"tel:+15551234567"}
-			reg := &Registrar{state: State{Registered: registered, AssociatedURIs: slices.Clone(uris)}}
+			reg := &Registrar{state: State{RegisterExpires: defaultIMSExpires, AssociatedURIs: slices.Clone(uris)}}
+			if registered {
+				reg.setRegistered(true)
+			}
 			info := reg.Info()
 			if info.Registered != registered {
 				t.Fatalf("Registered = %v", info.Registered)
