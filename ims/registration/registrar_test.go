@@ -264,7 +264,7 @@ func registerService(t *testing.T, svc *Registrar, transport *stubTransport) {
 	}
 }
 
-func networkDeregistrationNotify(t *testing.T, svc *Registrar, event string) sip.Message {
+func networkDeregistrationNotify(t *testing.T, svc *Registrar, event regInfoContactEvent) sip.Message {
 	t.Helper()
 	info := regInfo{
 		Version: "1",
@@ -4074,7 +4074,7 @@ func TestMaintainRefreshesOnInterval(t *testing.T) {
 func TestMaintainRefreshesRegistrationEventSubscription(t *testing.T) {
 	transport := newUDPTransport(5062, 5060)
 	svc := newTestService(t, Config{}, transport, stubCard{})
-	svc.subscribeExpires = 2 * time.Second
+	svc.regEvent.expires = 2 * time.Second
 
 	refreshed := make(chan struct{}, 1)
 	transport.onWrite = func(data []byte) {
@@ -4106,7 +4106,7 @@ func TestMaintainRefreshesRegistrationEventSubscription(t *testing.T) {
 func TestMaintainIgnoresRegistrationEventSubscriptionRefreshError(t *testing.T) {
 	transport := newUDPTransport(5062, 5060)
 	svc := newTestService(t, Config{}, transport, stubCard{})
-	svc.subscribeExpires = 2 * time.Second
+	svc.regEvent.expires = 2 * time.Second
 
 	attempted := make(chan struct{}, 1)
 	transport.onWrite = func(data []byte) {
@@ -4169,9 +4169,9 @@ func TestDeregisterRetriesAfterChallenge(t *testing.T) {
 	registerService(t, svc, transport)
 	svc.mu.Lock()
 	svc.flow.ServiceRoutes = []string{"<sip:scscf.example.com;lr>"}
-	svc.subscription = subscriptionDialog{active: true, callID: "subscription-call"}
-	svc.regInfoVersion = 3
-	svc.regInfoVersionSet = true
+	svc.regEvent.dialog = subscriptionDialog{active: true, callID: "subscription-call"}
+	svc.regEvent.version = 3
+	svc.regEvent.versionSet = true
 	svc.mu.Unlock()
 
 	transport.onWrite = func(data []byte) {
@@ -4206,7 +4206,7 @@ func TestDeregisterRetriesAfterChallenge(t *testing.T) {
 	if subscription := svc.currentSubscription(); subscription.active {
 		t.Fatalf("subscription after deregistration = %+v, want inactive", subscription)
 	}
-	if svc.regInfoVersionSet {
+	if svc.regEvent.versionSet {
 		t.Fatal("regInfoVersionSet = true, want false")
 	}
 	realm, nonce, algorithm, qop := svc.currentAuthState()
@@ -4959,7 +4959,7 @@ func TestSubscriptionStateHeaderText(t *testing.T) {
 	tests := []struct {
 		name        string
 		value       string
-		wantState   string
+		wantState   subscriptionState
 		wantExpires time.Duration
 		wantErr     bool
 	}{
@@ -5151,7 +5151,7 @@ func TestNotifySubscriptionStateTerminatedRequestsNewSubscription(t *testing.T) 
 		t.Fatal("subscription active = true, want false")
 	}
 	select {
-	case <-svc.subscribeRefreshRequests:
+	case <-svc.regEvent.refreshRequests:
 	default:
 		t.Fatal("subscription refresh request missing")
 	}
@@ -5194,7 +5194,7 @@ func TestNotifyTerminatedSubscriptionRefreshesOnlyWhileRegistered(t *testing.T) 
 				t.Fatal("HandleRequest() handled = false, want true")
 			}
 			select {
-			case <-svc.subscribeRefreshRequests:
+			case <-svc.regEvent.refreshRequests:
 				if !tt.wantRefresh {
 					t.Fatal("unexpected subscription refresh after deregistration")
 				}
@@ -5473,8 +5473,8 @@ func TestRegInfoIDsRemainStableAcrossNotifications(t *testing.T) {
 			if !errors.Is(err, errInvalidRegInfo) {
 				t.Fatalf("applyRegInfo(update) error = %v, want invalid reginfo", err)
 			}
-			if svc.regInfoVersion != 1 {
-				t.Fatalf("regInfoVersion = %d, want unchanged 1", svc.regInfoVersion)
+			if svc.regEvent.version != 1 {
+				t.Fatalf("regInfoVersion = %d, want unchanged 1", svc.regEvent.version)
 			}
 		})
 	}
@@ -5543,8 +5543,8 @@ func TestRegInfoSharedContactIDAcrossRegistrations(t *testing.T) {
 			if _, err := svc.applyRegInfo(partial); err != nil {
 				t.Fatalf("applyRegInfo(partial) error = %v", err)
 			}
-			if svc.regInfoVersion != 1 {
-				t.Fatalf("regInfoVersion = %d, want 1", svc.regInfoVersion)
+			if svc.regEvent.version != 1 {
+				t.Fatalf("regInfoVersion = %d, want 1", svc.regEvent.version)
 			}
 		})
 	}
@@ -5574,7 +5574,7 @@ func TestNotifyRegInfoAcceptsContentTypeParameters(t *testing.T) {
 	if !handled {
 		t.Fatal("HandleRequest() handled = false, want true")
 	}
-	if !svc.regInfoVersionSet {
+	if !svc.regEvent.versionSet {
 		t.Fatal("regInfoVersionSet = false, want true")
 	}
 }
@@ -6472,11 +6472,11 @@ func TestApplyRegInfoDiscardsOldVersionBeforeConsistencyChecks(t *testing.T) {
 			if refresh, err := svc.applyRegInfo(old); err != nil || refresh {
 				t.Fatalf("applyRegInfo(old) = refresh %t, error %v; want discarded", refresh, err)
 			}
-			if svc.regInfoVersion != 2 {
-				t.Fatalf("regInfoVersion = %d, want unchanged 2", svc.regInfoVersion)
+			if svc.regEvent.version != 2 {
+				t.Fatalf("regInfoVersion = %d, want unchanged 2", svc.regEvent.version)
 			}
-			entry := svc.regInfoRegistrations["reg-1"]
-			if entry.AOR != state.PublicIdentity || !entry.Contacts["contact-1"].active() {
+			entry := svc.regEvent.registrations["reg-1"]
+			if entry.AOR != state.PublicIdentity || entry.Contacts["contact-1"].State != regInfoContactStateActive {
 				t.Fatalf("reginfo table = %+v, want original active binding", entry)
 			}
 		})
@@ -6662,7 +6662,7 @@ func TestNotifyRegInfoRejectsInvalidEnvelope(t *testing.T) {
 			if !svc.State().Registered {
 				t.Fatal("Registered = false, want invalid reginfo ignored")
 			}
-			if svc.regInfoVersionSet {
+			if svc.regEvent.versionSet {
 				t.Fatal("regInfoVersionSet = true, want false")
 			}
 		})
@@ -6754,7 +6754,7 @@ func TestNotifyRegInfoVersionGapRequestsSubscriptionRefresh(t *testing.T) {
 	}
 
 	select {
-	case <-svc.subscribeRefreshRequests:
+	case <-svc.regEvent.refreshRequests:
 	default:
 		t.Fatal("subscription refresh request missing after reginfo version gap")
 	}

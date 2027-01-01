@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/damonto/ims-go/ims/sip"
 	usim "github.com/damonto/wwan-go/sim"
 )
 
@@ -43,8 +44,8 @@ func serviceCenterTarget(value string) string {
 	if value == "" {
 		return ""
 	}
-	lower := strings.ToLower(value)
-	if strings.HasPrefix(lower, "sip:") || strings.HasPrefix(lower, "sips:") || strings.HasPrefix(lower, "tel:") {
+	scheme, _ := sip.CutURIScheme(value)
+	if scheme.IsSIP() || scheme == sip.SchemeTEL {
 		return value
 	}
 	return "tel:" + value
@@ -55,11 +56,11 @@ func serviceCenterAddress(value string) string {
 	if value == "" {
 		return ""
 	}
-	lower := strings.ToLower(value)
-	if strings.HasPrefix(lower, "tel:") {
-		return strings.TrimSpace(value[len("tel:"):])
+	scheme, address := sip.CutURIScheme(value)
+	if scheme == sip.SchemeTEL {
+		return strings.TrimSpace(address)
 	}
-	if strings.HasPrefix(lower, "sip:") || strings.HasPrefix(lower, "sips:") {
+	if scheme.IsSIP() {
 		return ""
 	}
 	return value

@@ -34,7 +34,7 @@ func TestNSDSCheckE911UpdateUsesBatchedChallengeResponse(t *testing.T) {
 		requests := readNSDSRequests(t, req)
 		switch calls {
 		case 1:
-			checkNSDSMethods(t, requests, []string{nsdsMethod3GPPAuthentication})
+			checkNSDSMethods(t, requests, []nsdsMethod{nsdsMethod3GPPAuthentication})
 			checkNSDSMessageIDs(t, requests, []int{1})
 			writeNSDSResponses(t, w, []nsdsResponse{{
 				MessageID:    nsdsMessageID3GPPAuthentication,
@@ -43,7 +43,7 @@ func TestNSDSCheckE911UpdateUsesBatchedChallengeResponse(t *testing.T) {
 				AKAChallenge: nsdsAKAChallengeText(t),
 			}})
 		case 2:
-			checkNSDSMethods(t, requests, []string{nsdsMethod3GPPAuthentication, nsdsMethodServiceEntitlement, nsdsMethodGetMSISDN})
+			checkNSDSMethods(t, requests, []nsdsMethod{nsdsMethod3GPPAuthentication, nsdsMethodServiceEntitlement, nsdsMethodGetMSISDN})
 			checkNSDSMessageIDs(t, requests, []int{1, 2, 3})
 			if requests[0].AKAChallengeRsp == "" {
 				t.Fatal("aka-challenge-rsp is empty")
@@ -55,7 +55,7 @@ func TestNSDSCheckE911UpdateUsesBatchedChallengeResponse(t *testing.T) {
 					Method:       nsdsMethodServiceEntitlement,
 					ResponseCode: nsdsResponseSuccessful,
 					ServiceEntitlementList: []serviceEntitlement{{
-						ServiceName:       nsdsServiceVowifi,
+						ServiceName:       serviceVoWiFi,
 						EntitlementStatus: nsdsResponseSuccessful,
 					}},
 				},
@@ -68,7 +68,7 @@ func TestNSDSCheckE911UpdateUsesBatchedChallengeResponse(t *testing.T) {
 				},
 			})
 		case 3:
-			checkNSDSMethods(t, requests, []string{nsdsMethod3GPPAuthentication, nsdsMethodManageLocationAndTC})
+			checkNSDSMethods(t, requests, []nsdsMethod{nsdsMethod3GPPAuthentication, nsdsMethodManageLocationAndTC})
 			checkNSDSMessageIDs(t, requests, []int{1, 4})
 			if requests[0].AKAToken != "aka-token" {
 				t.Fatalf("aka-token = %q, want aka-token", requests[0].AKAToken)
@@ -147,7 +147,7 @@ func TestNSDSValueDerivation(t *testing.T) {
 		onDemand := true
 		got := nsdsVowifiEntitled(nsdsResponse{
 			ServiceEntitlementList: []serviceEntitlement{{
-				ServiceName:       nsdsServiceVowifi,
+				ServiceName:       serviceVoWiFi,
 				EntitlementStatus: nsdsResponseServiceNotEntitled,
 				OnDemandProv:      &onDemand,
 			}},
@@ -177,9 +177,9 @@ func readNSDSRequests(t *testing.T, req *http.Request) []nsdsRequest {
 	return requests
 }
 
-func checkNSDSMethods(t *testing.T, requests []nsdsRequest, want []string) {
+func checkNSDSMethods(t *testing.T, requests []nsdsRequest, want []nsdsMethod) {
 	t.Helper()
-	got := make([]string, len(requests))
+	got := make([]nsdsMethod, len(requests))
 	for i, req := range requests {
 		got[i] = req.Method
 	}

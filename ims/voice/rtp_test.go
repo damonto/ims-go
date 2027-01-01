@@ -414,13 +414,11 @@ func TestWriteRTCPSenderReportUsesRTPSSRC(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			rtcpCh := make(chan []byte, 1)
 			call := &Call{
-				endpoint: &Endpoint{},
-				id:       "call-id",
-				media:    NegotiatedMedia{AudioFormat: AudioFormat{ClockRate: 8000}},
-				transport: &voiceMediaTransport{
-					rtcpCh: rtcpCh,
-				},
-				rtcpSSRC: 0xaabbccdd,
+				endpoint:  &Endpoint{},
+				id:        "call-id",
+				media:     NegotiatedMedia{AudioFormat: AudioFormat{ClockRate: 8000}},
+				mediaFlow: &mediaFlow{transport: &voiceMediaTransport{rtcpCh: rtcpCh}},
+				rtcpSSRC:  0xaabbccdd,
 				rtpSend: rtpSendState{
 					initialized: true,
 					ssrc:        tt.ssrc,
@@ -434,7 +432,7 @@ func TestWriteRTCPSenderReportUsesRTPSSRC(t *testing.T) {
 				},
 			}
 
-			call.writeRTCPReport(make(chan struct{}))
+			call.writeRTCPReport(make(chan struct{}), nil)
 			packet := <-rtcpCh
 			if packet[1] != rtcpSRPacketType {
 				t.Fatalf("RTCP packet type = %d, want sender report %d", packet[1], rtcpSRPacketType)
@@ -890,17 +888,17 @@ func TestEVSPayloadRejectsInvalidShapes(t *testing.T) {
 
 func TestRTCPReceiverReportTiming(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var c Call
+		c := Call{mediaFlow: &mediaFlow{}}
 		rtp := MediaPacket{RTPSSRC: 7, RTPSequenceNumber: 12, RTPPayloadBytes: 1}
-		c.recordMediaPacket(rtp)
+		c.recordMediaPacket(c.mediaFlow, rtp)
 		if block := c.rtcpReceiverReportBlockLocked(); binary.BigEndian.Uint64(block[16:]) != 0 {
 			t.Fatal("unexpected timing before first SR")
 		}
 		sr := buildRTCPSenderReport(7, "example", time.Now(), 1, 3, 21, nil)
 		binary.BigEndian.PutUint64(sr[8:16], 0x123456789abcdef0)
-		c.recordMediaPacket(MediaPacketFromPayload(true, sr))
+		c.recordMediaPacket(c.mediaFlow, MediaPacketFromPayload(true, sr))
 		time.Sleep(1500 * time.Millisecond)
-		c.recordMediaPacket(rtp)
+		c.recordMediaPacket(c.mediaFlow, rtp)
 		block := c.rtcpReceiverReportBlockLocked()
 		if binary.BigEndian.Uint32(block[16:]) != 0x56789abc || binary.BigEndian.Uint32(block[20:]) != 98304 {
 			t.Fatalf("LSR/DLSR = %x", block[16:])
@@ -909,8 +907,8 @@ func TestRTCPReceiverReportTiming(t *testing.T) {
 			t.Fatalf("loss after duplicate = %x", block[4:8])
 		}
 		rtp.RTPSSRC++
-		c.recordMediaPacket(rtp)
-		c.recordMediaPacket(MediaPacketFromPayload(true, sr))
+		c.recordMediaPacket(c.mediaFlow, rtp)
+		c.recordMediaPacket(c.mediaFlow, MediaPacketFromPayload(true, sr))
 		if block := c.rtcpReceiverReportBlockLocked(); binary.BigEndian.Uint64(block[16:]) != 0 {
 			t.Fatal("old sender reported for new SSRC")
 		}

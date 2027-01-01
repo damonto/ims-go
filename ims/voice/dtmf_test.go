@@ -59,7 +59,7 @@ func TestSendDTMFWritesTelephoneEventRTP(t *testing.T) {
 	writes := make(chan []byte, 8)
 	call := &Call{
 		state:     CallStateActive,
-		transport: &voiceRTPOnlyMediaTransport{writeCh: writes},
+		mediaFlow: &mediaFlow{transport: &voiceRTPOnlyMediaTransport{writeCh: writes}},
 		media: NegotiatedMedia{
 			AudioFormat: AudioFormat{Codec: CodecAMR, PayloadType: 102, ClockRate: 8000},
 			DTMF:        &AudioFormat{PayloadType: 101, ClockRate: 8000},
@@ -125,7 +125,7 @@ func TestWriteRTPRebasesSpeechAfterDTMF(t *testing.T) {
 	writes := make(chan []byte, 16)
 	call := &Call{
 		state:     CallStateActive,
-		transport: &voiceRTPOnlyMediaTransport{writeCh: writes},
+		mediaFlow: &mediaFlow{transport: &voiceRTPOnlyMediaTransport{writeCh: writes}},
 		media: NegotiatedMedia{
 			AudioFormat: AudioFormat{Codec: CodecAMR, PayloadType: 102, ClockRate: 8000},
 			DTMF:        &AudioFormat{PayloadType: 101, ClockRate: 8000},
@@ -182,7 +182,7 @@ func TestWriteRTPRebasesSpeechAfterDTMF(t *testing.T) {
 func TestSendDTMFRequiresNegotiatedTelephoneEvent(t *testing.T) {
 	call := &Call{
 		state:     CallStateActive,
-		transport: &voiceRTPOnlyMediaTransport{},
+		mediaFlow: &mediaFlow{transport: &voiceRTPOnlyMediaTransport{}},
 		media:     NegotiatedMedia{Direction: MediaDirectionSendRecv},
 	}
 	if err := call.SendDTMF(t.Context(), DTMFRequest{Digits: "1"}); err == nil {
@@ -219,7 +219,7 @@ func TestSendDTMFRejectsUnnegotiatedEvent(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			call := &Call{
 				state:     CallStateActive,
-				transport: &voiceRTPOnlyMediaTransport{},
+				mediaFlow: &mediaFlow{transport: &voiceRTPOnlyMediaTransport{}},
 				media:     tt.media,
 			}
 			if err := call.SendDTMF(t.Context(), DTMFRequest{Digits: tt.digit}); err == nil {
@@ -234,7 +234,7 @@ func TestSendDTMFSavesRTPStateOnContextCancel(t *testing.T) {
 	transport := &dtmfCancelTransport{cancel: cancel}
 	call := &Call{
 		state:     CallStateActive,
-		transport: transport,
+		mediaFlow: &mediaFlow{transport: transport},
 		media: NegotiatedMedia{
 			AudioFormat: AudioFormat{Codec: CodecAMR, PayloadType: 102, ClockRate: 8000},
 			DTMF:        &AudioFormat{PayloadType: 101, ClockRate: 8000},

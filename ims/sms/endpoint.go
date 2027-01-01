@@ -12,6 +12,7 @@ import (
 
 	"github.com/damonto/ims-go/ims/registration"
 	"github.com/damonto/ims-go/ims/session"
+	"github.com/damonto/ims-go/ims/sip"
 )
 
 func New(cfg Config, sess *session.Stack, reg *registration.Registrar, card Card) (*Endpoint, error) {
@@ -72,7 +73,7 @@ func (s *Endpoint) Close() error {
 }
 
 func (s *Endpoint) HandleRequest(ctx context.Context, req session.Request) (bool, error) {
-	if !strings.EqualFold(req.Message.Method(), "MESSAGE") {
+	if req.Message.RequestMethod() != sip.MethodMessage {
 		return false, nil
 	}
 	mediaType, _, err := mime.ParseMediaType(req.Message.Header("Content-Type"))

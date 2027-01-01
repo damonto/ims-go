@@ -12,6 +12,7 @@ import (
 	"github.com/damonto/ims-go/ims/security"
 	"github.com/damonto/ims-go/ims/session"
 	"github.com/damonto/ims-go/ims/sip"
+	"github.com/damonto/ims-go/ipsec"
 )
 
 func TestESPSaltDerivation(t *testing.T) {
@@ -349,7 +350,7 @@ func TestSelectSecurityServerCompletesSharedSA(t *testing.T) {
 	tests := []struct {
 		name         string
 		value        string
-		requiredMode string
+		requiredMode ipsec.Mode
 		want         security.Param
 		wantErr      bool
 	}{

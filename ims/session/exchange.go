@@ -289,7 +289,7 @@ func (s *Stack) writeRequest(ctx context.Context, transport Transport, req sip.M
 	if err != nil {
 		return fmt.Errorf("encoding %s request: %w", req.Method(), err)
 	}
-	s.logSIPPacket(ctx, "send", req, packet, transport.RemoteAddr())
+	s.logSIPPacket(ctx, packetSent, req, packet, transport.RemoteAddr())
 	if err := s.writePacket(ctx, transport, packet); err != nil {
 		return fmt.Errorf("sending %s: %w", req.Method(), err)
 	}

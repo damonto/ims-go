@@ -51,6 +51,7 @@ func TestReceiveDTMF(t *testing.T) {
 			var got string
 			call := &Call{id: "test", closed: tt.closed, media: NegotiatedMedia{DTMF: &AudioFormat{PayloadType: 101, ClockRate: 8000}}, endpoint: &Endpoint{}}
 			call.media.DTMF.DTMFEventMask = tt.mask
+			call.mediaFlow = &mediaFlow{}
 			if tt.noFormat {
 				call.media.DTMF = nil
 			}
@@ -81,7 +82,7 @@ func TestReceiveDTMF(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				call.recordMediaPacket(MediaPacketFromPayload(false, wire))
+				call.recordMediaPacket(call.mediaFlow, MediaPacketFromPayload(false, wire))
 			}
 			if got != tt.want {
 				t.Errorf("digits = %q, want %q", got, tt.want)
@@ -192,10 +193,10 @@ func TestDTMFSourceLifecycle(t *testing.T) {
 func TestDTMFSpeechRetainsHistory(t *testing.T) {
 	for _, name := range []string{"speech refreshes source"} {
 		t.Run(name, func(t *testing.T) {
-			call := &Call{}
+			call := &Call{mediaFlow: &mediaFlow{}}
 			now := time.Now()
 			source := call.dtmfRecv.source(1, now.Add(-time.Minute))
-			call.recordMediaPacket(MediaPacket{RTPSSRC: 1, RTPPayloadBytes: 160})
+			call.recordMediaPacket(call.mediaFlow, MediaPacket{RTPSSRC: 1, RTPPayloadBytes: 160})
 			if source.lastSeen.Before(now) {
 				t.Fatal("speech did not refresh history")
 			}

@@ -21,13 +21,13 @@ func (s *Endpoint) buildMessage(target string, body []byte, inReplyTo string) (s
 	}
 	callID, _, tag, branch := sip.NewTransaction()
 	senderIdentity := preferredIdentity(state)
-	msg := sip.NewRequest("MESSAGE", target)
+	msg := sip.MethodMessage.NewRequest(target)
 	msg.Headers.Add("Call-ID", callID)
 	msg.Headers.Add("From", fmt.Sprintf("<%s>;tag=%s", senderIdentity, tag))
 	msg.Headers.Add("To", fmt.Sprintf("<%s>", target))
 	msg.Headers.Add("Request-Disposition", "no-fork")
 	msg.Headers.Add("Accept-Contact", acceptContact)
-	msg.Headers.Add("CSeq", fmt.Sprintf("%d MESSAGE", atomic.AddInt64(&s.cseq, 1)))
+	msg.SetRequestCSeq(atomic.AddInt64(&s.cseq, 1))
 	msg.Headers.Add("Via", sip.BuildVia(sip.TransportToken(s.sess.LocalAddr()), state.ContactHost, state.MessagePort, branch))
 	msg.Headers.Add("P-Preferred-Identity", fmt.Sprintf("<%s>", senderIdentity))
 	s.reg.RequestPolicy().Apply(&msg)
@@ -59,7 +59,7 @@ func (s *Endpoint) buildDeliveryReportMessage(target string, body []byte, inRepl
 }
 
 func preferredIdentity(state registration.State) string {
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(state.TelPublicID)), "tel:") {
+	if scheme, _ := sip.CutURIScheme(strings.TrimSpace(state.TelPublicID)); scheme == sip.SchemeTEL {
 		return state.TelPublicID
 	}
 	if identity := strings.TrimSpace(state.DefaultPublicID); identity != "" {

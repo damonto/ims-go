@@ -310,11 +310,8 @@ func (s *Endpoint) buildOutboundSegment(to string, sc serviceCenter, part userDa
 }
 
 func isSIPURI(uri string) bool {
-	scheme, _, ok := strings.Cut(strings.TrimSpace(uri), ":")
-	if !ok {
-		return false
-	}
-	return strings.EqualFold(scheme, "sip") || strings.EqualFold(scheme, "sips")
+	scheme, _ := sip.CutURIScheme(strings.TrimSpace(uri))
+	return scheme.IsSIP()
 }
 
 func (s *Endpoint) exchangeSegment(ctx context.Context, segment outboundSegment) (submitResponse, error) {

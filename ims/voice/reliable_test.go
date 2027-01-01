@@ -97,11 +97,13 @@ func TestRAckHeaderText(t *testing.T) {
 		wantText string
 		wantErr  bool
 	}{
-		{name: "valid", value: "7 1 INVITE", want: rackHeader{rseq: 7, cseq: 1, method: "INVITE"}, wantText: "7 1 INVITE"},
-		{name: "method case preserved", value: "7 1 invite", want: rackHeader{rseq: 7, cseq: 1, method: "invite"}, wantText: "7 1 invite"},
+		{name: "valid", value: "7 1 INVITE", want: rackHeader{rseq: 7, cseq: sip.CSeq{Number: 1, Method: sip.MethodInvite}}, wantText: "7 1 INVITE"},
+		{name: "method case preserved", value: "7 1 invite", want: rackHeader{rseq: 7, cseq: sip.CSeq{Number: 1, Method: "invite"}}, wantText: "7 1 invite"},
 		{name: "missing method", value: "7 1", wantErr: true},
 		{name: "zero rseq", value: "0 1 INVITE", wantErr: true},
-		{name: "zero cseq", value: "7 0 INVITE", wantErr: true},
+		{name: "zero cseq", value: "7 0 INVITE", want: rackHeader{rseq: 7, cseq: sip.CSeq{Method: sip.MethodInvite}}, wantText: "7 0 INVITE"},
+		{name: "wire limit", value: "7\t4294967295 INVITE", want: rackHeader{rseq: 7, cseq: sip.CSeq{Number: 4294967295, Method: sip.MethodInvite}}, wantText: "7 4294967295 INVITE"},
+		{name: "invalid method", value: "7 1 BAD/METHOD", wantErr: true},
 		{name: "rseq above uint32", value: "4294967296 1 INVITE", wantErr: true},
 		{name: "cseq above uint32", value: "7 4294967296 INVITE", wantErr: true},
 		{name: "extra token", value: "7 1 INVITE extra", wantErr: true},
@@ -158,10 +160,10 @@ func TestReliableProvisionalMatchesRAckCaseSensitiveMethod(t *testing.T) {
 		rack rackHeader
 		want bool
 	}{
-		{name: "exact method", rack: rackHeader{rseq: 7, cseq: 1, method: "INVITE"}, want: true},
-		{name: "different method case", rack: rackHeader{rseq: 7, cseq: 1, method: "invite"}},
+		{name: "exact method", rack: rackHeader{rseq: 7, cseq: sip.CSeq{Number: 1, Method: sip.MethodInvite}}, want: true},
+		{name: "different method case", rack: rackHeader{rseq: 7, cseq: sip.CSeq{Number: 1, Method: "invite"}}},
 	}
-	pending := reliableProvisional{rseq: 7, cseq: 1, method: "INVITE"}
+	pending := reliableProvisional{rack: rackHeader{rseq: 7, cseq: sip.CSeq{Number: 1, Method: sip.MethodInvite}}}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := pending.matches(tt.rack); got != tt.want {
@@ -262,8 +264,18 @@ func TestBeginReliableProvisionalInitialRSeq(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			call := &Call{}
-			first := call.beginReliableProvisional(sipStatusSessionProgress, 1, "INVITE")
-			second := call.beginReliableProvisional(sipStatusRinging, 1, "INVITE")
+			progress := sip.NewResponse(sipStatusSessionProgress, "Session Progress")
+			progress.Headers.Add("CSeq", "1 INVITE")
+			ringing := sip.NewResponse(sipStatusRinging, "Ringing")
+			ringing.Headers.Add("CSeq", "1 INVITE")
+			first, err := call.beginReliableProvisional(progress)
+			if err != nil {
+				t.Fatal(err)
+			}
+			second, err := call.beginReliableProvisional(ringing)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if first < 1 || first > rseqInitialMax {
 				t.Fatalf("first RSeq = %d, want 1..%d", first, rseqInitialMax)
 			}
@@ -271,6 +283,61 @@ func TestBeginReliableProvisionalInitialRSeq(t *testing.T) {
 				t.Fatalf("second RSeq = %d, want %d", second, first+1)
 			}
 		})
+	}
+}
+
+func TestPRACKCopiesResponseCSeq(t *testing.T) {
+	dialog := dialogSnapshot{inviteSeq: 1, targetURI: "sip:bob@example.com"}
+	for _, cseq := range []string{"23 iNvItE", "0 INVITE"} {
+		t.Run(cseq, func(t *testing.T) {
+			resp := reliableResponseForTest("early", "7")
+			resp.Headers.Set("CSeq", cseq)
+			call := &Call{nextRSeq: 6}
+			if _, err := call.beginReliableProvisional(resp); err != nil {
+				t.Fatal(err)
+			}
+			prack, err := dialog.buildPRACKForResponse(resp, 24, "", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var rack rackHeader
+			value := prack.Header("RAck")
+			if err := rack.UnmarshalText([]byte(value)); err != nil {
+				t.Fatal(err)
+			}
+			if value != "7 "+cseq || !call.pendingReliable.matches(rack) {
+				t.Fatalf("PRACK RAck = %q, pending response = %+v", value, call.pendingReliable.rack)
+			}
+		})
+	}
+	resp := reliableResponseForTest("early", "7")
+	resp.Headers.Set("CSeq", "invalid INVITE")
+	call := &Call{}
+	if _, err := call.beginReliableProvisional(resp); err == nil || call.pendingReliable.rack.rseq != 0 {
+		t.Fatal("invalid CSeq started a reliable response")
+	}
+	if _, err := dialog.buildPRACKForResponse(resp, 24, "", nil); err == nil {
+		t.Fatal("invalid CSeq produced a PRACK")
+	}
+}
+
+func TestVoiceDialogAcceptsInitialZeroCSeq(t *testing.T) {
+	msg := sip.MethodInvite.NewRequest("sip:bob@example.com")
+	msg.Headers.Set("Call-ID", "zero-sequence")
+	msg.SetRequestCSeq(0)
+	if key := incomingInviteKey(msg, sip.MethodInvite); key != "zero-sequence|0 INVITE" {
+		t.Fatalf("incoming INVITE key = %q", key)
+	}
+	call := &Call{}
+	if code, reason := call.recordRemoteCSeq(msg); code != 0 {
+		t.Fatalf("first remote CSeq rejected with %d %s", code, reason)
+	}
+	if code, _ := call.recordRemoteCSeq(msg); code != sipStatusServerInternalError {
+		t.Fatalf("repeated remote CSeq returned %d", code)
+	}
+	msg.Headers.Set("CSeq", "invalid ACK")
+	if call.acknowledgeInvite(msg) {
+		t.Fatal("invalid ACK matched a zero sequence")
 	}
 }
 

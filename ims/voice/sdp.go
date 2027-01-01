@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net"
@@ -32,10 +33,7 @@ func buildSDPOfferWithDirection(cfg Config, localIP net.IP, localPort int, offer
 		return nil, NegotiatedMedia{}, errors.New("building voice SDP offer: ptime must be >= 0")
 	}
 	var b strings.Builder
-	ipType := "IP4"
-	if localIP.To4() == nil {
-		ipType = "IP6"
-	}
+	ipType := sdpAddressTypeForIP(localIP)
 	payloads := codecPayloadList(codecs)
 	fmt.Fprintf(&b, "v=0\r\n")
 	fmt.Fprintf(&b, "o=- %d 1 IN %s %s\r\n", time.Now().UnixNano(), ipType, localIP.String())
@@ -92,7 +90,7 @@ func buildSDPAnswerWithLocalHold(cfg Config, localIP net.IP, localPort int, remo
 
 type sdpAnswerState struct {
 	direction      MediaDirection
-	localQoSStatus string
+	localQoSStatus qosStatus
 }
 
 func buildSDPAnswerWithState(cfg Config, localIP net.IP, localPort int, remote sdpOffer, offer MediaOffer, state sdpAnswerState) ([]byte, NegotiatedMedia, error) {
@@ -121,10 +119,7 @@ func buildSDPAnswerWithState(cfg Config, localIP net.IP, localPort int, remote s
 	if ptime < 0 {
 		return nil, NegotiatedMedia{}, errors.New("building voice SDP answer: ptime must be >= 0")
 	}
-	ipType := "IP4"
-	if localIP.To4() == nil {
-		ipType = "IP6"
-	}
+	ipType := sdpAddressTypeForIP(localIP)
 	var b strings.Builder
 	fmt.Fprintf(&b, "v=0\r\n")
 	fmt.Fprintf(&b, "o=- %d 1 IN %s %s\r\n", time.Now().UnixNano(), ipType, localIP.String())
@@ -190,7 +185,7 @@ type sdpPreconditionUpdateState struct {
 	localPort      int
 	answer         sdpOffer
 	media          NegotiatedMedia
-	localQoSStatus string
+	localQoSStatus qosStatus
 	desiredQoS     *qosDesiredStatus
 }
 
@@ -211,10 +206,7 @@ func buildSDPPreconditionUpdate(cfg Config, state sdpPreconditionUpdateState) ([
 		localIP = net.IPv4(0, 0, 0, 0)
 	}
 	ptime := nonZeroDuration(state.answer.PTime, state.media.PTime, cfg.PTime)
-	ipType := "IP4"
-	if localIP.To4() == nil {
-		ipType = "IP6"
-	}
+	ipType := sdpAddressTypeForIP(localIP)
 	payloads := []string{strconv.Itoa(selected.PayloadTypes[0])}
 	if hasDTMF {
 		payloads = append(payloads, strconv.Itoa(dtmf.PayloadTypes[0]))
@@ -287,38 +279,50 @@ func (d MediaDirection) valid() bool {
 	}
 }
 
-const (
-	qosStatusNone     = "none"
-	qosStatusSend     = "send"
-	qosStatusRecv     = "recv"
-	qosStatusSendRecv = "sendrecv"
-)
+type qosStatus string
 
 const (
-	qosStrengthNone      = "none"
-	qosStrengthOptional  = "optional"
-	qosStrengthMandatory = "mandatory"
-	qosStrengthFailure   = "failure"
-	qosStrengthUnknown   = "unknown"
+	qosStatusNone     qosStatus = "none"
+	qosStatusSend     qosStatus = "send"
+	qosStatusRecv     qosStatus = "recv"
+	qosStatusSendRecv qosStatus = "sendrecv"
 )
 
-func normalizedQoSStatus(status string) string {
-	switch strings.ToLower(status) {
-	case qosStatusNone:
-		return qosStatusNone
-	case qosStatusSend:
-		return qosStatusSend
-	case qosStatusRecv:
-		return qosStatusRecv
-	case qosStatusSendRecv:
-		return qosStatusSendRecv
-	default:
-		return qosStatusNone
-	}
+type qosStrength string
+
+const (
+	qosStrengthNone      qosStrength = "none"
+	qosStrengthOptional  qosStrength = "optional"
+	qosStrengthMandatory qosStrength = "mandatory"
+	qosStrengthFailure   qosStrength = "failure"
+	qosStrengthUnknown   qosStrength = "unknown"
+)
+
+type qosScope string
+
+const (
+	qosScopeLocal  qosScope = "local"
+	qosScopeRemote qosScope = "remote"
+	qosScopeE2E    qosScope = "e2e"
+)
+
+func (scope qosScope) segmented() bool {
+	return scope == qosScopeLocal || scope == qosScopeRemote
 }
 
-func invertQoSStatus(status string) string {
-	switch normalizedQoSStatus(status) {
+func (status qosStatus) directional() bool {
+	return status == qosStatusSend || status == qosStatusRecv || status == qosStatusSendRecv
+}
+
+func normalizedQoSStatus(status qosStatus) qosStatus {
+	if status.directional() {
+		return status
+	}
+	return qosStatusNone
+}
+
+func invertQoSStatus(status qosStatus) qosStatus {
+	switch status {
 	case qosStatusSend:
 		return qosStatusRecv
 	case qosStatusRecv:
@@ -328,7 +332,7 @@ func invertQoSStatus(status string) string {
 	}
 }
 
-func validQoSStrength(strength string) bool {
+func (strength qosStrength) validDesired() bool {
 	switch strength {
 	case qosStrengthNone, qosStrengthOptional, qosStrengthMandatory:
 		return true
@@ -337,8 +341,8 @@ func validQoSStrength(strength string) bool {
 	}
 }
 
-func strongerQoSStrength(a, b string) string {
-	rank := func(strength string) int {
+func strongerQoSStrength(a, b qosStrength) qosStrength {
+	rank := func(strength qosStrength) int {
 		switch strength {
 		case qosStrengthMandatory:
 			return 2
@@ -349,7 +353,7 @@ func strongerQoSStrength(a, b string) string {
 		}
 	}
 	if rank(a) >= rank(b) {
-		if validQoSStrength(a) {
+		if a.validDesired() {
 			return a
 		}
 		return qosStrengthNone
@@ -403,7 +407,7 @@ func strongerQoSDesiredStatus(a, b qosDesiredStatus) qosDesiredStatus {
 	}
 }
 
-func qosStatusMeetsMandatory(status, sendStrength, recvStrength string) bool {
+func qosStatusMeetsMandatory(status qosStatus, sendStrength, recvStrength qosStrength) bool {
 	status = normalizedQoSStatus(status)
 	if sendStrength == qosStrengthMandatory && status != qosStatusSend && status != qosStatusSendRecv {
 		return false
@@ -414,7 +418,7 @@ func qosStatusMeetsMandatory(status, sendStrength, recvStrength string) bool {
 	return true
 }
 
-func qosStatusMeetsDirection(status, direction string) bool {
+func qosStatusMeetsDirection(status, direction qosStatus) bool {
 	sendStrength := qosStrengthNone
 	recvStrength := qosStrengthNone
 	if direction == qosStatusSend || direction == qosStatusSendRecv {
@@ -426,19 +430,19 @@ func qosStatusMeetsDirection(status, direction string) bool {
 	return qosStatusMeetsMandatory(status, sendStrength, recvStrength)
 }
 
-func (s *qosDesiredStatus) set(scope, direction, strength string) {
-	set := func(current *string) {
+func (s *qosDesiredStatus) set(scope qosScope, direction qosStatus, strength qosStrength) {
+	set := func(current *qosStrength) {
 		*current = strongerQoSStrength(*current, strength)
 	}
 	switch scope {
-	case "local":
+	case qosScopeLocal:
 		if direction == qosStatusSend || direction == qosStatusSendRecv {
 			set(&s.localSend)
 		}
 		if direction == qosStatusRecv || direction == qosStatusSendRecv {
 			set(&s.localRecv)
 		}
-	case "remote":
+	case qosScopeRemote:
 		if direction == qosStatusSend || direction == qosStatusSendRecv {
 			set(&s.remoteSend)
 		}
@@ -448,7 +452,7 @@ func (s *qosDesiredStatus) set(scope, direction, strength string) {
 	}
 }
 
-func appendQoSDesiredStatus(b *strings.Builder, scope, send, recv string) {
+func appendQoSDesiredStatus(b *strings.Builder, scope qosScope, send, recv qosStrength) {
 	send = strongerQoSStrength(send, qosStrengthNone)
 	recv = strongerQoSStrength(recv, qosStrengthNone)
 	if send == recv {
@@ -459,11 +463,11 @@ func appendQoSDesiredStatus(b *strings.Builder, scope, send, recv string) {
 	fmt.Fprintf(b, "a=des:qos %s %s recv\r\n", recv, scope)
 }
 
-func appendQoSPreconditions(b *strings.Builder, localStatus string, remoteStatus string, desired qosDesiredStatus, requestRemoteConfirmation bool) {
+func appendQoSPreconditions(b *strings.Builder, localStatus, remoteStatus qosStatus, desired qosDesiredStatus, requestRemoteConfirmation bool) {
 	fmt.Fprintf(b, "a=curr:qos local %s\r\n", localStatus)
 	fmt.Fprintf(b, "a=curr:qos remote %s\r\n", remoteStatus)
-	appendQoSDesiredStatus(b, "local", desired.localSend, desired.localRecv)
-	appendQoSDesiredStatus(b, "remote", desired.remoteSend, desired.remoteRecv)
+	appendQoSDesiredStatus(b, qosScopeLocal, desired.localSend, desired.localRecv)
+	appendQoSDesiredStatus(b, qosScopeRemote, desired.remoteSend, desired.remoteRecv)
 	if requestRemoteConfirmation {
 		fmt.Fprintf(b, "a=conf:qos remote sendrecv\r\n")
 	}
@@ -489,13 +493,13 @@ func buildPreconditionFailureSDP(remote []byte, failure sdpPreconditionFailureEr
 		if len(fields) != 4 || !strings.EqualFold(fields[0], "a=des:"+failure.preconditionType) {
 			continue
 		}
-		if failure.statusType != "" && !strings.EqualFold(fields[2], failure.statusType) {
+		if failure.statusType != "" && !strings.EqualFold(fields[2], string(failure.statusType)) {
 			continue
 		}
-		if failure.direction != "" && !strings.EqualFold(fields[3], failure.direction) && failure.direction != qosStatusSendRecv {
+		if failure.direction != "" && !strings.EqualFold(fields[3], string(failure.direction)) && failure.direction != qosStatusSendRecv {
 			continue
 		}
-		fields[1] = failure.strength
+		fields[1] = string(failure.strength)
 		lines[i] = strings.Join(fields, " ")
 		matched = true
 	}
@@ -510,8 +514,8 @@ func buildPreconditionFailureSDP(remote []byte, failure sdpPreconditionFailureEr
 		}
 		fmt.Fprintf(&b, "%s\r\n", line)
 		if !matched && !inserted && len(fields) >= 3 && strings.EqualFold(fields[0], "m=audio") {
-			statusType := nonEmpty(failure.statusType, "remote")
-			direction := nonEmpty(failure.direction, qosStatusSendRecv)
+			statusType := cmp.Or(failure.statusType, qosScopeRemote)
+			direction := cmp.Or(failure.direction, qosStatusSendRecv)
 			fmt.Fprintf(&b, "a=des:%s %s %s %s\r\n", failure.preconditionType, failure.strength, statusType, direction)
 			inserted = true
 		}

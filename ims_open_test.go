@@ -178,7 +178,7 @@ func TestRetryAfterAcrossPCSCFs(t *testing.T) {
 			t.Fatalf("attempts %d/%d, retry %v, err=%v", first.writeCount(), second.writeCount(), ConnectRetryAfter(err), err)
 		}
 		time.Sleep(4 * time.Second)
-		global := &retryDeadline{operation: "SUBSCRIBE", until: time.Now().Add(time.Minute)}
+		global := &initialSubscribeRetry{until: time.Now().Add(time.Minute)}
 		if ConnectRetryAfter(err) != 6*time.Second || ConnectRetryAfter(errors.Join(err, global)) != time.Minute {
 			t.Fatalf("wrong remaining or global delay: %v", err)
 		}

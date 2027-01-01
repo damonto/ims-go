@@ -69,7 +69,7 @@ func (s *Endpoint) lookupCall(callID string) *Call {
 }
 
 func (s *Endpoint) storeIncoming(msg sip.Message, call *Call) {
-	key := incomingInviteKey(msg, "INVITE")
+	key := incomingInviteKey(msg, sip.MethodInvite)
 	if key == "" {
 		return
 	}
@@ -79,9 +79,9 @@ func (s *Endpoint) storeIncoming(msg sip.Message, call *Call) {
 }
 
 func (s *Endpoint) lookupIncoming(msg sip.Message) *Call {
-	method := sip.CSeqMethod(msg.Header("CSeq"))
-	if strings.EqualFold(method, "CANCEL") {
-		method = "INVITE"
+	method := msg.CSeqMethod()
+	if method == sip.MethodCancel {
+		method = sip.MethodInvite
 	}
 	key := incomingInviteKey(msg, method)
 	if key == "" {
@@ -97,7 +97,7 @@ func (s *Endpoint) targetURI(to string) string {
 	if to == "" {
 		return ""
 	}
-	if strings.HasPrefix(strings.ToLower(to), "sip:") || strings.HasPrefix(strings.ToLower(to), "tel:") {
+	if scheme, _ := sip.CutURIScheme(to); scheme == sip.SchemeSIP || scheme == sip.SchemeTEL {
 		return to
 	}
 	realm := strings.TrimPrefix(s.reg.State().RegisterURI, "sip:")

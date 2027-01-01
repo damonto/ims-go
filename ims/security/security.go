@@ -17,12 +17,19 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/damonto/ims-go/ipsec"
+	"github.com/damonto/ims-go/ipsec/esp"
 	usim "github.com/damonto/wwan-go/sim"
 )
 
-const AlgorithmAKAv1MD5 = "AKAv1-MD5"
-const AlgorithmAKAv2MD5 = "AKAv2-MD5"
-const AlgorithmAKAv2SHA256 = "AKAv2-SHA-256"
+// AKAAlgorithm is the canonical algorithm token of a Digest AKA challenge.
+type AKAAlgorithm string
+
+const (
+	AlgorithmAKAv1MD5    = "AKAv1-MD5"
+	AlgorithmAKAv2MD5    = "AKAv2-MD5"
+	AlgorithmAKAv2SHA256 = "AKAv2-SHA-256"
+)
 
 const (
 	digestAKAv2PasswordLabel = "http-digest-akav2-password"
@@ -41,6 +48,15 @@ const (
 	ipsecSPIDecimalWidth = 10
 )
 
+// Mechanism identifies the security agreement named in an IMS security header.
+type Mechanism string
+
+const (
+	MechanismIPSec3GPP Mechanism = "ipsec-3gpp"
+	MechanismTLS       Mechanism = "tls"
+	ProtocolESP                  = "esp"
+)
+
 type Param struct {
 	Mechanism string
 	Alg       string
@@ -55,6 +71,11 @@ type Param struct {
 }
 
 type Params []Param
+
+// HasMechanism compares the security mechanism token case-insensitively.
+func (p Param) HasMechanism(mechanism Mechanism) bool {
+	return strings.EqualFold(p.Mechanism, string(mechanism))
+}
 
 type Challenge struct {
 	Realm     string
@@ -143,36 +164,36 @@ func (e *AKAChallengeFailure) SynchronizationFailure() bool {
 }
 
 func NormalizeParam(p Param) (Param, bool) {
-	if !strings.EqualFold(p.Mechanism, "ipsec-3gpp") {
+	if !p.HasMechanism(MechanismIPSec3GPP) {
 		return Param{}, false
 	}
 	if p.Mod == "" {
-		p.Mod = "trans"
+		p.Mod = ipsec.ModeTransport
 	}
 	if p.Prot == "" {
-		p.Prot = "esp"
+		p.Prot = ProtocolESP
 	}
 	if p.EAlg == "" {
-		p.EAlg = "null"
+		p.EAlg = esp.EncryptionNull
 	}
-	mode, ok := normalizeIPSecMode(p.Mod)
-	if !ok || !strings.EqualFold(p.Prot, "esp") {
+	mode, ok := ipsec.ParseMode(p.Mod)
+	if !ok || !strings.EqualFold(p.Prot, ProtocolESP) {
 		return Param{}, false
 	}
 	ealg, ok := normalizeEncryptionAlg(p.EAlg)
 	if !ok {
 		return Param{}, false
 	}
-	alg, ok := normalizeIntegrityAlg(p.Alg)
+	alg, ok := ParseIntegrityAlgorithm(p.Alg)
 	if !ok || !validIPSecPorts(p.PortC, p.PortS) || !validIPSecSPIs(p.SPIC, p.SPIS) {
 		return Param{}, false
 	}
-	if !compatibleIPSecAlgorithms(alg, ealg) {
+	if !CompatibleIPSecAlgorithms(alg, ealg) {
 		return Param{}, false
 	}
-	p.Alg = alg
-	p.EAlg = ealg
-	p.Mod = mode
+	p.Alg = string(alg)
+	p.EAlg = string(ealg)
+	p.Mod = string(mode)
 	return p, true
 }
 
@@ -255,7 +276,7 @@ func BuildDigestAuthorization(id Identity, challenge Challenge, nonceCount uint3
 		URI:       id.RegisterURI,
 		Username:  id.PrivateIdentity,
 		Realm:     realm,
-		Algorithm: algorithm.name,
+		Algorithm: string(algorithm.name),
 		Opaque:    challenge.Opaque,
 	}
 	if strings.TrimSpace(auth.Realm) == "" {
@@ -457,7 +478,7 @@ func (c *Challenge) UnmarshalText(text []byte) error {
 	if !ok {
 		return fmt.Errorf("parsing auth challenge: unsupported algorithm %q", challenge.Algorithm)
 	}
-	challenge.Algorithm = algorithm.name
+	challenge.Algorithm = string(algorithm.name)
 	*c = challenge
 	return nil
 }
@@ -670,20 +691,15 @@ func lowerHexDigits(value string, width int) bool {
 	return true
 }
 
-func normalizeIntegrityAlg(alg string) (string, bool) {
-	switch strings.ToLower(strings.TrimSpace(alg)) {
-	case "hmac-md5-96":
-		return "hmac-md5-96", true
-	case "hmac-sha-1-96", "hmac-sha1-96":
-		return "hmac-sha-1-96", true
-	case "hmac-sha-2-256-128", "hmac-sha2-256-128", "hmac-sha256-128":
-		return "hmac-sha2-256-128", true
-	case "aes-gmac":
-		return "aes-gmac", true
-	case "aes-gmac-us":
-		return "aes-gmac-us", true
-	case "null":
-		return "null", true
+// ParseIntegrityAlgorithm returns the IMS spelling for a supported ESP integrity algorithm.
+func ParseIntegrityAlgorithm(value string) (esp.IntegrityAlgorithm, bool) {
+	switch alg := esp.IntegrityAlgorithm(strings.ToLower(strings.TrimSpace(value))); alg {
+	case esp.IntegrityHMACMD596, esp.IntegrityAESGMAC, esp.IntegrityAESGMACUS, esp.IntegrityNull:
+		return alg, true
+	case esp.IntegrityHMACSHA196RFC, esp.IntegrityHMACSHA196:
+		return esp.IntegrityHMACSHA196RFC, true
+	case esp.IntegrityHMACSHA256RFC, esp.IntegrityHMACSHA256128, "hmac-sha-2-256-128":
+		return esp.IntegrityHMACSHA256RFC, true
 	default:
 		return "", false
 	}
@@ -693,18 +709,14 @@ func NormalizeIPSecIntegrityAlgorithms(values []string) ([]string, error) {
 	if len(values) == 0 {
 		return nil, errors.New("IPsec integrity algorithms are required")
 	}
-	return normalizeIPSecAlgorithms(values, "integrity", func(value string) (string, bool) {
-		return normalizeIntegrityAlg(value)
-	})
+	return normalizeIPSecAlgorithms(values, "integrity", ParseIntegrityAlgorithm)
 }
 
 func NormalizeIPSecEncryptionAlgorithms(values []string) ([]string, error) {
 	if len(values) == 0 {
 		return nil, errors.New("IPsec encryption algorithms are required")
 	}
-	return normalizeIPSecAlgorithms(values, "encryption", func(value string) (string, bool) {
-		return normalizeEncryptionAlg(value)
-	})
+	return normalizeIPSecAlgorithms(values, "encryption", normalizeEncryptionAlg)
 }
 
 func NormalizeIPSecModes(values []string) ([]string, error) {
@@ -713,67 +725,52 @@ func NormalizeIPSecModes(values []string) ([]string, error) {
 	}
 	result := make([]string, 0, len(values))
 	for _, value := range values {
-		mode, ok := normalizeIPSecMode(value)
+		mode, ok := ipsec.ParseMode(value)
 		if !ok {
 			return nil, fmt.Errorf("unsupported IPsec mode %q", value)
 		}
-		if !slices.Contains(result, mode) {
-			result = append(result, mode)
+		if !slices.Contains(result, string(mode)) {
+			result = append(result, string(mode))
 		}
 	}
 	return result, nil
 }
 
-func normalizeIPSecAlgorithms(values []string, kind string, normalize func(string) (string, bool)) ([]string, error) {
+func normalizeIPSecAlgorithms[T ~string](values []string, kind string, normalize func(string) (T, bool)) ([]string, error) {
 	result := make([]string, 0, len(values))
 	for _, value := range values {
 		algorithm, ok := normalize(value)
 		if !ok {
 			return nil, fmt.Errorf("unsupported IPsec %s algorithm %q", kind, value)
 		}
-		if !slices.Contains(result, algorithm) {
-			result = append(result, algorithm)
+		if !slices.Contains(result, string(algorithm)) {
+			result = append(result, string(algorithm))
 		}
 	}
 	return result, nil
 }
 
-func normalizeEncryptionAlg(alg string) (string, bool) {
-	switch strings.ToLower(strings.TrimSpace(alg)) {
-	case "aes-cbc":
-		return "aes-cbc", true
-	case "aes-gcm":
-		return "aes-gcm", true
-	case "aes-gcm-us":
-		return "aes-gcm-us", true
-	case "null":
-		return "null", true
+func normalizeEncryptionAlg(value string) (esp.EncryptionAlgorithm, bool) {
+	switch alg := esp.EncryptionAlgorithm(strings.ToLower(strings.TrimSpace(value))); alg {
+	case esp.EncryptionAESCBC, esp.EncryptionAESGCM, esp.EncryptionAESGCMUS, esp.EncryptionNull:
+		return alg, true
 	default:
 		return "", false
 	}
 }
 
-func normalizeIPSecMode(mode string) (string, bool) {
-	switch {
-	case strings.EqualFold(strings.TrimSpace(mode), "trans"):
-		return "trans", true
-	case strings.EqualFold(strings.TrimSpace(mode), "UDP-enc-tun"):
-		return "UDP-enc-tun", true
+// CompatibleIPSecAlgorithms reports whether an IMS security agreement permits
+// this pair of canonical integrity and encryption algorithms (TS 33.203).
+func CompatibleIPSecAlgorithms(integrity esp.IntegrityAlgorithm, encryption esp.EncryptionAlgorithm) bool {
+	switch integrity {
+	case esp.IntegrityNull:
+		return encryption == esp.EncryptionAESGCM || encryption == esp.EncryptionAESGCMUS
+	case esp.IntegrityAESGMAC, esp.IntegrityAESGMACUS:
+		return encryption == esp.EncryptionNull
+	case esp.IntegrityHMACMD596, esp.IntegrityHMACSHA196RFC, esp.IntegrityHMACSHA256RFC:
+		return encryption == esp.EncryptionNull || encryption == esp.EncryptionAESCBC
 	default:
-		return "", false
-	}
-}
-
-func compatibleIPSecAlgorithms(alg, ealg string) bool {
-	switch {
-	case alg == "null":
-		return ealg == "aes-gcm" || ealg == "aes-gcm-us"
-	case ealg == "aes-gcm" || ealg == "aes-gcm-us":
-		return alg == "null"
-	case alg == "aes-gmac" || alg == "aes-gmac-us":
-		return ealg == "null"
-	default:
-		return (alg == "hmac-md5-96" || alg == "hmac-sha-1-96" || alg == "hmac-sha2-256-128") && (ealg == "null" || ealg == "aes-cbc")
+		return false
 	}
 }
 
@@ -868,39 +865,34 @@ func quoteHeaderValue(value string) string {
 }
 
 type akaAlgorithm struct {
-	name    string
+	name    AKAAlgorithm
 	version int
 	hash    func() hash.Hash
 }
 
 func normalizeAKAAlgorithm(algorithm string) (akaAlgorithm, bool) {
-	name, ok := NormalizeAKAAlgorithm(algorithm)
-	if !ok {
-		return akaAlgorithm{}, false
+	token := strings.TrimSpace(algorithm)
+	for _, candidate := range [...]akaAlgorithm{
+		{name: AlgorithmAKAv1MD5, version: 1, hash: md5.New},
+		{name: AlgorithmAKAv2MD5, version: 2, hash: md5.New},
+		{name: AlgorithmAKAv2SHA256, version: 2, hash: sha256.New},
+	} {
+		if strings.EqualFold(token, string(candidate.name)) {
+			return candidate, true
+		}
 	}
-	switch name {
-	case AlgorithmAKAv1MD5:
-		return akaAlgorithm{name: AlgorithmAKAv1MD5, version: 1, hash: md5.New}, true
-	case AlgorithmAKAv2MD5:
-		return akaAlgorithm{name: AlgorithmAKAv2MD5, version: 2, hash: md5.New}, true
-	case AlgorithmAKAv2SHA256:
-		return akaAlgorithm{name: AlgorithmAKAv2SHA256, version: 2, hash: sha256.New}, true
-	default:
-		return akaAlgorithm{}, false
-	}
+	return akaAlgorithm{}, false
 }
 
-func NormalizeAKAAlgorithm(algorithm string) (string, bool) {
-	switch {
-	case strings.EqualFold(strings.TrimSpace(algorithm), AlgorithmAKAv1MD5):
-		return AlgorithmAKAv1MD5, true
-	case strings.EqualFold(strings.TrimSpace(algorithm), AlgorithmAKAv2MD5):
-		return AlgorithmAKAv2MD5, true
-	case strings.EqualFold(strings.TrimSpace(algorithm), AlgorithmAKAv2SHA256):
-		return AlgorithmAKAv2SHA256, true
-	default:
-		return "", false
-	}
+// ParseAKAAlgorithm recognizes the supported IMS Digest AKA algorithms.
+func ParseAKAAlgorithm(value string) (AKAAlgorithm, bool) {
+	algorithm, ok := normalizeAKAAlgorithm(value)
+	return algorithm.name, ok
+}
+
+func NormalizeAKAAlgorithm(value string) (string, bool) {
+	algorithm, ok := ParseAKAAlgorithm(value)
+	return string(algorithm), ok
 }
 
 func akaDigestMaterial(algorithm akaAlgorithm, aka usim.AKAResult) (password string, ck, ik []byte) {

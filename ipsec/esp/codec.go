@@ -23,6 +23,9 @@ import (
 	"github.com/damonto/ims-go/ipsec/aesxcbc"
 )
 
+// EncryptionAlgorithm identifies the encryption transform of an ESP association.
+type EncryptionAlgorithm string
+
 const (
 	EncryptionNull     = "null"
 	EncryptionAESCBC   = "aes-cbc"
@@ -30,6 +33,9 @@ const (
 	EncryptionAESGCM   = "aes-gcm"
 	EncryptionAESGCMUS = "aes-gcm-us"
 )
+
+// IntegrityAlgorithm identifies the integrity transform of an ESP association.
+type IntegrityAlgorithm string
 
 const (
 	IntegrityNone          = "none"
@@ -650,9 +656,9 @@ func (c Codec) blockSize() int {
 	return espDefaultAlign
 }
 
-func normalizeIntegrity(value string) string {
-	value = strings.ToLower(strings.TrimSpace(value))
-	switch value {
+func normalizeIntegrity(value string) IntegrityAlgorithm {
+	algorithm := IntegrityAlgorithm(strings.ToLower(strings.TrimSpace(value)))
+	switch algorithm {
 	case IntegrityNull:
 		return IntegrityNone
 	case IntegrityHMACSHA196RFC:
@@ -662,7 +668,7 @@ func normalizeIntegrity(value string) string {
 	case IntegrityAESGMACUS:
 		return IntegrityAESGMAC
 	default:
-		return value
+		return algorithm
 	}
 }
 

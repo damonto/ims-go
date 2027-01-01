@@ -161,14 +161,21 @@ func (s *Stack) isRunning() bool {
 	return s.running
 }
 
+type packetDirection string
+
+const (
+	packetSent     packetDirection = "send"
+	packetReceived packetDirection = "recv"
+)
+
 // Trace the wire representation, including peer-specific formatting that
 // would be lost by serializing the parsed message a second time.
-func (s *Stack) logSIPPacket(ctx context.Context, direction string, msg sip.Message, packet []byte, peer net.Addr) {
+func (s *Stack) logSIPPacket(ctx context.Context, direction packetDirection, msg sip.Message, packet []byte, peer net.Addr) {
 	if !s.logger.Enabled(ctx, slog.LevelDebug) {
 		return
 	}
 	addrKey := "target_addr"
-	if direction == "recv" {
+	if direction == packetReceived {
 		addrKey = "source_addr"
 	}
 	method := msg.Method()

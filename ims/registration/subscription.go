@@ -14,6 +14,21 @@ import (
 	"github.com/damonto/ims-go/ims/sip"
 )
 
+type regEventSubscription struct {
+	expires         time.Duration
+	minExpires      time.Duration
+	retryAt         time.Time
+	unsupported     bool
+	started         bool
+	dialog          subscriptionDialog
+	pending         *pendingSubscription
+	version         int
+	versionSet      bool
+	registrations   map[string]regInfoRegistrationEntry
+	refreshChanged  chan struct{}
+	refreshRequests chan struct{}
+}
+
 type subscriptionDialog struct {
 	active       bool
 	callID       string
@@ -44,7 +59,7 @@ type subscribeExchangeResult struct {
 
 type regInfoRegistrationEntry struct {
 	AOR      string
-	State    string
+	State    regInfoRegistrationState
 	Contacts map[string]regInfoContactEntry
 }
 
@@ -134,7 +149,7 @@ func (s *Registrar) subscribe(ctx context.Context, retries subscribeRetries) err
 		minExpires, ok := parseDeltaSeconds(resp.Header("Min-Expires"))
 		if ok && minExpires <= math.MaxUint32*time.Second && minExpires > s.requestedSubscribeExpires() {
 			s.mu.Lock()
-			s.subscribeMinExpires = minExpires
+			s.regEvent.minExpires = minExpires
 			s.mu.Unlock()
 			s.registrationCommitMu.Unlock()
 			retries.adjustedExpires = true
@@ -190,8 +205,8 @@ func (s *Registrar) beginPendingSubscription(req sip.Message, active bool) *pend
 	}
 	pending := &pendingSubscription{request: req, done: make(chan struct{})}
 	s.mu.Lock()
-	s.subscribeStarted = true
-	s.pendingSubscription = pending
+	s.regEvent.started = true
+	s.regEvent.pending = pending
 	s.mu.Unlock()
 	return pending
 }
@@ -201,8 +216,8 @@ func (s *Registrar) finishPendingSubscription(pending *pendingSubscription) {
 		return
 	}
 	s.mu.Lock()
-	if s.pendingSubscription == pending {
-		s.pendingSubscription = nil
+	if s.regEvent.pending == pending {
+		s.regEvent.pending = nil
 	}
 	s.mu.Unlock()
 }
@@ -210,8 +225,8 @@ func (s *Registrar) finishPendingSubscription(pending *pendingSubscription) {
 func (s *Registrar) currentSubscribeExpires() time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.subscribeExpires > 0 {
-		return s.subscribeExpires
+	if s.regEvent.expires > 0 {
+		return s.regEvent.expires
 	}
 	return defaultIMSExpires
 }
@@ -221,12 +236,12 @@ func (s *Registrar) currentSubscribeExpires() time.Duration {
 func (s *Registrar) requestedSubscribeExpires() time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return max(defaultIMSExpires, s.subscribeMinExpires)
+	return max(defaultIMSExpires, s.regEvent.minExpires)
 }
 
 func (s *Registrar) setSubscribeExpiresLocked(expires time.Duration, fromNotify bool) {
 	now := time.Now()
-	dialog := &s.subscription
+	dialog := &s.regEvent.dialog
 	next := expires - min(600*time.Second, expires/2)
 	if expires == 0 {
 		// Do not spin if every successful SUBSCRIBE grants zero seconds.
@@ -239,13 +254,13 @@ func (s *Registrar) setSubscribeExpiresLocked(expires time.Duration, fromNotify 
 		dialog.refreshAt = refreshAt
 	}
 	dialog.expiresAt = now.Add(expires)
-	s.subscribeExpires = expires
+	s.regEvent.expires = expires
 	s.signalSubscribeRefreshChange()
 }
 
 func (s *Registrar) signalSubscribeRefreshChange() {
 	select {
-	case s.subscribeRefreshChanged <- struct{}{}:
+	case s.regEvent.refreshChanged <- struct{}{}:
 	default:
 	}
 }
@@ -253,28 +268,28 @@ func (s *Registrar) signalSubscribeRefreshChange() {
 func (s *Registrar) subscribeRefreshInterval() time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.subscribeRetryAt.IsZero() {
-		return max(0, time.Until(s.subscribeRetryAt))
+	if !s.regEvent.retryAt.IsZero() {
+		return max(0, time.Until(s.regEvent.retryAt))
 	}
-	if !s.subscription.refreshAt.IsZero() {
-		return max(0, time.Until(s.subscription.refreshAt))
+	if !s.regEvent.dialog.refreshAt.IsZero() {
+		return max(0, time.Until(s.regEvent.dialog.refreshAt))
 	}
-	if s.subscribeExpires > 0 {
-		return refreshIntervalFor(s.subscribeExpires)
+	if s.regEvent.expires > 0 {
+		return refreshIntervalFor(s.regEvent.expires)
 	}
 	return refreshIntervalFor(defaultIMSExpires)
 }
 
 func (s *Registrar) setSubscribeUnsupported(unsupported bool) {
 	s.mu.Lock()
-	s.subscribeUnsupported = unsupported
+	s.regEvent.unsupported = unsupported
 	s.mu.Unlock()
 }
 
 func (s *Registrar) isSubscribeUnsupported() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.subscribeUnsupported
+	return s.regEvent.unsupported
 }
 
 func (s *Registrar) currentSubscription() subscriptionDialog {
@@ -287,19 +302,19 @@ func (s *Registrar) subscriptionForRequest() (subscriptionDialog, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
-	if s.subscribeUnsupported || now.Before(s.subscribeRetryAt) {
+	if s.regEvent.unsupported || now.Before(s.regEvent.retryAt) {
 		return subscriptionDialog{}, false
 	}
-	s.subscribeRetryAt = time.Time{}
+	s.regEvent.retryAt = time.Time{}
 	// Retry-After can outlast the dialog (RFC 6665 §4.1.2.2).
-	if s.subscription.active && !s.subscription.expiresAt.IsZero() && !now.Before(s.subscription.expiresAt) {
+	if s.regEvent.dialog.active && !s.regEvent.dialog.expiresAt.IsZero() && !now.Before(s.regEvent.dialog.expiresAt) {
 		s.resetSubscriptionLocked()
 	}
 	return s.currentSubscriptionLocked(), true
 }
 
 func (s *Registrar) currentSubscriptionLocked() subscriptionDialog {
-	subscription := s.subscription
+	subscription := s.regEvent.dialog
 	subscription.routeSet = append([]string(nil), subscription.routeSet...)
 	return subscription
 }
@@ -311,10 +326,10 @@ func (s *Registrar) resetSubscription() {
 }
 
 func (s *Registrar) resetSubscriptionLocked() {
-	s.subscription = subscriptionDialog{}
-	s.regInfoVersion = 0
-	s.regInfoVersionSet = false
-	s.regInfoRegistrations = make(map[string]regInfoRegistrationEntry)
+	s.regEvent.dialog = subscriptionDialog{}
+	s.regEvent.version = 0
+	s.regEvent.versionSet = false
+	s.regEvent.registrations = make(map[string]regInfoRegistrationEntry)
 }
 
 // RFC 6665 §4.1.3 applies these reasons to the subscription alone. In
@@ -323,11 +338,11 @@ func (s *Registrar) terminateSubscription(state subscriptionStateHeader) {
 	delay := state.retryAfter
 	stop := false
 	switch state.reason {
-	case "deactivated", "timeout":
+	case reasonDeactivated, reasonTimeout:
 		delay = 0
-	case "rejected", "noresource", "invariant":
+	case reasonRejected, reasonNoResource, reasonInvariant:
 		stop = true
-	case "probation":
+	case reasonProbation:
 		if delay == 0 {
 			// With no usable delay, allow one transaction interval before
 			// retrying to avoid a tight subscribe/terminate loop.
@@ -337,10 +352,10 @@ func (s *Registrar) terminateSubscription(state subscriptionStateHeader) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.resetSubscriptionLocked()
-	s.subscribeExpires = 0
+	s.regEvent.expires = 0
 	if stop {
-		s.subscribeUnsupported = true
-		s.subscribeRetryAt = time.Time{}
+		s.regEvent.unsupported = true
+		s.regEvent.retryAt = time.Time{}
 		s.signalSubscribeRefreshChange()
 		return
 	}
@@ -357,11 +372,11 @@ func (s *Registrar) terminateSubscription(state subscriptionStateHeader) {
 func (s *Registrar) deferSubscriptionLocked(delay time.Duration) {
 	// A terminating NOTIFY can disable the subscription while a
 	// refresh is still waiting for its final response.
-	if s.subscribeUnsupported {
+	if s.regEvent.unsupported {
 		return
 	}
-	if next := time.Now().Add(delay); next.After(s.subscribeRetryAt) {
-		s.subscribeRetryAt = next
+	if next := time.Now().Add(delay); next.After(s.regEvent.retryAt) {
+		s.regEvent.retryAt = next
 		s.signalSubscribeRefreshChange()
 	}
 }
@@ -374,11 +389,11 @@ func (s *Registrar) applySubscribeRequestCSeq(req sip.Message) {
 	localTag := sip.HeaderTag(req.Header("From"))
 	remoteTag := sip.HeaderTag(req.Header("To"))
 	s.mu.Lock()
-	if s.subscription.active &&
-		s.subscription.callID == req.Header("Call-ID") &&
-		s.subscription.localTag == localTag &&
-		s.subscription.remoteTag == remoteTag {
-		s.subscription.cseq = cseq
+	if s.regEvent.dialog.active &&
+		s.regEvent.dialog.callID == req.Header("Call-ID") &&
+		s.regEvent.dialog.localTag == localTag &&
+		s.regEvent.dialog.remoteTag == remoteTag {
+		s.regEvent.dialog.cseq = cseq
 	}
 	s.mu.Unlock()
 }
@@ -398,7 +413,7 @@ func (s *Registrar) applySubscribeDialog(req, resp sip.Message, previous subscri
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	dialog := &s.subscription
+	dialog := &s.regEvent.dialog
 	if dialog.active && dialog.callID == callID && dialog.localTag == localTag && dialog.remoteTag == remoteTag {
 		// A refresh can change the remote target, but the route set and the
 		// peer's CSeq belong to the established dialog (RFC 3261 §12.2).
@@ -435,7 +450,7 @@ func (s *Registrar) requestSubscribeRefresh() {
 		return
 	}
 	select {
-	case s.subscribeRefreshRequests <- struct{}{}:
+	case s.regEvent.refreshRequests <- struct{}{}:
 	default:
 	}
 }
@@ -445,11 +460,11 @@ func (s *Registrar) refreshSubscription(ctx context.Context, requested bool) {
 	now := time.Now()
 	// A NOTIFY can update the deadline while the timer is ready. Even
 	// explicit refresh requests must wait for any 503 Retry-After.
-	if now.Before(s.subscribeRetryAt) || (!requested && s.subscribeRetryAt.IsZero() && now.Before(s.subscription.refreshAt)) {
+	if now.Before(s.regEvent.retryAt) || (!requested && s.regEvent.retryAt.IsZero() && now.Before(s.regEvent.dialog.refreshAt)) {
 		s.mu.Unlock()
 		return
 	}
-	s.subscription.refreshAt = time.Time{}
+	s.regEvent.dialog.refreshAt = time.Time{}
 	s.mu.Unlock()
 	if err := s.Subscribe(ctx); err != nil {
 		if delay, ok := RetryAfterDelay(err); ok {
@@ -494,9 +509,9 @@ func refreshIntervalFor(expires time.Duration) time.Duration {
 
 func (s *Registrar) notifyMatchesSubscription(msg sip.Message) bool {
 	s.mu.Lock()
-	subscription := s.subscription
-	pending := s.pendingSubscription
-	started := s.subscribeStarted
+	subscription := s.regEvent.dialog
+	pending := s.regEvent.pending
+	started := s.regEvent.started
 	s.mu.Unlock()
 	if subscription.active {
 		return sip.DialogID{
@@ -526,18 +541,18 @@ func (s *Registrar) preparePendingSubscriptionNotify(msg sip.Message, state subs
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	pending := s.pendingSubscription
+	pending := s.regEvent.pending
 	if pending == nil || pending.completed || !pendingSubscriptionMatches(pending.request, msg) {
 		return nil
 	}
-	if state.terminated() || s.subscription.active {
+	if state.terminated() || s.regEvent.dialog.active {
 		return pending
 	}
 	remoteHeader := msg.Header("From")
 	if sip.HeaderTag(remoteHeader) == "" {
 		return nil
 	}
-	s.subscription = newSubscriptionDialog(pending.request, remoteHeader, firstAddressURI(msg.HeadersByName("Contact")), nil)
+	s.regEvent.dialog = newSubscriptionDialog(pending.request, remoteHeader, firstAddressURI(msg.HeadersByName("Contact")), nil)
 	return pending
 }
 
@@ -569,7 +584,7 @@ func (s *Registrar) completePendingSubscription(pending *pendingSubscription) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.pendingSubscription != pending || pending.completed {
+	if s.regEvent.pending != pending || pending.completed {
 		return
 	}
 	pending.completed = true
@@ -579,10 +594,10 @@ func (s *Registrar) completePendingSubscription(pending *pendingSubscription) {
 func (s *Registrar) applyNotifyDialog(msg sip.Message, state subscriptionStateHeader) (int, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	dialog := &s.subscription
+	dialog := &s.regEvent.dialog
 	if dialog.active {
 		cseq := sip.CSeqNumber(msg.Header("CSeq"))
-		if cseq <= 0 || !strings.EqualFold(sip.CSeqMethod(msg.Header("CSeq")), "NOTIFY") {
+		if cseq <= 0 || msg.CSeqMethod() != sip.MethodNotify {
 			return sipStatusBadRequest, "Bad Request"
 		}
 		if cseq <= dialog.remoteCSeq {
@@ -631,18 +646,31 @@ func (s *Registrar) applyRegInfoNotify(msg sip.Message, terminated bool) error {
 	return err
 }
 
-const subscriptionStateTerminated = "terminated"
+type subscriptionState string
+
+const subscriptionStateTerminated subscriptionState = "terminated"
+
+type subscriptionReason string
+
+const (
+	reasonDeactivated subscriptionReason = "deactivated"
+	reasonTimeout     subscriptionReason = "timeout"
+	reasonRejected    subscriptionReason = "rejected"
+	reasonNoResource  subscriptionReason = "noresource"
+	reasonInvariant   subscriptionReason = "invariant"
+	reasonProbation   subscriptionReason = "probation"
+)
 
 type subscriptionStateHeader struct {
 	hasExpires bool
-	state      string
+	state      subscriptionState
 	expires    time.Duration
-	reason     string
+	reason     subscriptionReason
 	retryAfter time.Duration
 }
 
 func (h subscriptionStateHeader) terminated() bool {
-	return strings.EqualFold(h.state, subscriptionStateTerminated)
+	return h.state == subscriptionStateTerminated
 }
 
 func (h *subscriptionStateHeader) UnmarshalText(text []byte) error {
@@ -652,9 +680,9 @@ func (h *subscriptionStateHeader) UnmarshalText(text []byte) error {
 		return errors.New("parsing Subscription-State: state is empty")
 	}
 	expires, ok := parseExpires(sip.HeaderParam(params, "expires"))
-	*h = subscriptionStateHeader{state: state, expires: expires, hasExpires: ok}
+	*h = subscriptionStateHeader{state: subscriptionState(strings.ToLower(state)), expires: expires, hasExpires: ok}
 	if h.terminated() {
-		h.reason = strings.ToLower(strings.TrimSpace(sip.HeaderParam(params, "reason")))
+		h.reason = subscriptionReason(strings.ToLower(strings.TrimSpace(sip.HeaderParam(params, "reason"))))
 		h.retryAfter, _ = parseDeltaSeconds(sip.HeaderParam(params, "retry-after"))
 	}
 	return nil
@@ -690,22 +718,22 @@ func (s *Registrar) applyRegInfo(info regInfo) (bool, error) {
 		return false, fmtRegInfoError("version must be a 32-bit non-negative integer")
 	}
 	refresh := false
-	if s.regInfoVersionSet {
-		if version <= s.regInfoVersion {
+	if s.regEvent.versionSet {
+		if version <= s.regEvent.version {
 			return false, nil
 		}
-		refresh = version > s.regInfoVersion+1
+		refresh = version > s.regEvent.version+1
 		if refresh {
 			versionGap = true
-			currentVersion = s.regInfoVersion
+			currentVersion = s.regEvent.version
 			receivedVersion = version
 		}
 	}
 	if err := s.validateRegInfoIDsLocked(info); err != nil {
 		return false, err
 	}
-	s.regInfoVersion = version
-	s.regInfoVersionSet = true
+	s.regEvent.version = version
+	s.regEvent.versionSet = true
 
 	s.updateRegInfoTable(info)
 	state := s.state
@@ -721,21 +749,21 @@ func (s *Registrar) applyRegInfo(info regInfo) (bool, error) {
 	contactURI := s.registerContactURI(s.flow.ContactHost, port)
 	registerCallID := s.lastRegisterCallID
 	registerCSeq := s.lastRegisterCSeq
-	fullState := strings.EqualFold(strings.TrimSpace(info.State), regInfoStateFull)
+	fullState := trimRegInfoToken(info.State) == regInfoStateFull
 	foundOwnContact := false
 	foundActiveContact := false
 	var lifetime time.Duration
 	var networkTermination bool
-	var networkEvent string
+	var networkEvent regInfoContactEvent
 	var initialRequired bool
 	var initialReason string
 	var retryAt time.Time
 
-	for _, reg := range s.regInfoRegistrations {
+	for _, reg := range s.regEvent.registrations {
 		if !samePublicIdentity(reg.AOR, state) {
 			continue
 		}
-		registrationTerminated := reg.terminated()
+		registrationTerminated := reg.State == regInfoRegistrationStateTerminated
 		if registrationTerminated {
 			initialRequired = true
 			initialReason = "registration terminated"
@@ -745,7 +773,7 @@ func (s *Registrar) applyRegInfo(info regInfo) (bool, error) {
 				continue
 			}
 			foundOwnContact = true
-			if contact.active() {
+			if contact.State == regInfoContactStateActive {
 				if registrationTerminated {
 					continue
 				}
@@ -762,7 +790,7 @@ func (s *Registrar) applyRegInfo(info regInfo) (bool, error) {
 				if !ok || expires == 0 {
 					continue
 				}
-				if strings.TrimSpace(contact.Event) == regInfoContactEventShortened && expires > time.Until(s.bindingExpiresAt) {
+				if contact.Event == regInfoContactEventShortened && expires > time.Until(s.binding.expiresAt) {
 					continue
 				}
 				if lifetime == 0 || expires < lifetime {
@@ -770,8 +798,8 @@ func (s *Registrar) applyRegInfo(info regInfo) (bool, error) {
 				}
 				continue
 			}
-			if contact.terminated() {
-				if contact.terminatedByNetwork() {
+			if contact.State == regInfoContactStateTerminated {
+				if contact.Event.networkDeregistration() {
 					networkTermination = true
 					networkEvent = contact.Event
 					continue
@@ -796,7 +824,7 @@ func (s *Registrar) applyRegInfo(info regInfo) (bool, error) {
 		}
 		return refresh, fmt.Errorf("%w: %s", &initialRegistrationRequired{retryAt: retryAt}, initialReason)
 	}
-	if lifetime > 0 && !s.bindingExpiresAt.IsZero() {
+	if lifetime > 0 && !s.binding.expiresAt.IsZero() {
 		changed = s.applyBindingLifetimeLocked(lifetime, true)
 	}
 	return refresh, nil
@@ -804,17 +832,17 @@ func (s *Registrar) applyRegInfo(info regInfo) (bool, error) {
 
 func (s *Registrar) validateRegInfoIDsLocked(info regInfo) error {
 	contacts := make(map[string]string)
-	for _, registration := range s.regInfoRegistrations {
+	for _, registration := range s.regEvent.registrations {
 		for contactID, contact := range registration.Contacts {
 			contacts[contactID] = contact.URI
 		}
 	}
 	for _, registration := range info.Registration {
 		registrationID := strings.TrimSpace(registration.ID)
-		if previous, ok := s.regInfoRegistrations[registrationID]; ok && !sameRegInfoURI(previous.AOR, registration.AOR) {
+		if previous, ok := s.regEvent.registrations[registrationID]; ok && !sameRegInfoURI(previous.AOR, registration.AOR) {
 			return fmtRegInfoError("registration id changed address-of-record")
 		}
-		for previousID, previous := range s.regInfoRegistrations {
+		for previousID, previous := range s.regEvent.registrations {
 			if previousID != registrationID && sameRegInfoURI(previous.AOR, registration.AOR) {
 				return fmtRegInfoError("address-of-record changed registration id")
 			}
@@ -836,47 +864,48 @@ func (s *Registrar) validateRegInfoIDsLocked(info regInfo) error {
 func sameRegInfoURI(left, right string) bool {
 	left = strings.TrimSpace(left)
 	right = strings.TrimSpace(right)
-	leftLower := strings.ToLower(left)
-	rightLower := strings.ToLower(right)
-	if (strings.HasPrefix(leftLower, "sip:") || strings.HasPrefix(leftLower, "sips:")) &&
-		(strings.HasPrefix(rightLower, "sip:") || strings.HasPrefix(rightLower, "sips:")) {
+	leftScheme, _ := sip.CutURIScheme(left)
+	rightScheme, _ := sip.CutURIScheme(right)
+	if leftScheme.IsSIP() && rightScheme.IsSIP() {
 		return sameContactURI(left, right)
 	}
 	return strings.EqualFold(left, right)
 }
 
 func (s *Registrar) updateRegInfoTable(info regInfo) {
-	if strings.EqualFold(strings.TrimSpace(info.State), regInfoStateFull) {
-		s.regInfoRegistrations = make(map[string]regInfoRegistrationEntry, len(info.Registration))
+	if trimRegInfoToken(info.State) == regInfoStateFull {
+		s.regEvent.registrations = make(map[string]regInfoRegistrationEntry, len(info.Registration))
 	}
 	for _, reg := range info.Registration {
 		id := strings.TrimSpace(reg.ID)
-		entry, ok := s.regInfoRegistrations[id]
+		entry, ok := s.regEvent.registrations[id]
 		if !ok {
 			entry = regInfoRegistrationEntry{
 				Contacts: make(map[string]regInfoContactEntry, len(reg.Contact)),
 			}
 		}
 		entry.AOR = strings.TrimSpace(reg.AOR)
-		entry.State = strings.TrimSpace(reg.State)
+		entry.State = trimRegInfoToken(reg.State)
 		if entry.Contacts == nil {
 			entry.Contacts = make(map[string]regInfoContactEntry, len(reg.Contact))
 		}
 		for _, contact := range reg.Contact {
+			contact.State = trimRegInfoToken(contact.State)
+			contact.Event = trimRegInfoToken(contact.Event)
 			row := regInfoContactEntry{
 				regInfoContact: cloneRegInfoContact(contact),
-				version:        s.regInfoVersion,
+				version:        s.regEvent.version,
 			}
 			// RFC 3680 §5.1 measures probation from this NOTIFY. A partial
 			// update of another contact must not restart the wait.
-			if strings.TrimSpace(contact.Event) == regInfoContactEventProbation {
+			if contact.Event == regInfoContactEventProbation {
 				if delay, ok := parseDeltaSeconds(contact.RetryAfter); ok && delay > 0 {
 					row.retryAt = time.Now().Add(delay)
 				}
 			}
 			entry.Contacts[strings.TrimSpace(contact.ID)] = row
 		}
-		s.regInfoRegistrations[id] = entry
+		s.regEvent.registrations[id] = entry
 	}
 }
 
@@ -885,16 +914,8 @@ func cloneRegInfoContact(contact regInfoContact) regInfoContact {
 	return contact
 }
 
-func (r regInfoRegistrationEntry) terminated() bool {
-	return strings.EqualFold(strings.TrimSpace(r.State), regInfoRegistrationStateTerminated)
-}
-
-func (c regInfoContact) terminatedByNetwork() bool {
-	return c.terminated() && networkDeregistrationEvent(c.Event)
-}
-
-func networkDeregistrationEvent(event string) bool {
-	switch strings.ToLower(strings.TrimSpace(event)) {
+func (event regInfoContactEvent) networkDeregistration() bool {
+	switch event {
 	case regInfoContactEventUnregistered, regInfoContactEventDeactivated, regInfoContactEventRejected:
 		return true
 	default:
@@ -979,8 +1000,7 @@ func normalizeSIPInstance(value string) string {
 	return value
 }
 
-func networkDeregisteredError(event string) error {
-	event = strings.TrimSpace(event)
+func networkDeregisteredError(event regInfoContactEvent) error {
 	if event == "" {
 		return errNetworkDeregistered
 	}
@@ -998,8 +1018,9 @@ func samePublicIdentity(aor string, state State) bool {
 		state.SIPPublicID,
 		state.TelPublicID,
 	}
+	scheme, _ := sip.CutURIScheme(aor)
 	return slices.ContainsFunc(identities, func(identity string) bool {
-		if strings.HasPrefix(strings.ToLower(aor), "sip:") || strings.HasPrefix(strings.ToLower(aor), "sips:") {
+		if scheme.IsSIP() {
 			return sameContactURI(aor, identity)
 		}
 		return strings.EqualFold(strings.TrimSpace(identity), aor)

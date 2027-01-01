@@ -46,7 +46,7 @@ func (s *Registrar) deregister(ctx context.Context, mode secureCleanupMode) (ret
 
 func (s *Registrar) deregisterCurrent(ctx context.Context, ownsRegistration bool, mode secureCleanupMode) error {
 	s.mu.Lock()
-	expiresAt := s.bindingExpiresAt
+	expiresAt := s.binding.expiresAt
 	s.mu.Unlock()
 	if expiresAt.IsZero() {
 		return nil

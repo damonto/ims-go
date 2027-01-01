@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/damonto/ims-go/ims/registration"
 	"github.com/damonto/ims-go/ims/security"
 	imssession "github.com/damonto/ims-go/ims/session"
+	"github.com/damonto/ims-go/ims/sip"
 	imssms "github.com/damonto/ims-go/ims/sms"
 	imsussd "github.com/damonto/ims-go/ims/ussd"
 	imsvoice "github.com/damonto/ims-go/ims/voice"
@@ -118,14 +120,31 @@ func cloneConfig(c *Config) Config {
 		return Config{}
 	}
 	cloned := *c
+	if c.Carriers != nil {
+		cloned.Carriers = new(*c.Carriers)
+	}
+	if c.WFC != nil {
+		cloned.WFC = new(*c.WFC)
+	}
 	cloned.Access = c.Access.clone()
-	cloned.IMS.SMSRetryPolicy = c.IMS.SMSRetryPolicy.Clone()
+	cloned.IMS = c.IMS.clone()
 	return cloned
+}
+
+func (c ServiceConfig) clone() ServiceConfig {
+	c.IPSecIntegrityAlgorithms = slices.Clone(c.IPSecIntegrityAlgorithms)
+	c.IPSecEncryptionAlgorithms = slices.Clone(c.IPSecEncryptionAlgorithms)
+	c.IPSecModes = slices.Clone(c.IPSecModes)
+	c.GeolocationPIDFRegister = slices.Clone(c.GeolocationPIDFRegister)
+	c.SMSRetryPolicy = c.SMSRetryPolicy.Clone()
+	c.Voice = c.Voice.Clone()
+	return c
 }
 
 func (c AccessConfig) clone() AccessConfig {
 	if c.VoWiFi != nil {
 		wifi := *c.VoWiFi
+		wifi.Tunnel = wifi.Tunnel.Clone()
 		c.VoWiFi = &wifi
 	}
 	if c.VoLTE != nil {
@@ -265,7 +284,7 @@ func (c Config) normalizedIMS() (ServiceConfig, error) {
 	// Over ePDG/SWu we default to TCP for SIP, matching the pre-refactor
 	// behavior and avoiding large initial REGISTER requests over UDP.
 	if strings.TrimSpace(imsCfg.Transport) == "" && epdg != "" {
-		imsCfg.Transport = "tcp"
+		imsCfg.Transport = string(sip.TransportTCP)
 	}
 	if strings.TrimSpace(imsCfg.AccessNetworkInfo) == "" && c.usesVoLTE() {
 		imsCfg.AccessNetworkInfo = c.Access.VoLTE.AccessNetworkInfo
@@ -371,10 +390,10 @@ func (c ServiceConfig) Normalized() (ServiceConfig, error) {
 	}
 	c.SIPTimers = timers
 	if c.Transport == "" {
-		c.Transport = "udp"
+		c.Transport = string(sip.TransportUDP)
 	}
-	switch c.Transport {
-	case "udp", "tcp":
+	switch sip.TransportProtocol(c.Transport) {
+	case sip.TransportUDP, sip.TransportTCP:
 	default:
 		return ServiceConfig{}, fmt.Errorf("normalizing ims config: unsupported transport %q", c.Transport)
 	}
@@ -391,14 +410,14 @@ func (c ServiceConfig) Normalized() (ServiceConfig, error) {
 	if c.AuthAlgorithm == "" {
 		c.AuthAlgorithm = security.AlgorithmAKAv1MD5
 	} else {
-		algorithm, ok := security.NormalizeAKAAlgorithm(c.AuthAlgorithm)
+		algorithm, ok := security.ParseAKAAlgorithm(c.AuthAlgorithm)
 		if !ok {
 			return ServiceConfig{}, fmt.Errorf("normalizing ims config: unsupported AKA algorithm %q", c.AuthAlgorithm)
 		}
 		if algorithm == security.AlgorithmAKAv2MD5 {
 			return ServiceConfig{}, errors.New("normalizing ims config: AKAv2-MD5 is not a valid IMS REGISTER bootstrap algorithm")
 		}
-		c.AuthAlgorithm = algorithm
+		c.AuthAlgorithm = string(algorithm)
 	}
 	if c.RegistrationRetryBase < 0 {
 		return ServiceConfig{}, errors.New("normalizing ims config: registration retry base must be >= 0")

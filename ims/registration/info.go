@@ -4,6 +4,8 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+
+	"github.com/damonto/ims-go/ims/sip"
 )
 
 // Info contains the identities supplied by the network for a current registration.
@@ -52,13 +54,10 @@ func associatedMSISDN(uris []string) (string, bool) {
 }
 
 func subscriberNumber(uri string) string {
-	scheme, subscriber, ok := strings.Cut(strings.TrimSpace(uri), ":")
-	if !ok {
-		return ""
-	}
-	switch strings.ToLower(scheme) {
-	case "tel":
-	case "sip", "sips":
+	scheme, subscriber := sip.CutURIScheme(strings.TrimSpace(uri))
+	switch scheme {
+	case sip.SchemeTEL:
+	case sip.SchemeSIP, sip.SchemeSIPS:
 		var parsed comparableSIPURI
 		if err := parsed.UnmarshalText([]byte(uri)); err != nil {
 			return ""

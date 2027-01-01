@@ -217,8 +217,8 @@ func inviteOKMissingSessionExpiresSeconds(msg sip.Message) int {
 	return max(durationSeconds(defaultSessionExpires), receivedMinSessionExpiresSeconds(msg))
 }
 
-func configuredRequestSessionRefresher(cfg Config) string {
-	refresher := strings.ToLower(strings.TrimSpace(cfg.SessionRefresher))
+func configuredRequestSessionRefresher(cfg Config) sessionRefresher {
+	refresher := sessionRefresher(strings.ToLower(strings.TrimSpace(cfg.SessionRefresher)))
 	if refresher == sessionRefresherUAC {
 		return sessionRefresherUAC
 	}
@@ -238,11 +238,16 @@ func parseMinSessionSeconds(value string) (int, bool) {
 }
 
 const (
-	sessionTimerOption   = "timer"
-	preconditionOption   = "precondition"
-	sessionRefresherNone = "none"
-	sessionRefresherUAC  = "uac"
-	sessionRefresherUAS  = "uas"
+	sessionTimerOption = "timer"
+	preconditionOption = "precondition"
+)
+
+type sessionRefresher string
+
+const (
+	sessionRefresherNone sessionRefresher = "none"
+	sessionRefresherUAC  sessionRefresher = "uac"
+	sessionRefresherUAS  sessionRefresher = "uas"
 )
 
 type minSEHeader struct {
@@ -296,7 +301,7 @@ func (h *minSEHeader) UnmarshalText(text []byte) error {
 
 type sessionExpiresHeader struct {
 	seconds   int
-	refresher string
+	refresher sessionRefresher
 	params    []string
 }
 
@@ -331,7 +336,7 @@ func (h sessionExpiresHeader) AppendText(dst []byte) ([]byte, error) {
 	parts = append(parts, strconv.Itoa(h.seconds))
 	parts = append(parts, h.params...)
 	if h.refresher != "" {
-		parts = append(parts, "refresher="+h.refresher)
+		parts = append(parts, "refresher="+string(h.refresher))
 	}
 	return append(dst, strings.Join(parts, ";")...), nil
 }
@@ -346,7 +351,7 @@ func (h *sessionExpiresHeader) UnmarshalText(text []byte) error {
 	if err != nil || seconds <= 0 {
 		return fmt.Errorf("parsing Session-Expires: invalid delta %q", parts[0])
 	}
-	refresher := ""
+	var refresher sessionRefresher
 	params := make([]string, 0, len(parts)-1)
 	for _, part := range parts[1:] {
 		part = strings.TrimSpace(part)
@@ -361,7 +366,7 @@ func (h *sessionExpiresHeader) UnmarshalText(text []byte) error {
 		if !ok {
 			return fmt.Errorf("parsing Session-Expires: invalid refresher %q", part)
 		}
-		refresher = strings.ToLower(strings.Trim(strings.TrimSpace(paramValue), `"`))
+		refresher = sessionRefresher(strings.ToLower(strings.Trim(strings.TrimSpace(paramValue), `"`)))
 		if refresher != sessionRefresherUAC && refresher != sessionRefresherUAS {
 			return fmt.Errorf("parsing Session-Expires: invalid refresher %q", paramValue)
 		}
@@ -471,8 +476,8 @@ func pidfEntityURI(cfg Config, state registration.State) string {
 
 func normalizeDialString(value string) string {
 	value = strings.TrimSpace(value)
-	if strings.HasPrefix(strings.ToLower(value), "tel:") {
-		value = value[4:]
+	if scheme, rest := sip.CutURIScheme(value); scheme == sip.SchemeTEL {
+		value = rest
 	}
 	value = strings.TrimPrefix(value, "+")
 	var b strings.Builder
@@ -528,14 +533,13 @@ func sdpBody(msg sip.Message) ([]byte, bool) {
 	}
 }
 
-func incomingInviteKey(msg sip.Message, method string) string {
+func incomingInviteKey(msg sip.Message, method sip.Method) string {
 	callID := strings.TrimSpace(msg.Header("Call-ID"))
-	cseq := sip.CSeqNumber(msg.Header("CSeq"))
-	method = strings.ToUpper(strings.TrimSpace(method))
-	if callID == "" || cseq <= 0 || method == "" {
+	seq, err := sip.ParseCSeq(msg.Header("CSeq"))
+	if callID == "" || err != nil || method == "" {
 		return ""
 	}
-	return fmt.Sprintf("%s|%d %s", callID, cseq, method)
+	return fmt.Sprintf("%s|%d %s", callID, seq.Number, method)
 }
 
 func contactValue(state registration.State) string {

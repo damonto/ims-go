@@ -73,12 +73,10 @@ func parseDTMFReports(packet MediaPacket) []dtmfSegment {
 	return reports
 }
 
-func (c *Call) receiveDTMF(packet MediaPacket) {
-	c.mu.Lock()
+func (c *Call) receiveDTMFLocked(packet MediaPacket) []DTMFEvent {
 	format := c.media.DTMF
-	if c.closed || packet.RTCP || format == nil || packet.RTPPayloadType != format.PayloadType {
-		c.mu.Unlock()
-		return
+	if packet.RTCP || format == nil || packet.RTPPayloadType != format.PayloadType {
+		return nil
 	}
 	reports := parseDTMFReports(packet)
 	var events []DTMFEvent
@@ -90,17 +88,7 @@ func (c *Call) receiveDTMF(packet MediaPacket) {
 			events = append(events, DTMFEvent{Call: c, CallID: c.id, Digit: string("0123456789*#ABCD"[report.event]), At: time.Now()})
 		}
 	}
-	var notify func(DTMFEvent)
-	if c.endpoint != nil {
-		notify = c.endpoint.cfg.OnDTMF
-	}
-	c.mu.Unlock()
-	// Callbacks can read Call state; never invoke them with c.mu held.
-	if notify != nil {
-		for _, event := range events {
-			notify(event)
-		}
-	}
+	return events
 }
 
 func (r *dtmfReceiveState) record(ssrc uint32, segment dtmfSegment) bool {

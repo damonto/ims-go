@@ -78,10 +78,10 @@ func (s *Endpoint) Close() error {
 }
 
 func (s *Endpoint) HandleRequest(ctx context.Context, req session.Request) (bool, error) {
-	switch strings.ToUpper(req.Message.Method()) {
-	case "OPTIONS":
+	switch req.Message.RequestMethod() {
+	case sip.MethodOptions:
 		return s.handleOptions(ctx, req)
-	case "INVITE":
+	case sip.MethodInvite:
 		if sip.HeaderTag(req.Message.Header("To")) != "" {
 			call := s.lookupCallForMessage(req.Message)
 			if call == nil {
@@ -90,9 +90,9 @@ func (s *Endpoint) HandleRequest(ctx context.Context, req session.Request) (bool
 			return true, call.handleRequest(ctx, req)
 		}
 		return true, s.handleIncomingInvite(ctx, req)
-	case "ACK", "BYE", "CANCEL", "INFO", "PRACK", "UPDATE":
+	case sip.MethodACK, sip.MethodBYE, sip.MethodCancel, sip.MethodInfo, sip.MethodPRACK, sip.MethodUpdate:
 		call := s.lookupCallForMessage(req.Message)
-		if call == nil && strings.EqualFold(req.Message.Method(), "CANCEL") {
+		if call == nil && req.Message.RequestMethod() == sip.MethodCancel {
 			call = s.lookupIncoming(req.Message)
 		}
 		if call == nil {
@@ -103,7 +103,7 @@ func (s *Endpoint) HandleRequest(ctx context.Context, req session.Request) (bool
 				"to", req.Message.Header("To"),
 				"cseq", req.Message.Header("CSeq"),
 			)
-			if strings.EqualFold(req.Message.Method(), "PRACK") {
+			if req.Message.RequestMethod() == sip.MethodPRACK {
 				return true, s.writeStatus(ctx, req, sipStatusCallTransactionDoesNotExist, "Call/Transaction Does Not Exist")
 			}
 			return false, nil
@@ -115,7 +115,7 @@ func (s *Endpoint) HandleRequest(ctx context.Context, req session.Request) (bool
 }
 
 func (s *Endpoint) HandleResponse(ctx context.Context, msg sip.Message) (bool, error) {
-	if !strings.EqualFold(sip.CSeqMethod(msg.Header("CSeq")), "INVITE") {
+	if msg.CSeqMethod() != sip.MethodInvite {
 		return false, nil
 	}
 	if msg.StatusCode() >= sipStatusOK && msg.StatusCode() < sipStatusMultipleChoices {

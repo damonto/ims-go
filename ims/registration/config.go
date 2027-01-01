@@ -145,14 +145,14 @@ func normalizeConfig(cfg Config) (Config, error) {
 	if cfg.AuthAlgorithm == "" {
 		cfg.AuthAlgorithm = security.AlgorithmAKAv1MD5
 	} else {
-		algorithm, ok := security.NormalizeAKAAlgorithm(cfg.AuthAlgorithm)
+		algorithm, ok := security.ParseAKAAlgorithm(cfg.AuthAlgorithm)
 		if !ok {
 			return Config{}, fmt.Errorf("normalizing registration config: unsupported AKA algorithm %q", cfg.AuthAlgorithm)
 		}
 		if algorithm == security.AlgorithmAKAv2SHA256 {
 			return Config{}, errors.New("normalizing registration config: AKAv2-SHA-256 requires TLS SIP transport")
 		}
-		cfg.AuthAlgorithm = algorithm
+		cfg.AuthAlgorithm = string(algorithm)
 	}
 	cfg.GeolocationPIDFRegister = pidf.NormalizeTypes(cfg.GeolocationPIDFRegister)
 	cfg.GeolocationCountry = strings.ToUpper(strings.TrimSpace(cfg.GeolocationCountry))

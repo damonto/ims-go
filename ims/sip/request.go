@@ -133,7 +133,7 @@ func BuildVia(transport, host string, port int, branch string) string {
 func BuildViaWithOptions(transport, host string, port int, branch string, options ViaOptions) string {
 	var params []string
 	params = append(params, "branch=z9hG4bK"+branch)
-	if strings.EqualFold(transport, "UDP") {
+	if TransportProtocol(strings.ToLower(transport)) == TransportUDP {
 		params = append(params, "rport")
 	}
 	if options.Keep {
@@ -142,13 +142,27 @@ func BuildViaWithOptions(transport, host string, port int, branch string, option
 	return fmt.Sprintf("SIP/2.0/%s %s;%s", transport, net.JoinHostPort(host, strconv.Itoa(port)), strings.Join(params, ";"))
 }
 
-func TransportToken(addr net.Addr) string {
-	switch addr.(type) {
-	case *net.TCPAddr:
-		return "TCP"
-	default:
-		return "UDP"
+// TransportProtocol names the transport used for a SIP flow.
+type TransportProtocol string
+
+const (
+	TransportTCP TransportProtocol = "tcp"
+	TransportUDP TransportProtocol = "udp"
+)
+
+// TransportForAddr identifies a TCP flow by its socket address. Other addresses use UDP.
+func TransportForAddr(addr net.Addr) TransportProtocol {
+	if _, ok := addr.(*net.TCPAddr); ok {
+		return TransportTCP
 	}
+	return TransportUDP
+}
+
+func TransportToken(addr net.Addr) string {
+	if TransportForAddr(addr) == TransportTCP {
+		return "TCP"
+	}
+	return "UDP"
 }
 
 func NewTransaction() (callID, sessionID, tag, branch string) {

@@ -300,7 +300,7 @@ func (c AMRPayloadCodec) Marshal(p AMRPayload) ([]byte, error) {
 // Append appends one AMR RTP payload to dst and returns the extended buffer.
 // It reuses dst's backing array when enough capacity is available.
 func (c AMRPayloadCodec) Append(dst []byte, p AMRPayload) ([]byte, error) {
-	mediaCodec := normalizedAMRCodec(c.Media.Codec)
+	mediaCodec := c.Media.Codec.Canonical()
 	if mediaCodec != CodecAMR && mediaCodec != CodecAMRWB {
 		return nil, fmt.Errorf("marshaling AMR payload: media codec is %s", c.Media.Codec)
 	}
@@ -325,7 +325,7 @@ func (c AMRPayloadCodec) UnmarshalInto(dst *AMRPayload, data []byte) error {
 	if dst == nil {
 		return errors.New("unmarshaling AMR payload: nil destination")
 	}
-	mediaCodec := normalizedAMRCodec(c.Media.Codec)
+	mediaCodec := c.Media.Codec.Canonical()
 	if mediaCodec != CodecAMR && mediaCodec != CodecAMRWB {
 		return fmt.Errorf("unmarshaling AMR payload: media codec is %s", c.Media.Codec)
 	}
@@ -622,20 +622,6 @@ func evsFrameBitLen(frameType int) (int, error) {
 		return 0, fmt.Errorf("frame type %d is reserved for EVS", frameType)
 	}
 	return evsFrameBits[frameType], nil
-}
-
-func normalizedAMRCodec(codec AudioCodec) AudioCodec {
-	if codec == CodecAMR || codec == CodecAMRWB {
-		return codec
-	}
-	name := strings.TrimSpace(string(codec))
-	if strings.EqualFold(name, "AMR") {
-		return CodecAMR
-	}
-	if strings.EqualFold(name, "AMR-WB") || strings.EqualFold(name, "AMRWB") {
-		return CodecAMRWB
-	}
-	return codec
 }
 
 func bytesForBits(bits int) int {

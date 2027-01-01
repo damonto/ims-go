@@ -25,7 +25,7 @@ func (s *Registrar) buildRegisterForFlowWithAuthorizationHeader(auth *security.A
 	if registerUsesProtectedPort(auth, verify) {
 		contactPort = flow.SecurityClient.PortS
 		viaPort = flow.SecurityClient.PortC
-		if sip.TransportToken(s.sess.LocalAddr()) == "UDP" {
+		if sip.TransportForAddr(s.sess.LocalAddr()) == sip.TransportUDP {
 			viaPort = flow.SecurityClient.PortS
 		}
 	}
@@ -43,7 +43,7 @@ func (s *Registrar) buildDeregister(auth *security.Authorization, verify *securi
 	if registerUsesProtectedPort(auth, verify) {
 		contactPort = flow.SecurityClient.PortS
 		viaPort = flow.SecurityClient.PortC
-		if sip.TransportToken(s.sess.LocalAddr()) == "UDP" {
+		if sip.TransportForAddr(s.sess.LocalAddr()) == sip.TransportUDP {
 			viaPort = flow.SecurityClient.PortS
 		}
 	}
@@ -125,7 +125,7 @@ func (s *Registrar) buildRegisterRequestForFlow(auth *security.Authorization, le
 	state.ContactHost = flow.ContactHost
 	state.RegisterPort = flow.RegisterPort
 	state.MessagePort = flow.MessagePort
-	msg := sip.NewRequest("REGISTER", state.RegisterURI)
+	msg := sip.MethodRegister.NewRequest(state.RegisterURI)
 	msg.Headers.Add("To", fmt.Sprintf("<%s>", state.PublicIdentity))
 	msg.Headers.Add("From", fmt.Sprintf("<%s>;tag=%s", state.PublicIdentity, tag))
 	msg.Headers.Add("Expires", strconv.FormatInt(expiresSeconds, 10))
@@ -147,7 +147,7 @@ func (s *Registrar) buildRegisterRequestForFlow(auth *security.Authorization, le
 	} else if legacyAuthorization != "" {
 		msg.Headers.Add("Authorization", legacyAuthorization)
 	}
-	msg.Headers.Add("CSeq", fmt.Sprintf("%d REGISTER", cseq))
+	msg.SetRequestCSeq(cseq)
 	transport := sip.TransportToken(s.sess.LocalAddr())
 	msg.Headers.Add("Via", sip.BuildViaWithOptions(transport, state.ContactHost, viaPort, branch, sip.ViaOptions{
 		Keep: true,
@@ -247,7 +247,8 @@ func registerIntegrityProtectedValue(algorithm string) string {
 }
 
 func registerUsesTLSAKA(algorithm string) bool {
-	return strings.EqualFold(strings.TrimSpace(algorithm), security.AlgorithmAKAv2SHA256)
+	parsed, _ := security.ParseAKAAlgorithm(algorithm)
+	return parsed == security.AlgorithmAKAv2SHA256
 }
 
 func securityServerSupportsTLS(values []string) bool {
@@ -257,7 +258,7 @@ func securityServerSupportsTLS(values []string) bool {
 			continue
 		}
 		for _, param := range params {
-			if strings.EqualFold(param.Mechanism, "tls") {
+			if param.HasMechanism(security.MechanismTLS) {
 				return true
 			}
 		}
@@ -324,7 +325,7 @@ func (s *Registrar) buildSubscribeWithDialog(subscription subscriptionDialog) si
 	if subscription.active && strings.TrimSpace(subscription.targetURI) != "" {
 		requestURI = subscription.targetURI
 	}
-	msg := sip.NewRequest("SUBSCRIBE", requestURI)
+	msg := sip.MethodSubscribe.NewRequest(requestURI)
 	msg.Headers.Add("Accept", regInfoContentType)
 	msg.Headers.Add("Expires", strconv.FormatInt(expiresSeconds(s.requestedSubscribeExpires()), 10))
 	msg.Headers.Add("Event", regEventPackage)
@@ -333,7 +334,7 @@ func (s *Registrar) buildSubscribeWithDialog(subscription subscriptionDialog) si
 	msg.Headers.Add("Call-ID", callID)
 	msg.Headers.Add("Session-ID", sessionID)
 	msg.Headers.Add("Contact", s.subscribeContactValue())
-	msg.Headers.Add("CSeq", fmt.Sprintf("%d SUBSCRIBE", cseq))
+	msg.SetRequestCSeq(cseq)
 	msg.Headers.Add("Via", sip.BuildVia(sip.TransportToken(s.sess.LocalAddr()), state.ContactHost, s.messagePort(), branch))
 	if subscription.active {
 		s.StrictDialogRequestPolicy(subscription.routeSet).Apply(&msg)
@@ -438,7 +439,7 @@ func contactURI(host string, port int) string {
 
 func (s *Registrar) localContactURI(host string, port int) string {
 	uri := contactURI(host, port)
-	if strings.EqualFold(sip.TransportToken(s.sess.LocalAddr()), "TCP") {
+	if sip.TransportForAddr(s.sess.LocalAddr()) == sip.TransportTCP {
 		return uri + ";transport=tcp"
 	}
 	return uri

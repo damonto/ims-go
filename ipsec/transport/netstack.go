@@ -110,7 +110,7 @@ type netstackSecurityPolicy struct {
 	outerRemoteIP net.IP
 	localPort     int
 	remotePort    int
-	mode          string
+	mode          ipsecbase.Mode
 	associationID string
 
 	outboundESP  esp.Codec
@@ -448,7 +448,7 @@ func (n *Netstack) registerSecurity(cfg netstackSecurityConfig) (*netstackSecuri
 	return policy, nil
 }
 
-func securityAssociationFingerprint(cfg netstackSecurityConfig, encryption, mode string) string {
+func securityAssociationFingerprint(cfg netstackSecurityConfig, encryption esp.EncryptionAlgorithm, mode ipsecbase.Mode) string {
 	data := make([]byte, 0, 128)
 	var spis [8]byte
 	binary.BigEndian.PutUint32(spis[:4], cfg.outboundSPI)

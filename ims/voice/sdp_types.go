@@ -82,13 +82,13 @@ type sdpOffer struct {
 	RemoteRTCPPort        int
 	RTCPMux               bool
 	Preconditions         bool
-	LocalQoSStatus        string
-	RemoteQoSStatus       string
+	LocalQoSStatus        qosStatus
+	RemoteQoSStatus       qosStatus
 	RemoteQoSConfirmation bool
-	QoSConfirmation       string
+	QoSConfirmation       qosStatus
 	DesiredQoS            qosDesiredStatus
 	UnknownLocalMandatory []sdpUnknownPrecondition
-	UnknownLocalStatus    map[string]string
+	UnknownLocalStatus    map[string]qosStatus
 	TimeDescriptions      []string
 	Profile               string
 	Payloads              []int
@@ -104,15 +104,15 @@ type sdpOffer struct {
 }
 
 type qosDesiredStatus struct {
-	localSend  string
-	localRecv  string
-	remoteSend string
-	remoteRecv string
+	localSend  qosStrength
+	localRecv  qosStrength
+	remoteSend qosStrength
+	remoteRecv qosStrength
 }
 
 type sdpUnknownPrecondition struct {
 	preconditionType string
-	direction        string
+	direction        qosStatus
 }
 
 type sdpMediaLine struct {
@@ -132,7 +132,7 @@ type sdpAudioLine struct {
 
 type sdpConnectionLine struct {
 	Network     string
-	AddressType string
+	AddressType sdpAddressType
 	IP          net.IP
 }
 
@@ -146,7 +146,12 @@ const (
 	maxDTMFEventCode        = 15
 	maxTelephoneEventCode   = 255
 
-	sdpNetworkIN      = "IN"
-	sdpAddressTypeIP4 = "IP4"
-	sdpAddressTypeIP6 = "IP6"
+	sdpNetworkIN = "IN"
+)
+
+type sdpAddressType string
+
+const (
+	sdpAddressTypeIP4 sdpAddressType = "IP4"
+	sdpAddressTypeIP6 sdpAddressType = "IP6"
 )

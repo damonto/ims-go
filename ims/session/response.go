@@ -65,7 +65,7 @@ func (s *Stack) writeResponse(ctx context.Context, transport Transport, peer net
 	if peer != nil {
 		transport = s.responseTransport(transport, target)
 	}
-	s.logSIPPacket(ctx, "send", resp, data, target)
+	s.logSIPPacket(ctx, packetSent, resp, data, target)
 	return s.writePacketTo(ctx, transport, data, target)
 }
 

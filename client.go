@@ -6,8 +6,6 @@ import (
 	"errors"
 	"log/slog"
 	"net"
-	"sync"
-	"sync/atomic"
 
 	usim "github.com/damonto/wwan-go/sim"
 	usimcard "github.com/damonto/wwan-go/sim/card"
@@ -43,17 +41,15 @@ type Client struct {
 	state      clientState
 	pcscfRetry *RegistrationRetryState
 
-	events           eventHub
-	sms              SMSClient
-	ussd             USSDClient
-	voice            VoiceClient
-	smsSeq           atomic.Uint64
-	smsMemoryGateway atomic.Pointer[string]
-	smsReportsMu     sync.Mutex
-	smsReports       map[byte][]smsReportLink
+	events eventHub
+	sms    SMSClient
+	ussd   USSDClient
+	voice  VoiceClient
 }
 
-// New takes ownership of reader. The SIM state is loaded by Connect(ctx), so
+// New copies the configuration data and takes ownership of reader. Registration
+// groups, retry state, access providers and callbacks are shared with the caller.
+// The SIM state is loaded by Connect(ctx), so
 // callers can cancel the first connect attempt with ctx.
 // On construction failure it closes reader before returning the error.
 // The returned Client closes the underlying reader when Close is called.
@@ -92,10 +88,9 @@ func newClient(cfg Config) *Client {
 			done:       make(chan struct{}),
 			status:     StatusIdle,
 		},
-		events:     newEventHub(),
-		smsReports: make(map[byte][]smsReportLink),
+		events: newEventHub(),
 	}
-	client.sms.client = client
+	client.sms = SMSClient{client: client, tracking: &smsTracking{reports: make(map[byte][]smsReportLink)}}
 	client.ussd.client = client
 	client.voice.client = client
 	return client

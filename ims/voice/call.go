@@ -340,8 +340,12 @@ func (c *Call) finish(state CallState, cause string) {
 }
 
 func (c *Call) finishError(state CallState, cause string) error {
+	return c.finishWhileAwaitingACK(state, cause, nil)
+}
+
+func (c *Call) finishWhileAwaitingACK(state CallState, cause string, awaiting *inviteACKWait) error {
 	c.mu.Lock()
-	if c.closed {
+	if c.closed || awaiting != nil && c.pendingACK != awaiting {
 		c.mu.Unlock()
 		return nil
 	}
@@ -349,24 +353,13 @@ func (c *Call) finishError(state CallState, cause string) error {
 	emit := c.state != state || cause != ""
 	event := c.setStateLocked(state, cause)
 	attachment := c.dialogAttachment
-	stop := c.inviteOKStop
-	ringbackStop := c.ringbackStop
-	ringingStop := c.ringingStop
-	preconditionStop := c.preconditionStop
-	mediaStop := c.mediaWatchStop
-	reliableStop := c.reliableStop
-	sessionTimerStop := c.sessionTimerStop
-	provisionalReady := c.provisionalReady
-	cancelledInviteStop := c.cancelledInviteStop
+	c.stopInviteACKLocked()
+	c.stopMediaWatchLocked()
+	stops := [...]chan struct{}{c.ringbackStop, c.ringingStop, c.preconditionStop, c.reliableStop, c.sessionTimerStop, c.provisionalReady, c.cancelledInviteStop, c.callDone}
 	inviteCancel := c.inviteCancel
-	callDone := c.callDone
-	c.inviteOKStop = nil
-	c.inviteOKCSeq = 0
 	c.ringbackStop = nil
 	c.ringingStop = nil
 	c.preconditionStop = nil
-	c.mediaActivity = nil
-	c.mediaWatchStop = nil
 	c.reliableStop = nil
 	c.sessionTimerStop = nil
 	c.provisionalReady = nil
@@ -374,36 +367,11 @@ func (c *Call) finishError(state CallState, cause string) error {
 	c.inviteCancel = nil
 	c.dialogAttachment = nil
 	c.mu.Unlock()
-	if callDone != nil {
-		close(callDone)
-	}
 
-	if stop != nil {
-		close(stop)
-	}
-	if ringbackStop != nil {
-		close(ringbackStop)
-	}
-	if ringingStop != nil {
-		close(ringingStop)
-	}
-	if preconditionStop != nil {
-		close(preconditionStop)
-	}
-	if mediaStop != nil {
-		close(mediaStop)
-	}
-	if reliableStop != nil {
-		close(reliableStop)
-	}
-	if sessionTimerStop != nil {
-		close(sessionTimerStop)
-	}
-	if provisionalReady != nil {
-		close(provisionalReady)
-	}
-	if cancelledInviteStop != nil {
-		close(cancelledInviteStop)
+	for _, stop := range stops {
+		if stop != nil {
+			close(stop)
+		}
 	}
 	if inviteCancel != nil {
 		inviteCancel()
@@ -432,19 +400,32 @@ func resetTimer(timer *time.Timer, timeout time.Duration) {
 	timer.Reset(timeout)
 }
 
-func (c *Call) startInviteOKRetransmit(req session.Request, resp sip.Message) {
-	c.mu.Lock()
-	// A fast ACK can arrive during the initial 200 write.
-	initial := c.direction == CallDirectionIncoming && sip.CSeqNumber(req.Message.Header("CSeq")) == c.inviteSeq
-	if c.inviteOKStop != nil || c.closed || initial && c.state != CallStateAnswering {
-		c.mu.Unlock()
+type inviteACKWait struct {
+	cseq     int64
+	response sip.Message
+	stop     chan struct{}
+}
+
+func (c *Call) awaitInviteACKLocked(req session.Request, response sip.Message) *inviteACKWait {
+	if c.closed || c.pendingACK != nil {
+		return nil
+	}
+	wait := &inviteACKWait{cseq: sip.CSeqNumber(req.Message.Header("CSeq")), response: response, stop: make(chan struct{})}
+	c.pendingACK = wait
+	return wait
+}
+
+func (c *Call) stopInviteACKLocked() {
+	if c.pendingACK != nil {
+		close(c.pendingACK.stop)
+		c.pendingACK = nil
+	}
+}
+
+func (c *Call) startInviteOKRetransmit(req session.Request, wait *inviteACKWait) {
+	if wait == nil {
 		return
 	}
-	stop := make(chan struct{})
-	c.inviteOKStop = stop
-	c.inviteOKCSeq = sip.CSeqNumber(req.Message.Header("CSeq"))
-	c.mu.Unlock()
-
 	c.endpoint.startBackgroundTask(func(done <-chan struct{}) {
 		timers := c.endpoint.timers
 		interval := timers.T1
@@ -457,14 +438,21 @@ func (c *Call) startInviteOKRetransmit(req session.Request, resp sip.Message) {
 			select {
 			case <-done:
 				return
-			case <-stop:
+			case <-wait.stop:
 				return
 			case <-deadline.C:
-				c.finish(CallStateEnded, "ack timeout")
+				if err := c.finishWhileAwaitingACK(CallStateEnded, "ack timeout", wait); err != nil {
+					c.endpoint.logger.Warn("closing call resources failed", "call_id", c.ID(), "err", err)
+				}
 				return
 			case <-timer.C:
+				select {
+				case <-wait.stop:
+					return
+				default:
+				}
 				ctx, cancel := contextWithDoneTimeout(done, min(inviteOKWriteTimeout, interval))
-				if err := c.endpoint.sess.WriteResponse(ctx, req, resp); err != nil {
+				if err := c.endpoint.sess.WriteResponse(ctx, req, wait.response); err != nil {
 					c.endpoint.emitError(fmt.Errorf("retransmitting call 200 OK: %w", err))
 				}
 				cancel()
@@ -475,20 +463,9 @@ func (c *Call) startInviteOKRetransmit(req session.Request, resp sip.Message) {
 	})
 }
 
-func (c *Call) stopInviteOKRetransmit() {
-	c.mu.Lock()
-	stop := c.inviteOKStop
-	c.inviteOKStop = nil
-	c.inviteOKCSeq = 0
-	c.mu.Unlock()
-	if stop != nil {
-		close(stop)
-	}
-}
-
 func (c *Call) startReliableProvisionalRetransmit(req session.Request, resp sip.Message, rseq int64) {
 	c.mu.Lock()
-	if c.reliableStop != nil || c.closed || c.pendingReliable.rseq != rseq {
+	if c.reliableStop != nil || c.closed || c.pendingReliable.rack.rseq != rseq {
 		c.mu.Unlock()
 		return
 	}

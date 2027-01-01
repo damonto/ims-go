@@ -146,13 +146,13 @@ type Registrar struct {
 	authIK              []byte
 	authNonce           string
 	authRealm           string
-	authAlgorithm       string
+	authAlgorithm       security.AKAAlgorithm
 	authQOP             string
 	authOpaque          string
 	authHeader          string
 	authNonceCount      uint32
 	authDigestNonce     string
-	authDigestAlgorithm string
+	authDigestAlgorithm security.AKAAlgorithm
 	authDigestPassword  string
 	callID              string
 	sessionID           string
@@ -161,25 +161,11 @@ type Registrar struct {
 	lastRegisterCallID  string
 	lastRegisterCSeq    int64
 	requestedExpires    time.Duration
-	registerRefreshAt   time.Time
-	bindingExpiresAt    time.Time
-	bindingExpiryCancel chan struct{}
-
-	subscribeExpires     time.Duration
-	subscribeMinExpires  time.Duration
-	subscribeRetryAt     time.Time
-	subscribeUnsupported bool
-	subscribeStarted     bool
-	subscription         subscriptionDialog
-	pendingSubscription  *pendingSubscription
-	regInfoVersion       int
-	regInfoVersionSet    bool
-	regInfoRegistrations map[string]regInfoRegistrationEntry
+	binding             bindingLifetime
+	regEvent            regEventSubscription
 
 	registrationEvents          chan error
 	registerRefreshChanged      chan struct{}
-	subscribeRefreshChanged     chan struct{}
-	subscribeRefreshRequests    chan struct{}
 	registrationMaintenanceStop chan struct{}
 	registrationReplacementDone chan struct{}
 	done                        chan struct{}
@@ -250,16 +236,18 @@ func New(cfg Config, sess *session.Stack, card Card) (*Registrar, error) {
 			UseTelURIForPIDFXML: cfg.UseTelURIForPIDFXML,
 			registrationID:      cfg.RegistrationID,
 		},
-		flow:                        newFlow(host, port, ipsecAlgorithmsFromConfig(cfg)),
-		callID:                      callID,
-		sessionID:                   sessionID,
-		tag:                         tag,
+		flow:      newFlow(host, port, ipsecAlgorithmsFromConfig(cfg)),
+		callID:    callID,
+		sessionID: sessionID,
+		tag:       tag,
+		regEvent: regEventSubscription{
+			registrations:   make(map[string]regInfoRegistrationEntry),
+			refreshChanged:  make(chan struct{}, 1),
+			refreshRequests: make(chan struct{}, 1),
+		},
 		requestedExpires:            cfg.RegisterExpires,
-		regInfoRegistrations:        make(map[string]regInfoRegistrationEntry),
 		registrationEvents:          make(chan error, 1),
 		registerRefreshChanged:      make(chan struct{}, 1),
-		subscribeRefreshChanged:     make(chan struct{}, 1),
-		subscribeRefreshRequests:    make(chan struct{}, 1),
 		registrationMaintenanceStop: make(chan struct{}),
 		registrationReplacementDone: make(chan struct{}),
 		maintenanceCancels:          make(map[uint64]context.CancelCauseFunc),

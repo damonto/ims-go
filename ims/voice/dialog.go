@@ -12,21 +12,20 @@ import (
 )
 
 func (c *Call) handleRequest(ctx context.Context, req session.Request) error {
-	method := strings.ToUpper(req.Message.Method())
-	if method != "ACK" && method != "CANCEL" {
+	method := req.Message.RequestMethod()
+	if method != sip.MethodACK && method != sip.MethodCancel {
 		if status, reason := c.recordRemoteCSeq(req.Message); status != 0 {
 			return c.endpoint.writeStatus(ctx, req, status, reason)
 		}
 	}
 	switch method {
-	case "ACK":
-		if !c.ackMatchesInvite(req.Message) {
+	case sip.MethodACK:
+		if !c.acknowledgeInvite(req.Message) {
 			c.endpoint.logger.Debug("ignoring ACK with mismatched CSeq", "call_id", c.id, "cseq", req.Message.Header("CSeq"), "invite_cseq", c.inviteSeq)
 			return nil
 		}
-		c.stopInviteOKRetransmit()
 		return c.handleACK(ctx, req)
-	case "BYE":
+	case sip.MethodBYE:
 		if c.shouldRejectOutgoingEarlyBYE() {
 			return c.endpoint.writeStatus(ctx, req, sipStatusCallTransactionDoesNotExist, "Call/Transaction Does Not Exist")
 		}
@@ -35,16 +34,16 @@ func (c *Call) handleRequest(ctx context.Context, req session.Request) error {
 		}
 		c.finish(CallStateEnded, "remote bye")
 		return nil
-	case "CANCEL":
+	case sip.MethodCancel:
 		c.finish(CallStateEnded, "remote cancel")
 		return nil
-	case "INVITE":
+	case sip.MethodInvite:
 		return c.handleReINVITE(ctx, req)
-	case "INFO":
+	case sip.MethodInfo:
 		return c.handleINFO(ctx, req)
-	case "PRACK":
+	case sip.MethodPRACK:
 		return c.handlePRACK(ctx, req)
-	case "UPDATE":
+	case sip.MethodUpdate:
 		return c.handleSessionRefresh(ctx, req)
 	default:
 		return nil
@@ -67,30 +66,35 @@ func (c *Call) shouldRejectOutgoingEarlyBYE() bool {
 	}
 }
 
-func (c *Call) ackMatchesInvite(msg sip.Message) bool {
-	if !strings.EqualFold(sip.CSeqMethod(msg.Header("CSeq")), "ACK") {
+func (c *Call) acknowledgeInvite(msg sip.Message) bool {
+	seq, err := sip.ParseCSeq(msg.Header("CSeq"))
+	if err != nil || seq.Method.Canonical() != sip.MethodACK {
 		return false
 	}
-	cseq := sip.CSeqNumber(msg.Header("CSeq"))
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.inviteOKStop != nil && c.inviteOKCSeq > 0 {
-		return cseq == c.inviteOKCSeq
+	expected := c.inviteSeq
+	if c.pendingACK != nil {
+		expected = c.pendingACK.cseq
 	}
-	return cseq == c.inviteSeq
+	if int64(seq.Number) != expected {
+		return false
+	}
+	c.stopInviteACKLocked()
+	return true
 }
 
 func (c *Call) recordRemoteCSeq(msg sip.Message) (int, string) {
-	cseq := sip.CSeqNumber(msg.Header("CSeq"))
-	if cseq <= 0 {
+	seq, err := sip.ParseCSeq(msg.Header("CSeq"))
+	if err != nil {
 		return sipStatusBadRequest, "Bad Request"
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.remoteCSeq != 0 && cseq <= c.remoteCSeq {
+	if int64(seq.Number) < c.minRemoteCSeq {
 		return sipStatusServerInternalError, "Server Internal Error"
 	}
-	c.remoteCSeq = cseq
+	c.minRemoteCSeq = int64(seq.Number) + 1
 	return 0, ""
 }
 
@@ -216,7 +220,8 @@ func (c *Call) writeInviteOK(ctx context.Context, body []byte) error {
 		return errors.New("answering call: call or bearer is no longer available")
 	}
 	c.state = CallStateAnswering
-	c.inviteOK = resp
+	c.initialInviteOK = resp
+	wait := c.awaitInviteACKLocked(req, resp)
 	if len(body) != 0 {
 		c.localSDP = append([]byte(nil), body...)
 	}
@@ -235,7 +240,7 @@ func (c *Call) writeInviteOK(ctx context.Context, body []byte) error {
 	c.mu.Unlock()
 	if answering {
 		c.endpoint.emit(event)
-		c.startInviteOKRetransmit(req, resp)
+		c.startInviteOKRetransmit(req, wait)
 	}
 	return nil
 }

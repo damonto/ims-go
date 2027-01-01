@@ -20,45 +20,65 @@ var (
 )
 
 const (
-	regInfoNamespace                   = "urn:ietf:params:xml:ns:reginfo"
-	regInfoContentType                 = "application/reginfo+xml"
-	regEventPackage                    = "reg"
-	regInfoStateFull                   = "full"
-	regInfoStatePartial                = "partial"
-	regInfoRegistrationStateInit       = "init"
-	regInfoRegistrationStateActive     = "active"
-	regInfoRegistrationStateTerminated = "terminated"
-	regInfoContactStateActive          = "active"
-	regInfoContactStateTerminated      = "terminated"
-	regInfoContactEventRegistered      = "registered"
-	regInfoContactEventCreated         = "created"
-	regInfoContactEventRefreshed       = "refreshed"
-	regInfoContactEventShortened       = "shortened"
-	regInfoContactEventExpired         = "expired"
-	regInfoContactEventDeactivated     = "deactivated"
-	regInfoContactEventProbation       = "probation"
-	regInfoContactEventUnregistered    = "unregistered"
-	regInfoContactEventRejected        = "rejected"
+	regInfoNamespace   = "urn:ietf:params:xml:ns:reginfo"
+	regInfoContentType = "application/reginfo+xml"
+	regEventPackage    = "reg"
+)
+
+type regInfoDocumentState string
+
+const (
+	regInfoStateFull    regInfoDocumentState = "full"
+	regInfoStatePartial regInfoDocumentState = "partial"
+)
+
+type regInfoRegistrationState string
+
+const (
+	regInfoRegistrationStateInit       regInfoRegistrationState = "init"
+	regInfoRegistrationStateActive     regInfoRegistrationState = "active"
+	regInfoRegistrationStateTerminated regInfoRegistrationState = "terminated"
+)
+
+type regInfoContactState string
+
+const (
+	regInfoContactStateActive     regInfoContactState = "active"
+	regInfoContactStateTerminated regInfoContactState = "terminated"
+)
+
+type regInfoContactEvent string
+
+const (
+	regInfoContactEventRegistered   regInfoContactEvent = "registered"
+	regInfoContactEventCreated      regInfoContactEvent = "created"
+	regInfoContactEventRefreshed    regInfoContactEvent = "refreshed"
+	regInfoContactEventShortened    regInfoContactEvent = "shortened"
+	regInfoContactEventExpired      regInfoContactEvent = "expired"
+	regInfoContactEventDeactivated  regInfoContactEvent = "deactivated"
+	regInfoContactEventProbation    regInfoContactEvent = "probation"
+	regInfoContactEventUnregistered regInfoContactEvent = "unregistered"
+	regInfoContactEventRejected     regInfoContactEvent = "rejected"
 )
 
 type regInfo struct {
 	XMLName      xml.Name              `xml:"urn:ietf:params:xml:ns:reginfo reginfo"`
 	Version      string                `xml:"version,attr"`
-	State        string                `xml:"state,attr"`
+	State        regInfoDocumentState  `xml:"state,attr"`
 	Registration []regInfoRegistration `xml:"urn:ietf:params:xml:ns:reginfo registration"`
 }
 
 type regInfoRegistration struct {
-	ID      string           `xml:"id,attr"`
-	AOR     string           `xml:"aor,attr"`
-	State   string           `xml:"state,attr"`
-	Contact []regInfoContact `xml:"urn:ietf:params:xml:ns:reginfo contact"`
+	ID      string                   `xml:"id,attr"`
+	AOR     string                   `xml:"aor,attr"`
+	State   regInfoRegistrationState `xml:"state,attr"`
+	Contact []regInfoContact         `xml:"urn:ietf:params:xml:ns:reginfo contact"`
 }
 
 type regInfoContact struct {
 	ID                 string                `xml:"id,attr"`
-	State              string                `xml:"state,attr"`
-	Event              string                `xml:"event,attr"`
+	State              regInfoContactState   `xml:"state,attr"`
+	Event              regInfoContactEvent   `xml:"event,attr"`
 	DurationRegistered string                `xml:"duration-registered,attr"`
 	ExpiresAttr        string                `xml:"expires,attr"`
 	RetryAfter         string                `xml:"retry-after,attr"`
@@ -98,13 +118,6 @@ func (i regInfo) MarshalText() ([]byte, error) {
 }
 
 func (i regInfo) AppendText(dst []byte) ([]byte, error) {
-	if _, ok := i.version(); !ok {
-		return nil, fmtRegInfoError("version must be a 32-bit non-negative integer")
-	}
-	state := strings.TrimSpace(i.State)
-	if state != regInfoStateFull && state != regInfoStatePartial {
-		return nil, fmtRegInfoError("state must be full or partial")
-	}
 	if err := i.validate(); err != nil {
 		return nil, err
 	}
@@ -153,13 +166,6 @@ func (i *regInfo) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 		return err
 	}
 	parsed := regInfo(info)
-	if _, ok := parsed.version(); !ok {
-		return fmtRegInfoError("version must be a 32-bit non-negative integer")
-	}
-	state := strings.TrimSpace(parsed.State)
-	if state != regInfoStateFull && state != regInfoStatePartial {
-		return fmtRegInfoError("state must be full or partial")
-	}
 	if err := parsed.validate(); err != nil {
 		return err
 	}
@@ -167,7 +173,17 @@ func (i *regInfo) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 	return nil
 }
 
+func trimRegInfoToken[T ~string](token T) T {
+	return T(strings.TrimSpace(string(token)))
+}
+
 func (i regInfo) validate() error {
+	if _, ok := i.version(); !ok {
+		return fmtRegInfoError("version must be a 32-bit non-negative integer")
+	}
+	if state := trimRegInfoToken(i.State); state != regInfoStateFull && state != regInfoStatePartial {
+		return fmtRegInfoError("state must be full or partial")
+	}
 	seenRegistrations := make(map[string]struct{}, len(i.Registration))
 	seenContacts := make(map[string]string)
 	for _, reg := range i.Registration {
@@ -182,7 +198,7 @@ func (i regInfo) validate() error {
 		if strings.TrimSpace(reg.AOR) == "" {
 			return fmtRegInfoError("registration aor is required")
 		}
-		if !validRegInfoRegistrationState(reg.State) {
+		if !reg.State.valid() {
 			return fmtRegInfoError("registration state must be init, active or terminated")
 		}
 		if err := validateRegInfoContacts(reg.Contact, seenContacts); err != nil {
@@ -211,10 +227,10 @@ func validateRegInfoContacts(contacts []regInfoContact, seenContacts map[string]
 			return fmtRegInfoError("contact id must identify the same contact URI")
 		}
 		seenContacts[id] = uri
-		if !validRegInfoContactState(contact.State) {
+		if !contact.State.valid() {
 			return fmtRegInfoError("contact state must be active or terminated")
 		}
-		if !validRegInfoContactEvent(contact.Event) {
+		if !contact.Event.valid() {
 			return fmtRegInfoError("contact event is invalid")
 		}
 		if !validRegInfoUnsignedAttribute(contact.DurationRegistered) {
@@ -229,10 +245,10 @@ func validateRegInfoContacts(contacts []regInfoContact, seenContacts map[string]
 		if !validRegInfoUnsignedAttribute(contact.CSeq) {
 			return fmtRegInfoError("cseq must be an unsigned integer")
 		}
-		if strings.EqualFold(strings.TrimSpace(contact.Event), regInfoContactEventShortened) && strings.TrimSpace(contact.ExpiresAttr) == "" {
+		if trimRegInfoToken(contact.Event) == regInfoContactEventShortened && strings.TrimSpace(contact.ExpiresAttr) == "" {
 			return fmtRegInfoError("shortened contact requires expires")
 		}
-		if strings.EqualFold(strings.TrimSpace(contact.Event), regInfoContactEventProbation) && strings.TrimSpace(contact.RetryAfter) == "" {
+		if trimRegInfoToken(contact.Event) == regInfoContactEventProbation && strings.TrimSpace(contact.RetryAfter) == "" {
 			return fmtRegInfoError("probation contact requires retry-after")
 		}
 		for _, unknown := range contact.Unknown {
@@ -253,8 +269,8 @@ func validRegInfoUnsignedAttribute(value string) bool {
 	return err == nil
 }
 
-func validRegInfoRegistrationState(value string) bool {
-	switch strings.TrimSpace(value) {
+func (value regInfoRegistrationState) valid() bool {
+	switch trimRegInfoToken(value) {
 	case regInfoRegistrationStateInit, regInfoRegistrationStateActive, regInfoRegistrationStateTerminated:
 		return true
 	default:
@@ -262,8 +278,8 @@ func validRegInfoRegistrationState(value string) bool {
 	}
 }
 
-func validRegInfoContactState(value string) bool {
-	switch strings.TrimSpace(value) {
+func (value regInfoContactState) valid() bool {
+	switch trimRegInfoToken(value) {
 	case regInfoContactStateActive, regInfoContactStateTerminated:
 		return true
 	default:
@@ -271,8 +287,8 @@ func validRegInfoContactState(value string) bool {
 	}
 }
 
-func validRegInfoContactEvent(value string) bool {
-	switch strings.TrimSpace(value) {
+func (value regInfoContactEvent) valid() bool {
+	switch trimRegInfoToken(value) {
 	case regInfoContactEventRegistered,
 		regInfoContactEventCreated,
 		regInfoContactEventRefreshed,
@@ -294,14 +310,6 @@ func (i regInfo) version() (int, bool) {
 		return 0, false
 	}
 	return int(version), true
-}
-
-func (c regInfoContact) active() bool {
-	return strings.EqualFold(strings.TrimSpace(c.State), regInfoContactStateActive)
-}
-
-func (c regInfoContact) terminated() bool {
-	return strings.EqualFold(strings.TrimSpace(c.State), regInfoContactStateTerminated)
 }
 
 var errInvalidRegInfo = errors.New("registration event body is invalid")

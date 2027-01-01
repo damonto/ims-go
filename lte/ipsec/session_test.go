@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	ipsecbase "github.com/damonto/ims-go/ipsec"
 	"github.com/damonto/ims-go/ipsec/packet"
 	"github.com/damonto/ims-go/ipsec/transport"
 )
@@ -260,7 +261,7 @@ func TestSessionInboundPacketFiltersPeer(t *testing.T) {
 	}
 	tests := []struct {
 		name    string
-		mode    string
+		mode    ipsecbase.Mode
 		peer    net.Addr
 		local   net.Addr
 		wantErr bool

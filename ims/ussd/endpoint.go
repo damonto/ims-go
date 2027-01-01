@@ -130,19 +130,19 @@ func (s *Endpoint) Close() error {
 }
 
 func (s *Endpoint) HandleRequest(ctx context.Context, req session.Request) (bool, error) {
-	switch strings.ToUpper(req.Message.Method()) {
-	case "INVITE":
+	switch req.Message.RequestMethod() {
+	case sip.MethodInvite:
 		if !looksLikeInvite(req.Message) {
 			return false, nil
 		}
 		return true, s.handleIncomingInvite(ctx, req)
-	case "ACK":
+	case sip.MethodACK:
 		session := s.lookupSessionForMessage(req.Message)
 		if session == nil {
 			return false, nil
 		}
 		return true, session.handleRequest(ctx, req)
-	case "CANCEL":
+	case sip.MethodCancel:
 		session := s.lookupIncomingInviteSession(req.Message)
 		if session == nil {
 			return false, nil
@@ -151,7 +151,7 @@ func (s *Endpoint) HandleRequest(ctx context.Context, req session.Request) (bool
 			session.finish(false)
 		}
 		return true, nil
-	case "INFO", "BYE":
+	case sip.MethodInfo, sip.MethodBYE:
 		session := s.lookupSessionForMessage(req.Message)
 		if session != nil {
 			return true, session.handleRequest(ctx, req)
@@ -173,7 +173,7 @@ func (s *Endpoint) HandleError(err error) {
 }
 
 func (s *Endpoint) HandleResponse(ctx context.Context, msg sip.Message) (bool, error) {
-	if msg.StatusCode() < 200 || msg.StatusCode() >= 300 || !strings.EqualFold(sip.CSeqMethod(msg.Header("CSeq")), "INVITE") {
+	if msg.StatusCode() < 200 || msg.StatusCode() >= 300 || msg.CSeqMethod() != sip.MethodInvite {
 		return false, nil
 	}
 	session := s.lookupSessionByCallID(strings.TrimSpace(msg.Header("Call-ID")))
@@ -432,13 +432,13 @@ func (s *Endpoint) buildInviteBody(code, language string) (string, []byte, error
 func (s *Endpoint) buildInvite(start startRequest, boundary string, body []byte) sip.Message {
 	state := s.reg.State()
 	senderIdentity := preferredIdentity(state)
-	msg := sip.NewRequest("INVITE", start.target)
+	msg := sip.MethodInvite.NewRequest(start.target)
 	msg.Headers.Add("Via", sip.BuildVia(sip.TransportToken(s.sess.LocalAddr()), state.ContactHost, state.MessagePort, start.branch))
 	msg.Headers.Add("From", fmt.Sprintf("<%s>;tag=%s", senderIdentity, start.localTag))
 	msg.Headers.Add("To", fmt.Sprintf("<%s>", start.target))
 	msg.Headers.Add("Call-ID", start.callID)
 	msg.Headers.Add("Session-ID", start.sessionID)
-	msg.Headers.Add("CSeq", fmt.Sprintf("%d INVITE", start.inviteSeq))
+	msg.SetRequestCSeq(start.inviteSeq)
 	msg.Headers.Add("Accept-Contact", "*;"+icsiRefFeatureTag)
 	msg.Headers.Add("P-Preferred-Identity", fmt.Sprintf("<%s>", senderIdentity))
 	msg.Headers.Add("Contact", requestContactValue(state, s.cfg.NetworkInitiatedSupported))
@@ -615,7 +615,7 @@ func decodeInvitePayload(msg sip.Message) (Message, payloadPresence, []byte, err
 }
 
 func looksLikeInvite(msg sip.Message) bool {
-	if !strings.EqualFold(msg.Method(), "INVITE") {
+	if msg.RequestMethod() != sip.MethodInvite {
 		return false
 	}
 	return msg.HeaderHasToken("Recv-Info", infoPackage) || acceptsMedia(strings.Join(msg.HeadersByName("Accept"), ","))

@@ -17,17 +17,9 @@ func selectOfferCodecs(configured []AudioCodecConfig, offer MediaOffer) []AudioC
 	}
 	wantedCodecs := make(map[AudioCodec]struct{}, len(offer.Codecs))
 	for _, name := range offer.Codecs {
-		switch strings.ToUpper(strings.TrimSpace(string(name))) {
-		case "AMR":
-			wantedCodecs[CodecAMR] = struct{}{}
-		case "AMR-WB", "AMRWB":
-			wantedCodecs[CodecAMRWB] = struct{}{}
-		case "EVS":
-			wantedCodecs[CodecEVS] = struct{}{}
-		case "PCMU":
-			wantedCodecs[CodecPCMU] = struct{}{}
-		case "TELEPHONE-EVENT":
-			wantedCodecs[CodecTelephoneEvent] = struct{}{}
+		switch codec := name.Canonical(); codec {
+		case CodecAMR, CodecAMRWB, CodecEVS, CodecPCMU, CodecTelephoneEvent:
+			wantedCodecs[codec] = struct{}{}
 		}
 	}
 	wantedPayloads := make(map[int]struct{}, len(offer.PayloadTypes))
@@ -777,19 +769,7 @@ func parseRTPMap(line string) (int, AudioCodecConfig, error) {
 			return 0, AudioCodecConfig{}, fmt.Errorf("parsing voice SDP: invalid rtpmap channels %q", parts[2])
 		}
 	}
-	codec := AudioCodec(strings.TrimSpace(parts[0]))
-	switch strings.ToUpper(string(codec)) {
-	case "AMR":
-		codec = CodecAMR
-	case "AMR-WB", "AMRWB":
-		codec = CodecAMRWB
-	case "EVS":
-		codec = CodecEVS
-	case "PCMU":
-		codec = CodecPCMU
-	case "TELEPHONE-EVENT":
-		codec = CodecTelephoneEvent
-	}
+	codec := AudioCodec(parts[0]).Canonical()
 	config := AudioCodecConfig{Name: codec, PayloadTypes: []int{payloadType}, ClockRate: clock, Channels: channels}
 	if codec == CodecTelephoneEvent {
 		config.DTMFEventMask = dtmfAllEventsMask
@@ -951,15 +931,15 @@ func firstSpeechCodec(codecs []AudioCodecConfig) AudioCodecConfig {
 }
 
 func cloneCodecConfigs(codecs []AudioCodecConfig) []AudioCodecConfig {
-	cloned := make([]AudioCodecConfig, 0, len(codecs))
-	for _, codec := range codecs {
-		cloned = append(cloned, cloneCodecConfig(codec))
+	cloned := slices.Clone(codecs)
+	for index, codec := range cloned {
+		cloned[index] = cloneCodecConfig(codec)
 	}
 	return cloned
 }
 
 func cloneCodecConfig(codec AudioCodecConfig) AudioCodecConfig {
-	codec.PayloadTypes = append([]int(nil), codec.PayloadTypes...)
+	codec.PayloadTypes = slices.Clone(codec.PayloadTypes)
 	if codec.ChAwRecv != nil {
 		value := *codec.ChAwRecv
 		codec.ChAwRecv = &value

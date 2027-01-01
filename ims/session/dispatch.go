@@ -15,7 +15,7 @@ import (
 func (s *Stack) handleInboundRequest(ctx context.Context, req Request) error {
 	if err := validateInboundRequest(req.Message); err != nil {
 		s.logger.Debug("dropping malformed SIP request", "start_line", req.Message.StartLine, "err", err)
-		if !canRespondToRequest(req.Message) || strings.EqualFold(req.Message.Method(), "ACK") {
+		if !canRespondToRequest(req.Message) || req.Message.RequestMethod() == sip.MethodACK {
 			return nil
 		}
 		return s.WriteStatus(ctx, req, sipStatusBadRequest, "Bad Request")
@@ -35,8 +35,8 @@ func (s *Stack) handleInboundRequest(ctx context.Context, req Request) error {
 }
 
 func unsupportedRequireOptions(msg sip.Message) []string {
-	method := strings.ToUpper(strings.TrimSpace(msg.Method()))
-	if method == "ACK" || method == "CANCEL" {
+	method := msg.RequestMethod()
+	if method == sip.MethodACK || method == sip.MethodCancel {
 		return nil
 	}
 	supported := sip.SplitHeaderList(sip.DefaultClientSupported)
@@ -84,7 +84,7 @@ func (s *Stack) dispatchInbound(ctx context.Context, inbound inboundMessage) err
 	}
 	if inbound.parseErr != nil {
 		s.logger.Debug("dropping malformed SIP datagram", "start_line", inbound.msg.StartLine, "err", inbound.parseErr)
-		if inbound.msg.IsRequest() && canRespondToRequest(inbound.msg) && !strings.EqualFold(inbound.msg.Method(), "ACK") {
+		if inbound.msg.IsRequest() && canRespondToRequest(inbound.msg) && inbound.msg.RequestMethod() != sip.MethodACK {
 			return s.WriteStatus(ctx, Request{Message: inbound.msg, Transport: inbound.transport, PeerAddr: inbound.peer}, sipStatusBadRequest, "Bad Request")
 		}
 		return nil
@@ -146,17 +146,17 @@ func (s *Stack) handleRequest(ctx context.Context, req Request) error {
 	if handled {
 		return nil
 	}
-	if strings.EqualFold(req.Message.Method(), "OPTIONS") {
+	if req.Message.RequestMethod() == sip.MethodOptions {
 		resp := sip.NewResponse(sipStatusOK, "OK")
 		resp.Headers = sip.ResponseHeaders(req.Message, sipStatusOK)
 		resp.Headers.Add("Allow", sip.DefaultClientAllow)
 		resp.Headers.Add("Supported", sip.DefaultClientSupported)
 		return s.WriteResponse(ctx, req, resp)
 	}
-	if req.Message.Method() == "ACK" {
+	if req.Message.RequestMethod() == sip.MethodACK {
 		return nil
 	}
-	if strings.EqualFold(req.Message.Method(), "BYE") {
+	if req.Message.RequestMethod() == sip.MethodBYE {
 		return s.WriteStatus(ctx, req, sipStatusCallTransactionDoesNotExist, "Call/Transaction Does Not Exist")
 	}
 	resp := sip.NewResponse(sipStatusMethodNotAllowed, "Method Not Allowed")

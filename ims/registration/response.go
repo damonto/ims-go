@@ -12,6 +12,7 @@ import (
 	"github.com/damonto/ims-go/ims/security"
 	"github.com/damonto/ims-go/ims/session"
 	"github.com/damonto/ims-go/ims/sip"
+	"github.com/damonto/ims-go/ipsec"
 )
 
 type refreshRegisterState struct {
@@ -180,7 +181,7 @@ func (s *Registrar) buildRefreshRegister(ctx context.Context, flow Flow) (sip.Me
 }
 
 func (s *Registrar) handleRefreshRegistration(ctx context.Context, resp sip.Message, state *refreshRegisterState, auth *security.Authorization) (bool, error) {
-	if incompatibleNetworkAddressResponse(resp) && state.flow.SecurityVerify != nil && strings.EqualFold(state.flow.SecurityVerify.Mod, "UDP-enc-tun") {
+	if incompatibleNetworkAddressResponse(resp) && state.flow.SecurityVerify != nil && ipsec.ModeMatches(state.flow.SecurityVerify.Mod, ipsec.ModeUDPEncTunnel) {
 		if state.natPortAdjusted {
 			return false, errors.New("repeated incompatible network address response")
 		}
@@ -245,7 +246,7 @@ func initialRegistrationRetryResponse(resp sip.Message) bool {
 }
 
 func registrationTimeoutRequiresInitial(err error) bool {
-	return session.TransactionTimerExpired(err, "F") || session.TransportFailed(err)
+	return session.TimerF.Expired(err) || session.TransportFailed(err)
 }
 
 func initialRegistrationRequiredError(resp sip.Message) error {

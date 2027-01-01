@@ -223,3 +223,10 @@ func (r Result) Clone() Result {
 	}
 	return r
 }
+
+type entitlementService string
+
+const (
+	serviceVoWiFi entitlementService = "vowifi"
+	serviceVoLTE  entitlementService = "volte"
+)

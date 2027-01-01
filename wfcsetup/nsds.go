@@ -257,12 +257,16 @@ type nsdsClient struct {
 	logger          *slog.Logger
 }
 
+type nsdsMethod string
+
 const (
-	nsdsMethod3GPPAuthentication     = "3gppAuthentication"
-	nsdsMethodServiceEntitlement     = "serviceEntitlementStatus"
-	nsdsMethodGetMSISDN              = "getMSISDN"
-	nsdsMethodManageLocationAndTC    = "manageLocationAndTC"
-	nsdsServiceVowifi                = "vowifi"
+	nsdsMethod3GPPAuthentication  nsdsMethod = "3gppAuthentication"
+	nsdsMethodServiceEntitlement  nsdsMethod = "serviceEntitlementStatus"
+	nsdsMethodGetMSISDN           nsdsMethod = "getMSISDN"
+	nsdsMethodManageLocationAndTC nsdsMethod = "manageLocationAndTC"
+)
+
+const (
 	nsdsResponseSuccessful           = 1000
 	nsdsResponseAKAChallenge         = 1003
 	nsdsResponseInvalidRequest       = 1004
@@ -342,22 +346,22 @@ const (
 )
 
 type nsdsRequest struct {
-	MessageID          int      `json:"message-id"`
-	Method             string   `json:"method"`
-	DeviceID           string   `json:"device-id"`
-	DeviceType         *int     `json:"device-type,omitempty"`
-	OSType             *int     `json:"os-type,omitempty"`
-	DeviceName         string   `json:"device-name,omitempty"`
-	IMSIEAP            string   `json:"imsi-eap,omitempty"`
-	AKAChallengeRsp    string   `json:"aka-challenge-rsp,omitempty"`
-	AKAToken           string   `json:"aka-token,omitempty"`
-	ServiceList        []string `json:"service-list,omitempty"`
-	ServiceFingerprint string   `json:"service-fingerprint,omitempty"`
+	MessageID          int                  `json:"message-id"`
+	Method             nsdsMethod           `json:"method"`
+	DeviceID           string               `json:"device-id"`
+	DeviceType         *int                 `json:"device-type,omitempty"`
+	OSType             *int                 `json:"os-type,omitempty"`
+	DeviceName         string               `json:"device-name,omitempty"`
+	IMSIEAP            string               `json:"imsi-eap,omitempty"`
+	AKAChallengeRsp    string               `json:"aka-challenge-rsp,omitempty"`
+	AKAToken           string               `json:"aka-token,omitempty"`
+	ServiceList        []entitlementService `json:"service-list,omitempty"`
+	ServiceFingerprint string               `json:"service-fingerprint,omitempty"`
 }
 
 type nsdsResponse struct {
 	MessageID              int                  `json:"message-id"`
-	Method                 string               `json:"method"`
+	Method                 nsdsMethod           `json:"method"`
 	ResponseCode           int                  `json:"response-code"`
 	AKAChallenge           string               `json:"aka-challenge"`
 	AKAToken               string               `json:"aka-token"`
@@ -374,9 +378,9 @@ type nsdsResponse struct {
 }
 
 type serviceEntitlement struct {
-	ServiceName       string `json:"service-name"`
-	EntitlementStatus int    `json:"entitlement-status"`
-	OnDemandProv      *bool  `json:"on-demand-prov"`
+	ServiceName       entitlementService `json:"service-name"`
+	EntitlementStatus int                `json:"entitlement-status"`
+	OnDemandProv      *bool              `json:"on-demand-prov"`
 }
 
 type nsdsStatus struct {
@@ -497,7 +501,7 @@ func (c nsdsClient) serviceEntitlementRequest(messageID int) nsdsRequest {
 		MessageID:   messageID,
 		Method:      nsdsMethodServiceEntitlement,
 		DeviceID:    c.deviceID,
-		ServiceList: []string{nsdsServiceVowifi},
+		ServiceList: []entitlementService{serviceVoWiFi},
 	}
 }
 
@@ -603,7 +607,7 @@ func nsdsResponseBody(resp *http.Response) (io.Reader, io.Closer, error) {
 	return reader, reader, nil
 }
 
-func nsdsRequireResponseCode(response nsdsResponse, want int, method string) error {
+func nsdsRequireResponseCode(response nsdsResponse, want int, method nsdsMethod) error {
 	if response.ResponseCode == want {
 		return nil
 	}
@@ -614,7 +618,7 @@ func nsdsRequireResponseCode(response nsdsResponse, want int, method string) err
 }
 
 type nsdsResponseCodeError struct {
-	Method  string
+	Method  nsdsMethod
 	Got     int
 	Want    int
 	Missing bool
@@ -640,7 +644,7 @@ func nsdsActivationCheckOptional(purpose Purpose, err error) bool {
 
 func nsdsVowifiEntitled(response nsdsResponse) bool {
 	for _, service := range response.ServiceEntitlementList {
-		if service.ServiceName != nsdsServiceVowifi {
+		if service.ServiceName != serviceVoWiFi {
 			continue
 		}
 		switch service.EntitlementStatus {

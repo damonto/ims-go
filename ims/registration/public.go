@@ -112,7 +112,7 @@ func (s *Registrar) closeAttachment() error {
 }
 
 func (s *Registrar) HandleRequest(ctx context.Context, req session.Request) (bool, error) {
-	if !strings.EqualFold(req.Message.Method(), "NOTIFY") {
+	if req.Message.RequestMethod() != sip.MethodNotify {
 		return false, nil
 	}
 	if !s.notifyMatchesSubscription(req.Message) {
@@ -168,7 +168,7 @@ func (s *Registrar) HandleRequest(ctx context.Context, req session.Request) (boo
 			// TS 24.229 requires deleting registration state and security
 			// associations after the NOTIFY server transaction completes.
 			s.registrationCommitMu.Lock()
-			if strings.EqualFold(sip.TransportToken(req.Transport.LocalAddr()), "UDP") {
+			if sip.TransportForAddr(req.Transport.LocalAddr()) == sip.TransportUDP {
 				s.resetRegistrationState()
 				s.clearSecureResourcesAfter(s.sess.TransactionTimers().TJ, func() {
 					s.publishRegistrationEvent(eventErr)

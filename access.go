@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	imssession "github.com/damonto/ims-go/ims/session"
+	"github.com/damonto/ims-go/ims/sip"
 	imsvoice "github.com/damonto/ims-go/ims/voice"
 	"github.com/damonto/ims-go/lte"
 	swutunnel "github.com/damonto/ims-go/swu/tunnel"
@@ -45,7 +46,7 @@ type pcscfReselectingAccess interface {
 
 type accessIMSConfig struct {
 	pcscfRetry    *RegistrationRetryState
-	Transport     string
+	Transport     sip.TransportProtocol
 	SIPServerPort int
 }
 

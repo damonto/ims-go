@@ -9,13 +9,14 @@ import (
 	"github.com/damonto/ims-go/ims/security"
 	"github.com/damonto/ims-go/ims/session"
 	"github.com/damonto/ims-go/ims/sip"
+	"github.com/damonto/ims-go/ipsec"
 )
 
 func (s *Registrar) reauthenticateRefresh(ctx context.Context, challengeResp sip.Message, proposedFlow Flow) (retErr error) {
 	currentFlow := s.CurrentFlow()
-	requiredMode := ""
+	var requiredMode ipsec.Mode
 	if currentFlow.SecurityVerify != nil {
-		requiredMode = currentFlow.SecurityVerify.Mod
+		requiredMode = ipsec.Mode(currentFlow.SecurityVerify.Mod)
 	}
 	parsed, err := parseRegisterChallenge(challengeResp, proposedFlow.SecurityClients, requiredMode)
 	if err != nil {
@@ -262,10 +263,10 @@ func hasJoinedErrors(err error) bool {
 func (s *Registrar) subscriptionExpiration() time.Time {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.subscription.active {
+	if !s.regEvent.dialog.active {
 		return time.Time{}
 	}
-	return s.subscription.expiresAt
+	return s.regEvent.dialog.expiresAt
 }
 
 // TS 24.229 §5.1.1.4.1 allows the UE to retain the flow for a short 503
@@ -306,8 +307,8 @@ func (s *Registrar) Maintain(ctx context.Context) error {
 	subscribeTimer := time.NewTimer(s.subscribeRefreshInterval())
 	defer subscribeTimer.Stop()
 	subscribeTimerC := subscribeTimer.C
-	subscribeRefreshChanged := (<-chan struct{})(s.subscribeRefreshChanged)
-	subscribeRefreshRequests := (<-chan struct{})(s.subscribeRefreshRequests)
+	subscribeRefreshChanged := (<-chan struct{})(s.regEvent.refreshChanged)
+	subscribeRefreshRequests := (<-chan struct{})(s.regEvent.refreshRequests)
 	maintenanceStop := (<-chan struct{})(s.registrationMaintenanceStop)
 	stopMaintenance := func() {
 		maintenanceStop = nil

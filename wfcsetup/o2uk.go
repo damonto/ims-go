@@ -181,13 +181,13 @@ func (c o2UKClient) queryEntitlement(ctx context.Context, akaToken, challenge st
 		c.authenticationRequest(akaToken, challengeResponse),
 		{
 			MessageID:   o2MessageServiceEntitlement,
-			Method:      "serviceEntitlementStatus",
+			Method:      nsdsMethodServiceEntitlement,
 			DeviceID:    c.deviceID(),
 			ServiceList: []string{"VoLTE", "VoWiFi"},
 		},
 		{
 			MessageID: o2MessageMSISDN,
-			Method:    "getMSISDN",
+			Method:    nsdsMethodGetMSISDN,
 			DeviceID:  c.deviceID(),
 		},
 	}
@@ -222,7 +222,7 @@ func (c o2UKClient) challengeResponse(ctx context.Context, challenge string) (st
 func (c o2UKClient) authenticationRequest(akaToken, challengeResponse string) o2Request {
 	req := o2Request{
 		MessageID:  o2MessageAuthentication,
-		Method:     "3gppAuthentication",
+		Method:     nsdsMethod3GPPAuthentication,
 		DeviceID:   c.deviceID(),
 		DeviceType: new(int),
 		OSType:     new(int),
@@ -239,16 +239,16 @@ func (c o2UKClient) authenticationRequest(akaToken, challengeResponse string) o2
 }
 
 type o2Request struct {
-	MessageID            int      `json:"message-id"`
-	Method               string   `json:"method"`
-	DeviceID             string   `json:"device-id,omitempty"`
-	DeviceType           *int     `json:"device-type,omitempty"`
-	OSType               *int     `json:"os-type,omitempty"`
-	DeviceName           string   `json:"device-name,omitempty"`
-	IMSIEAP              string   `json:"imsi-eap,omitempty"`
-	AKAToken             string   `json:"aka-token,omitempty"`
-	AKAChallengeResponse string   `json:"aka-challenge-rsp,omitempty"`
-	ServiceList          []string `json:"service-list,omitempty"`
+	MessageID            int        `json:"message-id"`
+	Method               nsdsMethod `json:"method"`
+	DeviceID             string     `json:"device-id,omitempty"`
+	DeviceType           *int       `json:"device-type,omitempty"`
+	OSType               *int       `json:"os-type,omitempty"`
+	DeviceName           string     `json:"device-name,omitempty"`
+	IMSIEAP              string     `json:"imsi-eap,omitempty"`
+	AKAToken             string     `json:"aka-token,omitempty"`
+	AKAChallengeResponse string     `json:"aka-challenge-rsp,omitempty"`
+	ServiceList          []string   `json:"service-list,omitempty"`
 }
 
 type o2Response struct {
@@ -344,10 +344,10 @@ func (rs o2Responses) Status() o2Status {
 				if item.EntitlementStatus != o2EntitlementStatusEnabled {
 					continue
 				}
-				switch strings.ToLower(item.ServiceName) {
-				case "vowifi":
+				switch entitlementService(strings.ToLower(item.ServiceName)) {
+				case serviceVoWiFi:
 					status.WFCEntitled = true
-				case "volte":
+				case serviceVoLTE:
 					status.VoLTEEntitled = true
 				}
 			}

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	ipsecbase "github.com/damonto/ims-go/ipsec"
 	"github.com/damonto/ims-go/ipsec/esp"
 	"github.com/damonto/ims-go/ipsec/packet"
 )
@@ -29,7 +30,7 @@ func TestSecureEncryption(t *testing.T) {
 	tests := []struct {
 		name    string
 		value   string
-		want    string
+		want    esp.EncryptionAlgorithm
 		wantErr bool
 	}{
 		{name: "empty defaults to null", want: esp.EncryptionNull},
@@ -62,7 +63,7 @@ func TestSecureMode(t *testing.T) {
 	tests := []struct {
 		name    string
 		value   string
-		want    string
+		want    ipsecbase.Mode
 		wantErr bool
 	}{
 		{name: "empty defaults to transport", want: SecureModeTransport},
@@ -93,7 +94,7 @@ func TestSecureMode(t *testing.T) {
 func TestValidateSecureESPConfigRequiresIntegrity(t *testing.T) {
 	tests := []struct {
 		name       string
-		encryption string
+		encryption esp.EncryptionAlgorithm
 		key        []byte
 	}{
 		{name: "null encryption"},
@@ -143,7 +144,7 @@ func TestValidateSecureESPConfigAllowsAESGCMNullIntegrity(t *testing.T) {
 func TestValidateSecureESPConfigRejectsAESGMACWithEncryption(t *testing.T) {
 	tests := []struct {
 		name       string
-		encryption string
+		encryption esp.EncryptionAlgorithm
 		wantErr    bool
 	}{
 		{name: "null encryption", encryption: esp.EncryptionNull},
@@ -170,7 +171,7 @@ func TestValidateSecureESPConfigRejectsAESGMACWithEncryption(t *testing.T) {
 func TestValidateSecureESPConfigValidatesTS33203KeysAndAlgorithms(t *testing.T) {
 	tests := []struct {
 		name          string
-		encryption    string
+		encryption    esp.EncryptionAlgorithm
 		integrity     string
 		encryptionKey []byte
 		integrityKey  []byte
@@ -296,7 +297,7 @@ func TestSecureInnerPacketAndESPPayload(t *testing.T) {
 	payload := []byte("esp-payload")
 	tests := []struct {
 		name string
-		mode string
+		mode ipsecbase.Mode
 	}{
 		{name: "transport", mode: SecureModeTransport},
 		{name: "udp encapsulated tunnel", mode: SecureModeUDPEncTunnel},
@@ -399,7 +400,7 @@ func TestSecureOuterDestinationMatches(t *testing.T) {
 	localIP := net.IPv4(10, 0, 0, 1)
 	tests := []struct {
 		name string
-		mode string
+		mode ipsecbase.Mode
 		pkt  packet.InnerPacket
 		want bool
 	}{

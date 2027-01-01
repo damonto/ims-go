@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,7 +31,7 @@ type clientTransaction struct {
 	transport Transport
 	request   sip.Message
 	key       string
-	method    string
+	method    sip.Method
 	reliable  bool
 	timers    TransactionTimers
 
@@ -63,6 +62,24 @@ type transactionResult struct {
 type TransactionTimeoutError struct {
 	Method string
 	Timer  string
+}
+
+// TransactionTimer identifies a SIP timer reported on transaction timeout.
+type TransactionTimer string
+
+const (
+	TimerB TransactionTimer = "B"
+	TimerF TransactionTimer = "F"
+	TimerH TransactionTimer = "H"
+)
+
+// Expired reports whether err is a timeout for this timer.
+func (timer TransactionTimer) Expired(err error) bool {
+	return TransactionTimerExpired(err, string(timer))
+}
+
+func (timer TransactionTimer) timeout(method sip.Method) *TransactionTimeoutError {
+	return &TransactionTimeoutError{Method: string(method), Timer: string(timer)}
 }
 
 func (e *TransactionTimeoutError) Error() string {
@@ -221,7 +238,7 @@ func newClientTransaction(s *Stack, transport Transport, req sip.Message, opts E
 		transport:  transport,
 		request:    req,
 		key:        sip.PendingKey(req),
-		method:     strings.ToUpper(req.Method()),
+		method:     req.RequestMethod(),
 		reliable:   transportIsReliable(transport),
 		timers:     s.cfg.TransactionTimers,
 		responseCh: make(chan inboundMessage, 8),
@@ -236,7 +253,7 @@ func (tx *clientTransaction) start(ctx context.Context) error {
 		return err
 	}
 	timer, timeout := tx.initialTimer()
-	timeoutErr := &TransactionTimeoutError{Method: tx.method, Timer: timer}
+	timeoutErr := timer.timeout(tx.method)
 	deadline := time.Now().Add(timeout)
 	sendCtx, cancel := context.WithDeadlineCause(ctx, deadline, timeoutErr)
 	err := tx.send(sendCtx, tx.request)
@@ -263,14 +280,14 @@ func (tx *clientTransaction) start(ctx context.Context) error {
 	return nil
 }
 
-func (tx *clientTransaction) initialTimer() (string, time.Duration) {
-	if tx.method == "INVITE" {
-		return "B", tx.timers.TB
+func (tx *clientTransaction) initialTimer() (TransactionTimer, time.Duration) {
+	if tx.method == sip.MethodInvite {
+		return TimerB, tx.timers.TB
 	}
 	if limit := tx.opts.TimerFLimit; limit > 0 {
-		return "F", min(tx.timers.TF, limit)
+		return TimerF, min(tx.timers.TF, limit)
 	}
-	return "F", tx.timers.TF
+	return TimerF, tx.timers.TF
 }
 
 func (tx *clientTransaction) await(ctx context.Context) (sip.Message, error) {
@@ -326,7 +343,7 @@ func (tx *clientTransaction) deliverError(err error) {
 }
 
 func (tx *clientTransaction) run(deadline time.Time) {
-	if tx.method == "INVITE" {
+	if tx.method == sip.MethodInvite {
 		tx.runInvite(deadline)
 		return
 	}
@@ -352,7 +369,7 @@ func (tx *clientTransaction) runNonInvite(deadline time.Time) {
 		case <-tx.cancelCh:
 			return
 		case <-timerF.C:
-			err := &TransactionTimeoutError{Method: tx.method, Timer: "F"}
+			err := TimerF.timeout(tx.method)
 			tx.abort(err)
 			if state == clientTransactionTrying {
 				tx.session.reportTransportFailure(tx.transport, err)
@@ -417,7 +434,7 @@ func (tx *clientTransaction) runInvite(deadline time.Time) {
 			if state != clientTransactionCalling {
 				continue
 			}
-			err := &TransactionTimeoutError{Method: tx.method, Timer: "B"}
+			err := TimerB.timeout(tx.method)
 			tx.abort(err)
 			tx.session.reportTransportFailure(tx.transport, err)
 			return
@@ -697,16 +714,11 @@ func (s *Stack) abortTransportTransactions(transport Transport, err error) {
 }
 
 func transportIsReliable(transport Transport) bool {
-	switch transport.LocalAddr().(type) {
-	case *net.TCPAddr:
-		return true
-	default:
-		return false
-	}
+	return sip.TransportForAddr(transport.LocalAddr()) == sip.TransportTCP
 }
 
 func buildInviteErrorACK(req, resp sip.Message) sip.Message {
-	ack := sip.NewRequest("ACK", sip.RequestURI(req))
+	ack := sip.MethodACK.NewRequest(sip.RequestURI(req))
 	ack.Headers.Add("Via", req.Header("Via"))
 	for _, route := range req.HeadersByName("Route") {
 		ack.Headers.Add("Route", route)
@@ -715,7 +727,7 @@ func buildInviteErrorACK(req, resp sip.Message) sip.Message {
 	ack.Headers.Add("From", req.Header("From"))
 	ack.Headers.Add("To", resp.Header("To"))
 	ack.Headers.Add("Call-ID", req.Header("Call-ID"))
-	ack.Headers.Add("CSeq", fmt.Sprintf("%d ACK", sip.CSeqNumber(req.Header("CSeq"))))
+	ack.SetRequestCSeq(sip.CSeqNumber(req.Header("CSeq")))
 	if securityVerify := strings.TrimSpace(req.Header("Security-Verify")); securityVerify != "" {
 		ack.Headers.Add("Security-Verify", securityVerify)
 	}

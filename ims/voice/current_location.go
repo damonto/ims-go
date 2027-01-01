@@ -109,7 +109,7 @@ func (c *Call) publishCurrentLocation(ctx context.Context) error {
 }
 
 func (s dialogSnapshot) buildCurrentLocationPUBLISH(cseq int64, body []byte) sip.Message {
-	msg := s.buildDialogRequest("PUBLISH", cseq)
+	msg := s.buildDialogRequest(sip.MethodPublish, cseq)
 	msg.Headers.Add("Event", presenceEventPackage)
 	msg.Headers.Add("Content-Type", "application/pidf+xml")
 	msg.Body = append([]byte(nil), body...)

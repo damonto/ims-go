@@ -183,10 +183,10 @@ func sdpWithDirection(body []byte, direction MediaDirection, qosMet bool) []byte
 		if qosMet && inAudio {
 			switch {
 			case strings.HasPrefix(line, "a=curr:qos local "):
-				out = append(out, "a=curr:qos local "+qosStatusSendRecv)
+				out = append(out, "a=curr:qos local "+string(qosStatusSendRecv))
 				continue
 			case strings.HasPrefix(line, "a=curr:qos remote "):
-				out = append(out, "a=curr:qos remote "+qosStatusSendRecv)
+				out = append(out, "a=curr:qos remote "+string(qosStatusSendRecv))
 				continue
 			}
 		}
@@ -222,8 +222,8 @@ func audioRTCPDisabledLines(lines []string) bool {
 		if err != nil || !ok || bandwidth != 0 {
 			continue
 		}
-		rsZero = rsZero || modifier == "RS"
-		rrZero = rrZero || modifier == "RR"
+		rsZero = rsZero || modifier == rtcpBandwidthSender
+		rrZero = rrZero || modifier == rtcpBandwidthReceiver
 	}
 	return inAudio && rsZero && rrZero
 }
@@ -241,8 +241,8 @@ func disableAudioRTCP(body []byte) []byte {
 			continue
 		}
 		modifier, _, ok, err := parseRTCPBandwidth(line)
-		if err == nil && ok && (modifier == "RS" || modifier == "RR") {
-			lines[i] = "b=" + modifier + ":0"
+		if err == nil && ok {
+			lines[i] = "b=" + string(modifier) + ":0"
 		}
 	}
 	return []byte(strings.Join(lines, "\r\n") + "\r\n")

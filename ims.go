@@ -8,6 +8,7 @@ import (
 
 	"github.com/damonto/ims-go/ims/registration"
 	imssession "github.com/damonto/ims-go/ims/session"
+	"github.com/damonto/ims-go/ims/sip"
 	imssms "github.com/damonto/ims-go/ims/sms"
 	imsussd "github.com/damonto/ims-go/ims/ussd"
 	imsvoice "github.com/damonto/ims-go/ims/voice"
@@ -21,7 +22,7 @@ func (c *Client) openIMS(ctx context.Context, setup *connectSetup) error {
 	}
 	c.connectionStage(setup.progressAttempt, stagePCSCF)
 	accessIMS, err := setup.access.OpenIMS(ctx, accessIMSConfig{
-		Transport:     setup.imsCfg.Transport,
+		Transport:     sip.TransportProtocol(setup.imsCfg.Transport),
 		pcscfRetry:    c.pcscfRetry,
 		SIPServerPort: setup.imsCfg.SIPServerPort,
 	})
@@ -70,18 +71,16 @@ func (c *Client) openIMS(ctx context.Context, setup *connectSetup) error {
 	setup.ims.reg = reg
 
 	sms, err := imssms.New(imssms.Config{
-		ServiceCenter:         setup.imsCfg.ServiceCenter,
-		RetryPolicy:           setup.imsCfg.SMSRetryPolicy,
-		DeliveryReportTimeout: setup.imsCfg.SMSDeliveryReportTimeout,
-		RequestStatusReport:   c.cfg.smsRequestStatusReport,
-		AcceptIncoming:        setup.imsCfg.AcceptIncomingSMS,
-		OnIncoming:            c.handleSMS,
-		OnStatusReport:        c.handleSMSStatusReport,
-		OnError:               c.emitError,
-		Logger:                c.cfg.Logger,
-		OnMemoryCapacityExceeded: func(gateway string) {
-			c.smsMemoryGateway.Store(&gateway)
-		},
+		ServiceCenter:            setup.imsCfg.ServiceCenter,
+		RetryPolicy:              setup.imsCfg.SMSRetryPolicy,
+		DeliveryReportTimeout:    setup.imsCfg.SMSDeliveryReportTimeout,
+		RequestStatusReport:      c.cfg.smsRequestStatusReport,
+		AcceptIncoming:           setup.imsCfg.AcceptIncomingSMS,
+		OnIncoming:               c.handleSMS,
+		OnStatusReport:           c.sms.handleStatusReport,
+		OnError:                  c.emitError,
+		Logger:                   c.cfg.Logger,
+		OnMemoryCapacityExceeded: c.sms.rememberMemoryGateway,
 	}, imsSession, reg, c.card)
 	if err != nil {
 		return err
@@ -148,24 +147,13 @@ func (c *Client) openIMS(ctx context.Context, setup *connectSetup) error {
 // TS 24.229 §5.1.2.2 defers a rejected initial reg-event SUBSCRIBE even
 // when the subscriber has since registered through another P-CSCF.
 func (c *Client) subscribeRegistration(ctx context.Context, reg *registration.Registrar, peer net.IP) error {
-	c.pcscfRetry.mu.Lock()
-	until := c.pcscfRetry.initialSubscribeAfter
-	c.pcscfRetry.mu.Unlock()
-	if time.Now().Before(until) {
-		return &retryDeadline{operation: "initial reg-event SUBSCRIBE", until: until}
+	if err := c.pcscfRetry.checkInitialSubscribe(time.Now()); err != nil {
+		return err
 	}
 
 	err := reg.Subscribe(ctx)
-	if delay, ok := registration.RetryAfterDelay(err); ok {
-		until = time.Now().Add(delay)
-		c.pcscfRetry.mu.Lock()
-		if until.After(c.pcscfRetry.initialSubscribeAfter) {
-			c.pcscfRetry.initialSubscribeAfter = until
-		}
-		c.pcscfRetry.mu.Unlock()
-		if pcscfFailoverRequired(err, c.cfg.IMS.SIPTimers.TF) {
-			c.pcscfRetry.deferAddress(peer, until)
-		}
+	if err != nil {
+		c.pcscfRetry.recordSubscribeFailure(peer, err, c.cfg.IMS.SIPTimers.TF, time.Now())
 	}
 	return err
 }

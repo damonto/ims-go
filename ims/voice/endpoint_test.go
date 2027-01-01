@@ -62,7 +62,8 @@ type voiceStubTransport struct {
 }
 
 type voiceMediaTransport struct {
-	local *net.UDPAddr
+	local       *net.UDPAddr
+	onConfigure func(MediaConfig)
 
 	mu       sync.Mutex
 	remote   net.Addr
@@ -238,6 +239,9 @@ func (t *voiceMediaTransport) RemoteAddr() net.Addr {
 }
 
 func (t *voiceMediaTransport) ConfigureRemote(ctx context.Context, cfg MediaConfig) error {
+	if t.onConfigure != nil {
+		t.onConfigure(cfg)
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.remote = &net.UDPAddr{IP: append(net.IP(nil), cfg.RemoteIP...), Port: cfg.RemotePort}
@@ -1435,18 +1439,38 @@ func TestACKMatchesRetransmittedInviteOKCSeq(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			call := &Call{inviteSeq: tt.inviteSeq}
 			if tt.retransmit {
-				call.inviteOKStop = make(chan struct{})
-				call.inviteOKCSeq = tt.okCSeq
+				call.pendingACK = &inviteACKWait{cseq: tt.okCSeq, stop: make(chan struct{})}
 			}
 			msg := sip.NewRequest("ACK", "sip:remote@example.com")
 			msg.Headers.Add("CSeq", tt.ackCSeq)
 
-			if got := call.ackMatchesInvite(msg); got != tt.wantMatches {
-				t.Fatalf("ackMatchesInvite() = %v, want %v", got, tt.wantMatches)
+			if got := call.acknowledgeInvite(msg); got != tt.wantMatches {
+				t.Fatalf("acknowledgeInvite() = %v, want %v", got, tt.wantMatches)
 			}
 		})
 	}
 }
+
+func TestAcknowledgedInviteTimeoutDoesNotEndNextInvite(t *testing.T) {
+	call := &Call{state: CallStateActive, endpoint: &Endpoint{logger: testLogger()}}
+	req := session.Request{Message: sip.MethodInvite.NewRequest("sip:bob@example.com")}
+	req.Message.Headers.Set("CSeq", "2 INVITE")
+	previous := call.awaitInviteACKLocked(req, sip.NewResponse(200, "OK"))
+	ack := sip.MethodACK.NewRequest("sip:bob@example.com")
+	ack.Headers.Set("CSeq", "2 ACK")
+	if !call.acknowledgeInvite(ack) {
+		t.Fatal("ACK for the first re-INVITE was ignored")
+	}
+	req.Message.Headers.Set("CSeq", "3 INVITE")
+	current := call.awaitInviteACKLocked(req, sip.NewResponse(200, "OK"))
+	if err := call.finishWhileAwaitingACK(CallStateEnded, "ack timeout", previous); err != nil {
+		t.Fatal(err)
+	}
+	if current == nil || call.pendingACK != current || call.State() != CallStateActive {
+		t.Fatal("expired ACK deadline affected the new INVITE")
+	}
+}
+
 func TestDialHandlesRetransmittedInvite2xx(t *testing.T) {
 	tests := []struct {
 		name string
@@ -1761,13 +1785,13 @@ func TestDialRetriesInviteAfterSessionIntervalTooSmall(t *testing.T) {
 		},
 		{
 			name:       "422 omits configured UAS refresher",
-			cfg:        Config{Logger: testLogger(), SessionTimer: true, SessionRefresher: sessionRefresherUAS},
+			cfg:        Config{Logger: testLogger(), SessionTimer: true, SessionRefresher: string(sessionRefresherUAS)},
 			wantFirst:  "3600",
 			wantSecond: "4000",
 		},
 		{
 			name:       "422 preserves configured UAC refresher",
-			cfg:        Config{Logger: testLogger(), SessionTimer: true, SessionRefresher: sessionRefresherUAC},
+			cfg:        Config{Logger: testLogger(), SessionTimer: true, SessionRefresher: string(sessionRefresherUAC)},
 			wantFirst:  "3600;refresher=uac",
 			wantSecond: "4000;refresher=uac",
 		},
@@ -4320,11 +4344,12 @@ func TestIncomingPreconditionReadinessDoesNotBlockSIPDispatch(t *testing.T) {
 
 func TestIncomingReINVITESessionRefresh(t *testing.T) {
 	tests := []struct {
-		name       string
-		updateBody func([]byte) []byte
-		wantStatus int
+		name         string
+		updateBody   func([]byte) []byte
+		wantStatus   int
+		immediateACK bool
 	}{
-		{name: "unchanged payload mapping", wantStatus: sipStatusOK},
+		{name: "unchanged payload mapping with ACK during 200 write", wantStatus: sipStatusOK, immediateACK: true},
 		{
 			name: "new payload for existing codec",
 			updateBody: func(body []byte) []byte {
@@ -4400,6 +4425,23 @@ func TestIncomingReINVITESessionRefresh(t *testing.T) {
 				reinvite.Body = tt.updateBody(reinvite.Body)
 			}
 
+			if tt.immediateACK {
+				handleACK := sync.OnceFunc(func() {
+					ack := sip.MethodACK.NewRequest(sip.RequestURI(reinvite))
+					for _, name := range []string{"Call-ID", "To", "From"} {
+						ack.Headers.Add(name, reinvite.Header(name))
+					}
+					ack.Headers.Add("CSeq", "2 ACK")
+					if handled, err := svc.HandleRequest(t.Context(), session.Request{Message: ack, Transport: transport}); err != nil || !handled {
+						t.Errorf("HandleRequest(ACK) = %t, %v", handled, err)
+					}
+				})
+				transport.onWrite = func(msg sip.Message) {
+					if msg.StatusCode() == sipStatusOK && msg.CSeqMethod() == sip.MethodInvite {
+						handleACK()
+					}
+				}
+			}
 			handled, err := svc.HandleRequest(t.Context(), session.Request{Message: reinvite, Transport: transport})
 			if err != nil {
 				t.Fatalf("HandleRequest() error = %v", err)
@@ -4422,7 +4464,11 @@ func TestIncomingReINVITESessionRefresh(t *testing.T) {
 			}
 			call.mu.Lock()
 			timer := call.sessionTimer
+			awaitingACK := call.pendingACK != nil
 			call.mu.Unlock()
+			if awaitingACK == tt.immediateACK {
+				t.Fatalf("awaiting re-INVITE ACK = %t after 200 write, immediate ACK = %t", awaitingACK, tt.immediateACK)
+			}
 			if !timer.active || timer.localRefresher {
 				t.Fatalf("session timer = %+v, want active remote refresher", timer)
 			}
@@ -6869,10 +6915,10 @@ func TestCallHoldBlocksRTPButAllowsRTCP(t *testing.T) {
 				state: CallStateActive,
 				hold:  tt.hold,
 				media: NegotiatedMedia{Direction: tt.direction},
-				transport: &voiceMediaTransport{
+				mediaFlow: &mediaFlow{transport: &voiceMediaTransport{
 					local:  &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 40000},
 					rtcpCh: rtcpCh,
-				},
+				}},
 			}
 			err := call.WriteRTP(t.Context(), []byte("rtp"))
 			if tt.wantRTP && err != nil {
@@ -7125,7 +7171,7 @@ func TestConfirmMediaResources(t *testing.T) {
 		name      string
 		configure func(*Call)
 		wantError string
-		wantQoS   string
+		wantQoS   qosStatus
 	}{
 		{
 			name: "explicit confirmation",
@@ -7186,7 +7232,7 @@ func TestConfirmMediaResourcesRejectsStaleCompletion(t *testing.T) {
 				}
 			},
 		}},
-		transport:       transport,
+		mediaFlow:       &mediaFlow{transport: transport},
 		mediaGeneration: 1,
 		media:           NegotiatedMedia{RemoteIP: net.IPv4(192, 0, 2, 10), RemotePort: 50000},
 	}
@@ -7216,17 +7262,78 @@ func TestRejectedRemoteOfferKeepsFixedTransport(t *testing.T) {
 				return nil, unavailable
 			},
 		}},
-		transport: old,
-		media:     NegotiatedMedia{RemoteIP: net.IPv4(192, 0, 2, 10), RemotePort: 50000},
+		media: NegotiatedMedia{RemoteIP: net.IPv4(192, 0, 2, 10), RemotePort: 50000},
 	}
-	call.mediaResource = newMediaResourceKey(call.localPort, call.media)
+	call.mediaFlow = &mediaFlow{transport: old, key: newMediaResourceKey(call.localPort, call.media)}
 	next := call.media
 	next.RemotePort += 2
 	if err := call.applyRemoteMedia(t.Context(), nil, next); !errors.Is(err, unavailable) {
 		t.Fatalf("applyRemoteMedia() error = %v, want replacement failure", err)
 	}
-	if old.closed || call.transport != old || call.Media().RemotePort != 50000 {
+	if old.closed || !call.mediaFlow.owns(old) || call.Media().RemotePort != 50000 {
 		t.Fatal("rejection discarded the active media flow")
+	}
+}
+
+func TestPrepareMediaKeepsNewlyOpenedTransport(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reuse bool
+	}{
+		{name: "discard unused reservation"},
+		{name: "reservation is already active", reuse: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			active := &voiceFixedMediaTransport{}
+			reserved := &voiceFixedMediaTransport{}
+			if tc.reuse {
+				reserved = active
+			}
+			call := &Call{endpoint: &Endpoint{}, media: NegotiatedMedia{RemotePort: 50000}}
+			call.endpoint.cfg.OpenMedia = func(context.Context, MediaConfig) (MediaTransport, error) {
+				return active, nil
+			}
+			call.endpoint.cfg.PrepareMedia = func(ctx context.Context, _ MediaConfig) (MediaTransport, error) {
+				if err := call.openMedia(ctx); err != nil {
+					return nil, err
+				}
+				return reserved, nil
+			}
+			if err := call.prepareMedia(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if !call.mediaFlow.owns(active) || active.closed || call.mediaFlow.key != newMediaResourceKey(call.localPort, call.media) {
+				t.Fatal("late preparation displaced the active media configuration")
+			}
+			if !tc.reuse && !reserved.closed {
+				t.Fatal("unused reservation stayed open")
+			}
+		})
+	}
+}
+
+func TestConfigureMediaOverlappingPeerChanges(t *testing.T) {
+	socket := &voiceMediaTransport{}
+	call := &Call{endpoint: &Endpoint{}, mediaFlow: &mediaFlow{transport: socket}}
+	first := NegotiatedMedia{RemotePort: 50000}
+	second := NegotiatedMedia{RemotePort: 50002}
+	var overlapErr error
+	socket.onConfigure = func(cfg MediaConfig) {
+		if cfg.RemotePort == first.RemotePort {
+			overlapErr = call.configureMedia(t.Context(), nil, second)
+		}
+	}
+	if err := call.configureMedia(t.Context(), nil, first); err != nil {
+		t.Fatal(err)
+	}
+	if overlapErr == nil || socket.RemoteAddr().(*net.UDPAddr).Port != first.RemotePort || call.mediaFlow.key.remotePort != first.RemotePort {
+		t.Fatalf("overlap error = %v, transport peer = %v, active port = %d", overlapErr, socket.RemoteAddr(), call.mediaFlow.key.remotePort)
+	}
+	if err := call.configureMedia(t.Context(), nil, second); err != nil {
+		t.Fatal(err)
+	}
+	if socket.RemoteAddr().(*net.UDPAddr).Port != second.RemotePort || call.mediaFlow.key.remotePort != second.RemotePort {
+		t.Fatalf("retry transport peer = %v, active port = %d", socket.RemoteAddr(), call.mediaFlow.key.remotePort)
 	}
 }
 
@@ -7238,7 +7345,7 @@ func TestOpenMediaReplacementClearsLocalQoS(t *testing.T) {
 				return nil, errors.New("replacement unavailable")
 			},
 		}},
-		transport:       old,
+		mediaFlow:       &mediaFlow{transport: old},
 		mediaGeneration: 1,
 		localQoSStatus:  qosStatusSendRecv,
 		media:           NegotiatedMedia{RemoteIP: net.IPv4(192, 0, 2, 10), RemotePort: 50000},
@@ -7246,8 +7353,8 @@ func TestOpenMediaReplacementClearsLocalQoS(t *testing.T) {
 	if err := call.openMedia(t.Context()); err == nil || !strings.Contains(err.Error(), "replacement unavailable") {
 		t.Fatalf("openMedia() error = %v, want replacement error", err)
 	}
-	if call.transport != nil {
-		t.Fatalf("media transport = %T, want nil after failed replacement", call.transport)
+	if call.mediaFlow != nil {
+		t.Fatal("media flow still installed after failed replacement")
 	}
 	if call.localQoSStatus != qosStatusNone {
 		t.Fatalf("local QoS status = %q, want %q", call.localQoSStatus, qosStatusNone)
@@ -7279,9 +7386,8 @@ func TestConfigureRemoteBindsQoSToMediaResource(t *testing.T) {
 				}}},
 				localPort:        40000,
 				media:            media,
-				transport:        &voiceMediaTransport{},
+				mediaFlow:        &mediaFlow{transport: &voiceMediaTransport{}, key: originalKey},
 				mediaGeneration:  1,
-				mediaResource:    originalKey,
 				qosMediaResource: originalKey,
 				localQoSStatus:   qosStatusSendRecv,
 			}
@@ -7305,7 +7411,7 @@ func TestConfirmedQoSStatusMatchesMediaResource(t *testing.T) {
 	tests := []struct {
 		name       string
 		media      NegotiatedMedia
-		wantStatus string
+		wantStatus qosStatus
 	}{
 		{
 			name:       "same media",
@@ -7644,6 +7750,81 @@ func TestDialDoesNotSendRTCPWhenAnswerDisablesRTCP(t *testing.T) {
 	}
 }
 
+func TestReplacedMediaWatchCannotCloseCurrentTransport(t *testing.T) {
+	previous := &mediaWatch{stop: make(chan struct{})}
+	current := &mediaWatch{stop: make(chan struct{})}
+	transport := &voiceFixedMediaTransport{}
+	call := &Call{state: CallStateEarlyMedia, endpoint: &Endpoint{logger: testLogger()}, mediaWatch: previous, mediaFlow: &mediaFlow{transport: transport}}
+	call.stopMediaWatchLocked()
+	call.mediaWatch = current
+
+	call.endAfterMediaEvent(nil, previous, mediaReleaseRTCPBye)
+	if transport.closed || !call.mediaFlow.owns(transport) || call.mediaWatch != current {
+		t.Fatal("RTCP BYE from the retired watcher released current media")
+	}
+}
+
+func TestMediaPacketsFollowConfiguredTransport(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		reconfigure bool
+	}{
+		{name: "replace value transport at same address"},
+		{name: "change peer on same socket", reconfigure: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var digits string
+			var callback func(MediaPacket)
+			socket := &voiceMediaTransport{}
+			call := &Call{endpoint: &Endpoint{cfg: Config{
+				OnDTMF: func(event DTMFEvent) { digits += event.Digit },
+				OpenMedia: func(ctx context.Context, cfg MediaConfig) (MediaTransport, error) {
+					callback = cfg.OnPacket
+					if tc.reconfigure {
+						return socket, socket.ConfigureRemote(ctx, cfg)
+					}
+					return struct {
+						*voiceFixedMediaTransport
+						onPacket func(MediaPacket)
+					}{&voiceFixedMediaTransport{}, cfg.OnPacket}, nil
+				},
+			}}, media: NegotiatedMedia{RemotePort: 50000, DTMF: &AudioFormat{PayloadType: 101}}}
+			if err := call.configureMedia(t.Context(), nil, call.media); err != nil {
+				t.Fatal(err)
+			}
+			previous := callback
+			if tc.reconfigure {
+				call.media.RemotePort += 2
+			}
+			if err := call.configureMedia(t.Context(), nil, call.media); err != nil {
+				t.Fatal(err)
+			}
+			if tc.reconfigure {
+				callback = socket.onPacket
+			}
+			watch := &mediaWatch{stop: make(chan struct{}), activity: make(chan MediaPacket, 4)}
+			call.mediaWatch = watch
+			digit := MediaPacket{RTPSSRC: 1, RTPPayloadType: 101, RTPPayloadBytes: 4, RTPPayload: []byte{5, 0, 0, 160}}
+			previous(MediaPacket{RTCP: true, RTCPBye: true})
+			previous(digit)
+			if len(watch.activity) != 0 || call.rtcpRecv.received != 0 || digits != "" {
+				t.Fatalf("old callback reached active media: activity %d, received %d, digits %q", len(watch.activity), call.rtcpRecv.received, digits)
+			}
+			callback(digit)
+			if len(watch.activity) != 1 || call.rtcpRecv.received != 1 || digits != "5" {
+				t.Fatalf("current callback: activity %d, received %d, digits %q", len(watch.activity), call.rtcpRecv.received, digits)
+			}
+			if err := call.closeMedia(); err != nil {
+				t.Fatal(err)
+			}
+			callback(digit)
+			if call.rtcpRecv.received != 1 {
+				t.Fatalf("closed transport recorded %d packets", call.rtcpRecv.received)
+			}
+		})
+	}
+}
+
 func TestEarlyMediaHoldInactivityWatchDoesNotEndCall(t *testing.T) {
 	tests := []struct {
 		name string
@@ -7679,9 +7860,9 @@ func TestEarlyMediaHoldInactivityWatchDoesNotEndCall(t *testing.T) {
 				id:       "hold-watch-call",
 				state:    CallStateEarlyMedia,
 				hold:     CallHoldLocal,
-				transport: &voiceMediaTransport{
+				mediaFlow: &mediaFlow{transport: &voiceMediaTransport{
 					local: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 40000},
-				},
+				}},
 			}
 			svc.calls[call.id] = call
 			call.startMediaInactivityWatch()
@@ -8869,7 +9050,7 @@ func TestAddInviteSessionTimer(t *testing.T) {
 			cfg: Config{
 				SessionTimer:     true,
 				SessionExpires:   3600 * time.Second,
-				SessionRefresher: sessionRefresherUAC,
+				SessionRefresher: string(sessionRefresherUAC),
 			},
 			wantSupported:      sip.DefaultClientSupported + ",timer",
 			wantSessionExpires: "1800;refresher=uac",
@@ -8879,7 +9060,7 @@ func TestAddInviteSessionTimer(t *testing.T) {
 			cfg: Config{
 				SessionTimer:     true,
 				SessionExpires:   3600 * time.Second,
-				SessionRefresher: sessionRefresherUAS,
+				SessionRefresher: string(sessionRefresherUAS),
 			},
 			wantSupported:      sip.DefaultClientSupported + ",timer",
 			wantSessionExpires: "1800",
@@ -8957,10 +9138,10 @@ func TestConfigNormalizesSessionRefresher(t *testing.T) {
 		want    string
 		wantErr bool
 	}{
-		{name: "default", want: sessionRefresherNone},
-		{name: "none lower-case normalized", cfg: Config{SessionRefresher: " NONE "}, want: sessionRefresherNone},
-		{name: "uac lower-case normalized", cfg: Config{SessionRefresher: " UAC "}, want: sessionRefresherUAC},
-		{name: "uas lower-case normalized", cfg: Config{SessionRefresher: " UAS "}, want: sessionRefresherUAS},
+		{name: "default", want: string(sessionRefresherNone)},
+		{name: "none lower-case normalized", cfg: Config{SessionRefresher: " NONE "}, want: string(sessionRefresherNone)},
+		{name: "uac lower-case normalized", cfg: Config{SessionRefresher: " UAC "}, want: string(sessionRefresherUAC)},
+		{name: "uas lower-case normalized", cfg: Config{SessionRefresher: " UAS "}, want: string(sessionRefresherUAS)},
 		{name: "invalid rejected", cfg: Config{SessionRefresher: "proxy"}, wantErr: true},
 	}
 
@@ -9106,7 +9287,7 @@ func TestAddInviteOKSessionTimerUsesIR92Default(t *testing.T) {
 		},
 		{
 			name:        "configured uas refresher ignored when UE fills missing timer",
-			cfg:         Config{SessionTimer: true, SessionExpires: 600 * time.Second, SessionRefresher: sessionRefresherUAS},
+			cfg:         Config{SessionTimer: true, SessionExpires: 600 * time.Second, SessionRefresher: string(sessionRefresherUAS)},
 			want:        "1800;refresher=uac",
 			wantRequire: "timer",
 			supported:   true,
@@ -9144,7 +9325,7 @@ func TestAddInviteOKSessionTimerUsesIR92Default(t *testing.T) {
 		},
 		{
 			name:        "missing request refresher filled with uac",
-			cfg:         Config{SessionTimer: true, SessionRefresher: sessionRefresherUAS},
+			cfg:         Config{SessionTimer: true, SessionRefresher: string(sessionRefresherUAS)},
 			session:     "120",
 			want:        "120;refresher=uac",
 			wantRequire: "timer",

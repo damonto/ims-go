@@ -160,10 +160,9 @@ type Call struct {
 	localINVITEPending    bool
 	refreshGlareRetried   bool
 	remoteINVITEPending   bool
-	remoteINVITECSeq      int64
-	remoteCSeq            int64
+	minRemoteCSeq         int64
 	localPort             int
-	localQoSStatus        string
+	localQoSStatus        qosStatus
 	incomingRequest       *session.Request
 	preconditions         bool
 	incomingMediaReady    bool
@@ -178,9 +177,8 @@ type Call struct {
 	remoteOffer           sdpOffer
 	remotePayloads        map[int]rtpPayloadMapping
 	earlyDialogs          map[string]earlyDialog
-	inviteOK              sip.Message
-	inviteOKStop          chan struct{}
-	inviteOKCSeq          int64
+	initialInviteOK       sip.Message
+	pendingACK            *inviteACKWait
 	ringbackStop          chan struct{}
 	ringingStop           chan struct{}
 	preconditionStop      chan struct{}
@@ -195,8 +193,7 @@ type Call struct {
 	prackAnsweredOffer    bool
 	provisionalAnswer     bool
 	provisionalCompleting bool
-	mediaActivity         chan MediaPacket
-	mediaWatchStop        chan struct{}
+	mediaWatch            *mediaWatch
 	sessionTimer          sessionTimerState
 	sessionTimerStop      chan struct{}
 	dialogAttachment      session.Attachment
@@ -207,11 +204,10 @@ type Call struct {
 	rtcpRecv              rtcpReceiveState
 	hold                  CallHoldState
 	localHoldRTCPOff      bool
-	transport             MediaTransport
+	mediaFlow             *mediaFlow
 	mediaGeneration       uint64
 	bearerLost            <-chan struct{}
 	bearerStop            chan struct{}
-	mediaResource         mediaResourceKey
 	qosMediaResource      mediaResourceKey
 	callDone              chan struct{}
 	rtcpSSRC              uint32
@@ -222,13 +218,13 @@ type Call struct {
 
 type incomingQoSState struct {
 	desired      qosDesiredStatus
-	remoteStatus string
+	remoteStatus qosStatus
 }
 
 type incomingUnknownPrecondition struct {
 	preconditionType string
-	direction        string
-	remoteStatus     string
+	direction        qosStatus
+	remoteStatus     qosStatus
 }
 
 type rtpSendState struct {
@@ -272,9 +268,7 @@ type earlyDialog struct {
 }
 
 type reliableProvisional struct {
-	rseq   int64
-	cseq   int64
-	method string
+	rack   rackHeader
 	status int
 }
 
@@ -341,7 +335,6 @@ func (c *Call) State() CallState {
 }
 
 type rackHeader struct {
-	rseq   int64
-	cseq   int64
-	method string
+	rseq int64
+	cseq sip.CSeq
 }

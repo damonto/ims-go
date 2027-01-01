@@ -16,9 +16,13 @@ const (
 	DefaultAPN = "ims"
 	// DefaultPDNType requests dual-stack IMS PDN when the modem and network support it.
 	DefaultPDNType = "ipv4v6"
+)
 
-	accessTypeEUTRANFDD = "3GPP-E-UTRAN-FDD"
-	accessTypeEUTRANTDD = "3GPP-E-UTRAN-TDD"
+type accessNetworkType string
+
+const (
+	accessTypeEUTRANFDD accessNetworkType = "3GPP-E-UTRAN-FDD"
+	accessTypeEUTRANTDD accessNetworkType = "3GPP-E-UTRAN-TDD"
 )
 
 // Config describes the IMS PDN and access information used by VoLTE.
@@ -81,8 +85,8 @@ func (c Config) Normalized() (Config, error) {
 	if c.PDNType == "" {
 		c.PDNType = DefaultPDNType
 	}
-	switch c.PDNType {
-	case "ipv4", "ipv6", "ipv4v6":
+	switch PDNType(c.PDNType) {
+	case PDNTypeIPv4, PDNTypeIPv6, PDNTypeIPv4v6:
 	default:
 		return Config{}, fmt.Errorf("normalizing LTE config: unsupported pdn type %q", c.PDNType)
 	}
@@ -104,18 +108,16 @@ func NormalizeAccessNetworkInfo(value string) (string, error) {
 		return "", nil
 	}
 	parts := strings.Split(value, ";")
-	accessType := strings.TrimSpace(parts[0])
-	switch {
-	case strings.EqualFold(accessType, accessTypeEUTRANFDD):
-		accessType = accessTypeEUTRANFDD
-	case strings.EqualFold(accessType, accessTypeEUTRANTDD):
-		accessType = accessTypeEUTRANTDD
+	rawType := strings.TrimSpace(parts[0])
+	accessType := accessNetworkType(strings.ToUpper(rawType))
+	switch accessType {
+	case accessTypeEUTRANFDD, accessTypeEUTRANTDD:
 	default:
-		return "", fmt.Errorf("access network info: unsupported VoLTE access type %q", accessType)
+		return "", fmt.Errorf("access network info: unsupported VoLTE access type %q", rawType)
 	}
 
 	cellID := ""
-	normalized := []string{accessType}
+	normalized := []string{string(accessType)}
 	for _, raw := range parts[1:] {
 		param := strings.TrimSpace(raw)
 		if param == "" {

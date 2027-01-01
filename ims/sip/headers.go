@@ -72,6 +72,30 @@ func (hs *Headers) Del(name string) {
 	*hs = dst
 }
 
+// URIScheme is the case-insensitive scheme of a URI in a SIP message.
+type URIScheme string
+
+const (
+	SchemeSIP  URIScheme = "sip"
+	SchemeSIPS URIScheme = "sips"
+	SchemeTEL  URIScheme = "tel"
+)
+
+// CutURIScheme splits at the first colon, preserving the rest of the URI.
+// A missing or empty scheme returns the original value as the remainder.
+func CutURIScheme(uri string) (URIScheme, string) {
+	scheme, rest, ok := strings.Cut(uri, ":")
+	if !ok || scheme == "" {
+		return "", uri
+	}
+	return URIScheme(strings.ToLower(scheme)), rest
+}
+
+// IsSIP reports whether the scheme identifies a SIP or SIPS URI.
+func (scheme URIScheme) IsSIP() bool {
+	return scheme == SchemeSIP || scheme == SchemeSIPS
+}
+
 func AddressURI(value string) string {
 	value = strings.TrimSpace(value)
 	if value == "" {

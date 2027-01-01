@@ -659,7 +659,7 @@ func TestNetstackUDPEncapsulatedTransportsSupportSIPKeepalive(t *testing.T) {
 func TestNetstackSharedESPAssociationDispatchesByTransport(t *testing.T) {
 	tests := []struct {
 		name string
-		mode string
+		mode ipsecbase.Mode
 	}{
 		{name: "transport mode", mode: SecureModeTransport},
 		{name: "UDP encapsulated tunnel", mode: SecureModeUDPEncTunnel},
@@ -676,7 +676,7 @@ func TestNetstackSharedESPAssociationDispatchesByTransport(t *testing.T) {
 				outboundSPI: 0x2001, inboundSPI: inboundSPI,
 				encryption: esp.EncryptionNull, integrity: esp.IntegrityHMACSHA196,
 				integrityKey: []byte("0123456789abcdefghij"), associations: associations,
-				mode: tt.mode,
+				mode: string(tt.mode),
 			}
 			tcpConfig := base
 			tcpConfig.protocol = packet.ProtocolTCP
@@ -712,7 +712,7 @@ func TestNetstackSharedESPAssociationDispatchesByTransport(t *testing.T) {
 					t.Fatalf("secureTunnelNextHeader() error = %v", err)
 				}
 			}
-			codec := secureESPCodec(inboundSPI, base.encryption, nil, base.integrity, base.integrityKey, [4]byte{})
+			codec := secureESPCodec(inboundSPI, esp.EncryptionAlgorithm(base.encryption), nil, base.integrity, base.integrityKey, [4]byte{})
 			sealed, err := codec.Encode(esp.Packet{SPI: inboundSPI, Sequence: 1, NextHeader: nextHeader, Payload: payload})
 			if err != nil {
 				t.Fatalf("ESP Encode() error = %v", err)
@@ -1181,7 +1181,7 @@ func TestNetstackSecureTCPCloseProtectsFIN(t *testing.T) {
 		t.Fatalf("Close() error = %v", err)
 	}
 
-	codec := secureESPCodec(clientConfig.OutboundSPI, clientConfig.Encryption, clientConfig.EncryptionKey, clientConfig.Integrity, clientConfig.IntegrityKey, clientConfig.OutboundSalt)
+	codec := secureESPCodec(clientConfig.OutboundSPI, esp.EncryptionAlgorithm(clientConfig.Encryption), clientConfig.EncryptionKey, clientConfig.Integrity, clientConfig.IntegrityKey, clientConfig.OutboundSalt)
 	for _, pkt := range clientSession.snapshotWrites() {
 		if pkt.TCP != nil {
 			t.Fatalf("Close() emitted plaintext TCP flags %#x", pkt.TCP.Flags)

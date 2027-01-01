@@ -15,6 +15,15 @@ type IMSPDNProvider interface {
 	OpenIMSPDN(ctx context.Context, req PDNRequest) (PDNSession, error)
 }
 
+// PDNType identifies the IP address families requested for an IMS PDN.
+type PDNType string
+
+const (
+	PDNTypeIPv4   PDNType = "ipv4"
+	PDNTypeIPv6   PDNType = "ipv6"
+	PDNTypeIPv4v6 PDNType = DefaultPDNType
+)
+
 // PDNRequest contains the normalized IMS APN and IP family preference.
 type PDNRequest struct {
 	APN     string

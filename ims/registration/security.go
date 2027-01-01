@@ -16,6 +16,8 @@ import (
 	"github.com/damonto/ims-go/ims/security"
 	"github.com/damonto/ims-go/ims/session"
 	"github.com/damonto/ims-go/ims/sip"
+	"github.com/damonto/ims-go/ipsec"
+	"github.com/damonto/ims-go/ipsec/esp"
 )
 
 type attachmentDrain struct {
@@ -110,14 +112,14 @@ func reauthResponseTransports(outbound session.Transport, inbound []session.Tran
 	if outbound == nil {
 		return nil
 	}
-	protocol := sip.TransportToken(outbound.LocalAddr())
+	protocol := sip.TransportForAddr(outbound.LocalAddr())
 	transports := make([]session.Transport, 0, len(inbound)+1)
 	for _, transport := range inbound {
-		if strings.EqualFold(sip.TransportToken(transport.LocalAddr()), protocol) {
+		if sip.TransportForAddr(transport.LocalAddr()) == protocol {
 			transports = append(transports, transport)
 		}
 	}
-	if strings.EqualFold(protocol, "TCP") {
+	if protocol == sip.TransportTCP {
 		transports = append([]session.Transport{outbound}, transports...)
 	}
 	return uniqueSessionTransports(transports)
@@ -635,17 +637,18 @@ func (s *Registrar) commitReauthentication(challenge security.Challenge, authori
 		realm = strings.TrimPrefix(s.State().RegisterURI, "sip:")
 	}
 	authorizationHeader = registerAuthorizationHeaderName(authorizationHeader)
+	algorithm, _ := security.ParseAKAAlgorithm(challenge.Algorithm)
 	s.mu.Lock()
 	s.flow = flow.clone()
 	s.authRealm = realm
 	s.authNonce = challenge.Nonce
-	s.authAlgorithm = challenge.Algorithm
+	s.authAlgorithm = algorithm
 	s.authQOP = challenge.QOP
 	s.authOpaque = challenge.Opaque
 	s.authHeader = authorizationHeader
 	s.authNonceCount = 1
 	s.authDigestNonce = challenge.Nonce
-	s.authDigestAlgorithm = challenge.Algorithm
+	s.authDigestAlgorithm = algorithm
 	s.authDigestPassword = password
 	s.authCK = append([]byte(nil), ck...)
 	s.authIK = append([]byte(nil), ik...)
@@ -687,7 +690,7 @@ func (s *Registrar) openRegisterSecurity(ctx context.Context) (*registerSecurity
 
 func (s *Registrar) addReliableOutboundTransport(ctx context.Context, registration *registerSecurity, verify *security.Param, flow Flow) {
 	if registration == nil || registration.outbound == nil || s.cfg.DialSecureTCP == nil ||
-		!strings.EqualFold(sip.TransportToken(registration.outbound.LocalAddr()), "UDP") {
+		sip.TransportForAddr(registration.outbound.LocalAddr()) != sip.TransportUDP {
 		return
 	}
 	reliable, err := s.cfg.DialSecureTCP(ctx, secureTransportConfigWithKeys(secureConfigParams{
@@ -782,7 +785,7 @@ func sameSessionEndpoint(transport session.Transport, local, remote net.Addr) bo
 
 func secureDatagramTransport(transports []session.Transport) session.Transport {
 	for _, transport := range transports {
-		if transport != nil && strings.EqualFold(sip.TransportToken(transport.LocalAddr()), "UDP") {
+		if transport != nil && sip.TransportForAddr(transport.LocalAddr()) == sip.TransportUDP {
 			return transport
 		}
 	}
@@ -857,38 +860,35 @@ func secureDatagramConfigWithKeys(params secureConfigParams) session.SecureUDPCo
 }
 
 func secureInnerLocalIP(verify *security.Param, contactHost string) net.IP {
-	if verify == nil || !strings.EqualFold(verify.Mod, "UDP-enc-tun") {
+	if verify == nil || !ipsec.ModeMatches(verify.Mod, ipsec.ModeUDPEncTunnel) {
 		return nil
 	}
 	return net.ParseIP(strings.TrimSpace(contactHost))
 }
 
 func espEncryptionKey(ealg string, ck []byte) []byte {
-	if strings.EqualFold(strings.TrimSpace(ealg), "null") {
+	if esp.EncryptionAlgorithm(strings.ToLower(strings.TrimSpace(ealg))) == esp.EncryptionNull {
 		return nil
 	}
 	return append([]byte(nil), ck...)
 }
 
 func espIntegrityKey(alg string, ck, ik []byte) []byte {
-	switch strings.ToLower(strings.TrimSpace(alg)) {
-	case "hmac-md5-96":
+	algorithm, _ := security.ParseIntegrityAlgorithm(alg)
+	switch algorithm {
+	case esp.IntegrityHMACMD596, esp.IntegrityAESGMAC, esp.IntegrityAESGMACUS:
 		return append([]byte(nil), ik...)
-	case "hmac-sha-1-96", "hmac-sha1-96":
+	case esp.IntegrityHMACSHA196RFC:
 		key := append([]byte(nil), ik...)
 		if len(key) == 16 {
 			key = append(key, 0, 0, 0, 0)
 		}
 		return key
-	case "hmac-sha-2-256-128", "hmac-sha2-256-128", "hmac-sha256-128":
+	case esp.IntegrityHMACSHA256RFC:
 		key := make([]byte, 0, len(ck)+len(ik))
 		key = append(key, ck...)
 		key = append(key, ik...)
 		return kdf33220(key, 0x5a, []byte("HMAC-SHA2-256-128"))
-	case "aes-gmac", "aes-gmac-us":
-		return append([]byte(nil), ik...)
-	case "null":
-		return nil
 	default:
 		return nil
 	}
@@ -900,11 +900,13 @@ func espSalt(verify *security.Param, ck, ik []byte, uniqueBits byte) [4]byte {
 	}
 	var fc byte
 	var label string
+	integrity := esp.IntegrityAlgorithm(strings.ToLower(verify.Alg))
+	encryption := esp.EncryptionAlgorithm(strings.ToLower(verify.EAlg))
 	switch {
-	case strings.EqualFold(verify.Alg, "aes-gmac"), strings.EqualFold(verify.Alg, "aes-gmac-us"):
+	case integrity == esp.IntegrityAESGMAC, integrity == esp.IntegrityAESGMACUS:
 		fc = 0x58
 		label = "AES_GMAC_SALT"
-	case strings.EqualFold(verify.EAlg, "aes-gcm"), strings.EqualFold(verify.EAlg, "aes-gcm-us"):
+	case encryption == esp.EncryptionAESGCM, encryption == esp.EncryptionAESGCMUS:
 		fc = 0x59
 		label = "AES_GCM_SALT"
 	default:
@@ -916,8 +918,7 @@ func espSalt(verify *security.Param, ck, ik []byte, uniqueBits byte) [4]byte {
 	digest := kdf33220(key, fc, []byte(label))
 	var salt [4]byte
 	copy(salt[:], digest[len(digest)-4:])
-	if strings.HasSuffix(strings.ToLower(strings.TrimSpace(verify.Alg)), "-us") ||
-		strings.HasSuffix(strings.ToLower(strings.TrimSpace(verify.EAlg)), "-us") {
+	if integrity == esp.IntegrityAESGMACUS || encryption == esp.EncryptionAESGCMUS {
 		salt[len(salt)-1] ^= uniqueBits & 0x03
 	}
 	return salt
@@ -937,8 +938,8 @@ func kdf33220(key []byte, fc byte, params ...[]byte) []byte {
 }
 
 func (s *Registrar) dialSecureTransport(ctx context.Context, verify *security.Param, flow Flow, ck, ik []byte) (session.Transport, error) {
-	switch sip.TransportToken(s.sess.LocalAddr()) {
-	case "TCP":
+	switch sip.TransportForAddr(s.sess.LocalAddr()) {
+	case sip.TransportTCP:
 		if s.cfg.DialSecureTCP == nil {
 			return nil, errors.New("dialing secure IMS transport: TCP dialer is not configured")
 		}
@@ -1017,7 +1018,7 @@ func (s *Registrar) startSecureServerTransportsWithKeys(ctx context.Context, ver
 }
 
 func (s *Registrar) startSecureResponseTransportsWithKeys(ctx context.Context, verify *security.Param, flow Flow, outbound session.Transport, inboundTransports []session.Transport, ck, ik []byte) ([]session.Attachment, error) {
-	if outbound == nil || strings.EqualFold(sip.TransportToken(outbound.LocalAddr()), "UDP") {
+	if outbound == nil || sip.TransportForAddr(outbound.LocalAddr()) == sip.TransportUDP {
 		return nil, nil
 	}
 	if s.cfg.DialSecureUDP == nil {
@@ -1050,7 +1051,7 @@ func (s *Registrar) startSecureResponseTransportsWithKeys(ctx context.Context, v
 	return []session.Attachment{attachment, route}, nil
 }
 
-func selectSecurityServer(values []string, offered security.Params, requiredMode string) (*security.Param, []string, error) {
+func selectSecurityServer(values []string, offered security.Params, requiredMode ipsec.Mode) (*security.Param, []string, error) {
 	raw := make([]string, 0, len(values))
 	params := make(security.Params, 0, len(values))
 	for _, value := range values {
@@ -1083,7 +1084,7 @@ func selectSecurityServer(values []string, offered security.Params, requiredMode
 		}
 		qValues[q] = struct{}{}
 		if hasSharedSA && securityAssociationEmpty(param) &&
-			(requiredMode == "" || strings.EqualFold(param.Mod, requiredMode)) {
+			(requiredMode == "" || ipsec.ModeMatches(param.Mod, requiredMode)) {
 			param.PortC = sharedSA.portC
 			param.PortS = sharedSA.portS
 			param.SPIC = sharedSA.spiC
@@ -1091,7 +1092,7 @@ func selectSecurityServer(values []string, offered security.Params, requiredMode
 		}
 		normalized, ok := security.NormalizeParam(param)
 		if !ok ||
-			(requiredMode != "" && !strings.EqualFold(normalized.Mod, requiredMode)) ||
+			(requiredMode != "" && !ipsec.ModeMatches(normalized.Mod, requiredMode)) ||
 			!securityMechanismOffered(normalized, offered) {
 			continue
 		}
@@ -1115,11 +1116,11 @@ type securityServerAssociation struct {
 	spiS  uint32
 }
 
-func sharedSecurityServerAssociation(params security.Params, mode string) (securityServerAssociation, bool) {
+func sharedSecurityServerAssociation(params security.Params, mode ipsec.Mode) (securityServerAssociation, bool) {
 	var shared securityServerAssociation
 	found := false
 	for _, param := range params {
-		if mode != "" && !strings.EqualFold(param.Mod, mode) {
+		if mode != "" && !ipsec.ModeMatches(param.Mod, mode) {
 			continue
 		}
 		if !securityAssociationComplete(param) {
@@ -1242,13 +1243,13 @@ func newSecurityClient(registerPort int, algorithms ipsecAlgorithms) security.Pa
 	serverSPI := randomNonZeroUint32Except(clientSPI)
 	integrity, encryption := preferredIPSecAlgorithms(algorithms)
 	return security.Param{
-		Mechanism: "ipsec-3gpp",
+		Mechanism: string(security.MechanismIPSec3GPP),
 		Alg:       integrity,
 		EAlg:      encryption,
 		Mod:       algorithms.modes[0],
 		PortC:     clientPort,
 		PortS:     serverPort,
-		Prot:      "esp",
+		Prot:      security.ProtocolESP,
 		SPIC:      clientSPI,
 		SPIS:      serverSPI,
 	}
@@ -1270,10 +1271,10 @@ func securityClientCapabilitiesForModes(base security.Param, algorithms ipsecAlg
 	params := make(security.Params, 0, len(algorithms.integrity)*len(algorithms.encryption)*len(modes))
 	for _, integrity := range algorithms.integrity {
 		for _, encryption := range algorithms.encryption {
+			if !security.CompatibleIPSecAlgorithms(esp.IntegrityAlgorithm(integrity), esp.EncryptionAlgorithm(encryption)) {
+				continue
+			}
 			for _, mode := range modes {
-				if !compatibleIPSecAlgorithms(integrity, encryption) {
-					continue
-				}
 				param := base
 				param.Alg = integrity
 				param.EAlg = encryption
@@ -1288,7 +1289,7 @@ func securityClientCapabilitiesForModes(base security.Param, algorithms ipsecAlg
 func preferredIPSecAlgorithms(algorithms ipsecAlgorithms) (string, string) {
 	for _, integrity := range algorithms.integrity {
 		for _, encryption := range algorithms.encryption {
-			if compatibleIPSecAlgorithms(integrity, encryption) {
+			if security.CompatibleIPSecAlgorithms(esp.IntegrityAlgorithm(integrity), esp.EncryptionAlgorithm(encryption)) {
 				return integrity, encryption
 			}
 		}
@@ -1299,23 +1300,6 @@ func preferredIPSecAlgorithms(algorithms ipsecAlgorithms) (string, string) {
 func hasCompatibleIPSecAlgorithms(integrity, encryption []string) bool {
 	alg, ealg := preferredIPSecAlgorithms(ipsecAlgorithms{integrity: integrity, encryption: encryption})
 	return alg != "" && ealg != ""
-}
-
-func compatibleIPSecAlgorithms(integrity, encryption string) bool {
-	integrity = strings.ToLower(strings.TrimSpace(integrity))
-	encryption = strings.ToLower(strings.TrimSpace(encryption))
-	switch {
-	case integrity == "null":
-		return encryption == "aes-gcm" || encryption == "aes-gcm-us"
-	case encryption == "aes-gcm" || encryption == "aes-gcm-us":
-		return false
-	case integrity == "aes-gmac" || integrity == "aes-gmac-us":
-		return encryption == "null"
-	case integrity == "hmac-md5-96" || integrity == "hmac-sha-1-96" || integrity == "hmac-sha2-256-128":
-		return encryption == "null" || encryption == "aes-cbc"
-	default:
-		return false
-	}
 }
 
 func reauthSecurityClient(current, peer security.Param, registerPort int) security.Param {
@@ -1358,7 +1342,7 @@ func validateReauthenticationSecurityServer(current Flow, selected *security.Par
 	if selected.PortC == current.SecurityVerify.PortC {
 		return errors.New("applying re-authentication Security-Server: protected client port did not change")
 	}
-	if strings.EqualFold(current.SecurityVerify.Mod, "UDP-enc-tun") && !strings.EqualFold(selected.Mod, "UDP-enc-tun") {
+	if ipsec.ModeMatches(current.SecurityVerify.Mod, ipsec.ModeUDPEncTunnel) && !ipsec.ModeMatches(selected.Mod, ipsec.ModeUDPEncTunnel) {
 		return errors.New("applying re-authentication Security-Server: UDP encapsulated tunnel mode was not preserved")
 	}
 	if selected.SPIC == current.SecurityVerify.SPIC || selected.SPIC == current.SecurityVerify.SPIS ||

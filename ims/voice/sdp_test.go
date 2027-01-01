@@ -20,6 +20,25 @@ func unmarshalSDP(data []byte) (sdpOffer, error) {
 	return offer, nil
 }
 
+func TestRTPMapCodecNames(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want AudioCodec
+	}{
+		{"amrwb", CodecAMRWB},
+		{"AMR-WB", CodecAMRWB},
+		{"TeLePhOnE-EvEnT", CodecTelephoneEvent},
+		{"X-Example", "X-Example"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, codec, err := parseRTPMap("a=rtpmap:104 " + tc.name + "/16000")
+			if err != nil || codec.Name != tc.want {
+				t.Fatalf("rtpmap codec = %q, %v, want %q", codec.Name, err, tc.want)
+			}
+		})
+	}
+}
+
 func TestBuildSDPOffer(t *testing.T) {
 	cfg, err := (Config{}).Normalized()
 	if err != nil {
@@ -1333,10 +1352,10 @@ func TestBuildSDPOfferIncludesQoSPreconditions(t *testing.T) {
 func TestBuildSDPPreconditionUpdateUsesConfirmedState(t *testing.T) {
 	tests := []struct {
 		name             string
-		answerLocalQoS   string
-		localQoS         string
+		answerLocalQoS   qosStatus
+		localQoS         qosStatus
 		direction        MediaDirection
-		wantRemoteStatus string
+		wantRemoteStatus qosStatus
 	}{
 		{name: "local resources not ready", answerLocalQoS: qosStatusNone, localQoS: qosStatusNone, direction: MediaDirectionRecvOnly, wantRemoteStatus: qosStatusNone},
 		{name: "both resources ready", answerLocalQoS: qosStatusSendRecv, localQoS: qosStatusSendRecv, direction: MediaDirectionSendRecv, wantRemoteStatus: qosStatusSendRecv},
@@ -1358,7 +1377,7 @@ func TestBuildSDPPreconditionUpdateUsesConfirmedState(t *testing.T) {
 				"a=rtpmap:104 AMR-WB/16000\r\n" +
 				"a=rtpmap:110 telephone-event/16000\r\n" +
 				"a=ptime:20\r\n" +
-				"a=curr:qos local " + tt.answerLocalQoS + "\r\n" +
+				"a=curr:qos local " + string(tt.answerLocalQoS) + "\r\n" +
 				"a=curr:qos remote none\r\n" +
 				"a=des:qos mandatory local sendrecv\r\n" +
 				"a=des:qos optional remote sendrecv\r\n"))
@@ -1388,8 +1407,8 @@ func TestBuildSDPPreconditionUpdateUsesConfirmedState(t *testing.T) {
 				"a=rtpmap:110 telephone-event/16000",
 				"a=fmtp:110 0-15",
 				"a=" + string(tt.direction),
-				"a=curr:qos local " + tt.localQoS,
-				"a=curr:qos remote " + tt.wantRemoteStatus,
+				"a=curr:qos local " + string(tt.localQoS),
+				"a=curr:qos remote " + string(tt.wantRemoteStatus),
 				"a=des:qos mandatory local sendrecv",
 				"a=des:qos mandatory remote sendrecv",
 			} {
@@ -1407,10 +1426,10 @@ func TestBuildSDPPreconditionUpdateUsesConfirmedState(t *testing.T) {
 func TestBuildSDPAnswerPreconditionConfirmation(t *testing.T) {
 	tests := []struct {
 		name             string
-		remoteLocalQoS   string
-		localQoS         string
-		wantLocalStatus  string
-		wantRemoteStatus string
+		remoteLocalQoS   qosStatus
+		localQoS         qosStatus
+		wantLocalStatus  qosStatus
+		wantRemoteStatus qosStatus
 		wantConf         bool
 	}{
 		{
@@ -1458,7 +1477,7 @@ func TestBuildSDPAnswerPreconditionConfirmation(t *testing.T) {
 				"m=audio 50000 RTP/AVP 104 110\r\n" +
 				"a=rtpmap:104 AMR-WB/16000\r\n" +
 				"a=rtpmap:110 telephone-event/16000\r\n" +
-				"a=curr:qos local " + tt.remoteLocalQoS + "\r\n" +
+				"a=curr:qos local " + string(tt.remoteLocalQoS) + "\r\n" +
 				"a=curr:qos remote none\r\n" +
 				"a=des:qos mandatory local sendrecv\r\n" +
 				"a=des:qos optional remote sendrecv\r\n"))
@@ -1475,8 +1494,8 @@ func TestBuildSDPAnswerPreconditionConfirmation(t *testing.T) {
 			}
 			text := string(body)
 			for _, want := range []string{
-				"a=curr:qos local " + tt.wantLocalStatus + "\r\n",
-				"a=curr:qos remote " + tt.wantRemoteStatus + "\r\n",
+				"a=curr:qos local " + string(tt.wantLocalStatus) + "\r\n",
+				"a=curr:qos remote " + string(tt.wantRemoteStatus) + "\r\n",
 			} {
 				if !strings.Contains(text, want) {
 					t.Fatalf("SDP answer missing %q:\n%s", want, text)
@@ -1557,8 +1576,8 @@ func TestParseCurrentQoS(t *testing.T) {
 	tests := []struct {
 		name       string
 		line       string
-		wantScope  string
-		wantStatus string
+		wantScope  qosScope
+		wantStatus qosStatus
 		wantOK     bool
 	}{
 		{name: "local", line: "a=curr:qos local none", wantScope: "local", wantStatus: qosStatusNone, wantOK: true},
@@ -1583,9 +1602,9 @@ func TestParseDesiredQoS(t *testing.T) {
 	tests := []struct {
 		name          string
 		line          string
-		wantStrength  string
-		wantScope     string
-		wantDirection string
+		wantStrength  qosStrength
+		wantScope     qosScope
+		wantDirection qosStatus
 		wantOK        bool
 	}{
 		{name: "sendrecv", line: "a=des:qos mandatory local sendrecv", wantStrength: qosStrengthMandatory, wantScope: "local", wantDirection: qosStatusSendRecv, wantOK: true},
@@ -1609,8 +1628,8 @@ func TestUnmarshalSDPCurrentQoS(t *testing.T) {
 	tests := []struct {
 		name        string
 		attributes  string
-		wantLocal   string
-		wantRemote  string
+		wantLocal   qosStatus
+		wantRemote  qosStatus
 		wantConfirm bool
 	}{
 		{
@@ -1682,7 +1701,7 @@ func TestUnmarshalSDPRejectsUnsupportedPreconditions(t *testing.T) {
 		name         string
 		attribute    string
 		wantTyped    bool
-		wantStrength string
+		wantStrength qosStrength
 	}{
 		{
 			name:         "end to end QoS",
@@ -1728,7 +1747,7 @@ func TestUnmarshalSDPRejectsUnsupportedPreconditions(t *testing.T) {
 func TestBuildSDPAnswerConfirmsUnknownMandatoryLocalPrecondition(t *testing.T) {
 	tests := []struct {
 		name        string
-		current     string
+		current     qosStatus
 		wantConfirm bool
 	}{
 		{name: "confirmation required", current: qosStatusNone, wantConfirm: true},
@@ -1743,7 +1762,7 @@ func TestBuildSDPAnswerConfirmsUnknownMandatoryLocalPrecondition(t *testing.T) {
 				"t=0 0\r\n" +
 				"m=audio 50000 RTP/AVP 104\r\n" +
 				"a=rtpmap:104 AMR-WB/16000\r\n" +
-				"a=curr:foo local " + tt.current + "\r\n" +
+				"a=curr:foo local " + string(tt.current) + "\r\n" +
 				"a=des:foo mandatory local send\r\n"))
 			if err != nil {
 				t.Fatalf("unmarshalSDP() error = %v", err)
@@ -1758,7 +1777,7 @@ func TestBuildSDPAnswerConfirmsUnknownMandatoryLocalPrecondition(t *testing.T) {
 			}
 			text := string(body)
 			for _, want := range []string{
-				"a=curr:foo remote " + invertQoSStatus(tt.current) + "\r\n",
+				"a=curr:foo remote " + string(invertQoSStatus(tt.current)) + "\r\n",
 				"a=des:foo mandatory remote recv\r\n",
 			} {
 				if !strings.Contains(text, want) {

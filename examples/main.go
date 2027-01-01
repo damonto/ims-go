@@ -41,10 +41,33 @@ const (
 	wfcUserActionPoll     = 10 * time.Second
 )
 
+type simDriver string
+
+const (
+	driverPCSC    simDriver = "pcsc"
+	driverAT      simDriver = "at"
+	driverCCIDTCP simDriver = "ccid-tcp"
+	driverQMI     simDriver = "qmi"
+	driverQRTR    simDriver = "qrtr"
+)
+
+func parseSIMDriver(value string) simDriver {
+	switch driver := simDriver(strings.ToLower(strings.TrimSpace(value))); driver {
+	case "at+csim", "serial":
+		return driverAT
+	case "tcp-ccid":
+		return driverCCIDTCP
+	case driverPCSC, driverAT, driverCCIDTCP, driverQMI, driverQRTR:
+		return driver
+	default:
+		return simDriver(value)
+	}
+}
+
 type options struct {
 	carrierConfigDir string
 	debug            bool
-	driverKind       string
+	driverKind       simDriver
 	listReaders      bool
 	readerName       string
 	device           string
@@ -102,7 +125,7 @@ func parseFlags() options {
 	opt := options{}
 	flag.StringVar(&opt.carrierConfigDir, "carrier-config-dir", "", "directory containing caller-supplied ims.json and wfc.json")
 	flag.BoolVar(&opt.debug, "debug", false, "trace SIP, SIM and entitlement traffic on stderr (includes sensitive data)")
-	flag.StringVar(&opt.driverKind, "driver", "pcsc", "driver kind: pcsc, ccid-tcp, at, qmi, or qrtr")
+	driver := flag.String("driver", string(driverPCSC), "driver kind: pcsc, ccid-tcp, at, qmi, or qrtr")
 	flag.BoolVar(&opt.listReaders, "list-readers", false, "list available PC/SC readers and exit")
 	flag.StringVar(&opt.readerName, "reader", "", "PC/SC reader name; required for -driver pcsc")
 	flag.StringVar(&opt.device, "device", "", "AT+CSIM serial device, QMI modem path, or ccid-tcp host:port")
@@ -139,6 +162,7 @@ func parseFlags() options {
 	flag.StringVar(&opt.sendText, "send-text", "", "text body for one test SMS")
 	flag.StringVar(&opt.ussdCode, "ussd", "", "USSD code to dial, for example *100#")
 	flag.Parse()
+	opt.driverKind = parseSIMDriver(*driver)
 	return opt
 }
 
@@ -181,7 +205,7 @@ func run(opt options) error {
 	defer stop()
 
 	if opt.listReaders {
-		if !strings.EqualFold(strings.TrimSpace(opt.driverKind), "pcsc") {
+		if opt.driverKind != driverPCSC {
 			return errors.New("listing readers: -list-readers requires -driver pcsc")
 		}
 		return listCCIDReaders(ctx)
@@ -552,8 +576,8 @@ func availableCCIDReaders(ctx context.Context) ([]string, error) {
 }
 
 func openDriver(ctx context.Context, opt options) (usimcard.Reader, error) {
-	switch strings.ToLower(strings.TrimSpace(opt.driverKind)) {
-	case "pcsc":
+	switch opt.driverKind {
+	case driverPCSC:
 		if opt.readerName == "" {
 			readers, err := wwanccid.ListReaders(ctx)
 			if err != nil {
@@ -569,7 +593,7 @@ func openDriver(ctx context.Context, opt options) (usimcard.Reader, error) {
 			return nil, fmt.Errorf("opening pcsc driver: %w", err)
 		}
 		return openAPDUReader(tx)
-	case "at", "at+csim", "serial":
+	case driverAT:
 		if opt.device == "" {
 			return nil, errors.New("opening AT driver: -device is required")
 		}
@@ -578,7 +602,7 @@ func openDriver(ctx context.Context, opt options) (usimcard.Reader, error) {
 			return nil, fmt.Errorf("opening AT driver: %w", err)
 		}
 		return openAPDUReader(tx)
-	case "ccid-tcp", "tcp-ccid":
+	case driverCCIDTCP:
 		if opt.device == "" {
 			return nil, errors.New("opening CCID TCP driver: -device host:port is required")
 		}
@@ -587,7 +611,7 @@ func openDriver(ctx context.Context, opt options) (usimcard.Reader, error) {
 			return nil, fmt.Errorf("opening CCID TCP driver: %w", err)
 		}
 		return drv, nil
-	case "qmi":
+	case driverQMI:
 		if opt.device == "" {
 			return nil, errors.New("opening QMI driver: -device is required")
 		}
@@ -596,7 +620,7 @@ func openDriver(ctx context.Context, opt options) (usimcard.Reader, error) {
 			return nil, fmt.Errorf("opening QMI driver: %w", err)
 		}
 		return drv, nil
-	case "qrtr":
+	case driverQRTR:
 		drv, err := openQCOMQRTRReader(ctx, opt.slot)
 		if err != nil {
 			return nil, fmt.Errorf("opening QRTR driver: %w", err)

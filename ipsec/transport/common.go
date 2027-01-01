@@ -17,8 +17,8 @@ import (
 )
 
 const (
-	SecureModeTransport    = "trans"
-	SecureModeUDPEncTunnel = "UDP-enc-tun"
+	SecureModeTransport    = ipsecbase.ModeTransport
+	SecureModeUDPEncTunnel = ipsecbase.ModeUDPEncTunnel
 
 	standardSIPPort                    = 5060
 	standardSecureSIPPort              = 5061
@@ -34,9 +34,9 @@ func randomUint32() uint32 {
 	return binary.BigEndian.Uint32(buf)
 }
 
-func secureEncryption(value string) (string, error) {
+func secureEncryption(value string) (esp.EncryptionAlgorithm, error) {
 	value = strings.ToLower(strings.TrimSpace(value))
-	switch value {
+	switch esp.EncryptionAlgorithm(value) {
 	case "", esp.EncryptionNull:
 		return esp.EncryptionNull, nil
 	case esp.EncryptionAESCBC:
@@ -47,13 +47,13 @@ func secureEncryption(value string) (string, error) {
 	return "", fmt.Errorf("unsupported encryption %q", value)
 }
 
-func secureMode(value string) (string, error) {
+func secureMode(value string) (ipsecbase.Mode, error) {
 	value = strings.TrimSpace(value)
-	if value == "" || strings.EqualFold(value, SecureModeTransport) {
+	if value == "" {
 		return SecureModeTransport, nil
 	}
-	if strings.EqualFold(value, SecureModeUDPEncTunnel) {
-		return SecureModeUDPEncTunnel, nil
+	if mode, ok := ipsecbase.ParseMode(value); ok {
+		return mode, nil
 	}
 	return "", fmt.Errorf("unsupported ipsec mode %q", value)
 }
@@ -92,9 +92,9 @@ func espIntegrityDisabled(value string) bool {
 	return value == esp.IntegrityNone || value == esp.IntegrityNull
 }
 
-func validateSecureESPConfig(encryption, integrity string, encryptionKey, integrityKey []byte) error {
-	integrity = strings.ToLower(strings.TrimSpace(integrity))
-	switch integrity {
+func validateSecureESPConfig(encryption esp.EncryptionAlgorithm, integrity string, encryptionKey, integrityKey []byte) error {
+	algorithm := esp.IntegrityAlgorithm(strings.ToLower(strings.TrimSpace(integrity)))
+	switch algorithm {
 	case esp.IntegrityHMACMD596:
 		if len(integrityKey) != 16 {
 			return fmt.Errorf("HMAC-MD5 integrity key must be 16 bytes, got %d", len(integrityKey))
@@ -113,19 +113,19 @@ func validateSecureESPConfig(encryption, integrity string, encryptionKey, integr
 		}
 	case esp.IntegrityNone, esp.IntegrityNull:
 	default:
-		return fmt.Errorf("unsupported integrity %q", integrity)
+		return fmt.Errorf("unsupported integrity %q", algorithm)
 	}
 	if (encryption == esp.EncryptionAESCBC || encryption == esp.EncryptionAESGCM) && len(encryptionKey) != 16 {
 		return fmt.Errorf("AES encryption key must be 16 bytes, got %d", len(encryptionKey))
 	}
-	integrityDisabled := espIntegrityDisabled(integrity)
+	integrityDisabled := algorithm == esp.IntegrityNone || algorithm == esp.IntegrityNull
 	if encryption == esp.EncryptionAESGCM {
 		if !integrityDisabled {
 			return errors.New("AES-GCM requires null integrity")
 		}
 		return nil
 	}
-	if (strings.EqualFold(strings.TrimSpace(integrity), esp.IntegrityAESGMAC) || strings.EqualFold(strings.TrimSpace(integrity), esp.IntegrityAESGMACUS)) && encryption != esp.EncryptionNull {
+	if (algorithm == esp.IntegrityAESGMAC || algorithm == esp.IntegrityAESGMACUS) && encryption != esp.EncryptionNull {
 		return errors.New("AES-GMAC requires null encryption")
 	}
 	if integrityDisabled {
@@ -170,10 +170,10 @@ func secureAssociations(associations *SecurityAssociations) *SecurityAssociation
 	return NewSecurityAssociations()
 }
 
-func secureESPCodec(spi uint32, encryption string, encryptionKey []byte, integrity string, integrityKey []byte, salt [4]byte) esp.Codec {
+func secureESPCodec(spi uint32, encryption esp.EncryptionAlgorithm, encryptionKey []byte, integrity string, integrityKey []byte, salt [4]byte) esp.Codec {
 	return esp.Codec{
 		SPI:           spi,
-		Encryption:    encryption,
+		Encryption:    string(encryption),
 		EncryptionKey: append([]byte(nil), encryptionKey...),
 		Integrity:     integrity,
 		IntegrityKey:  append([]byte(nil), integrityKey...),
@@ -181,7 +181,7 @@ func secureESPCodec(spi uint32, encryption string, encryptionKey []byte, integri
 	}
 }
 
-func secureInnerPacket(localIP, remoteIP net.IP, mode string, payload []byte) (packet.InnerPacket, error) {
+func secureInnerPacket(localIP, remoteIP net.IP, mode ipsecbase.Mode, payload []byte) (packet.InnerPacket, error) {
 	switch mode {
 	case SecureModeUDPEncTunnel:
 		outer := packet.UDPSegment{
@@ -205,7 +205,7 @@ func secureInnerPacket(localIP, remoteIP net.IP, mode string, payload []byte) (p
 	}
 }
 
-func secureESPPayload(pkt packet.InnerPacket, mode string) ([]byte, bool) {
+func secureESPPayload(pkt packet.InnerPacket, mode ipsecbase.Mode) ([]byte, bool) {
 	switch mode {
 	case SecureModeUDPEncTunnel:
 		udp := pkt.UDP
@@ -235,7 +235,7 @@ func secureESPPayload(pkt packet.InnerPacket, mode string) ([]byte, bool) {
 	}
 }
 
-func secureOuterDestinationMatches(pkt packet.InnerPacket, localIP net.IP, mode string) bool {
+func secureOuterDestinationMatches(pkt packet.InnerPacket, localIP net.IP, mode ipsecbase.Mode) bool {
 	if mode != SecureModeUDPEncTunnel {
 		return true
 	}

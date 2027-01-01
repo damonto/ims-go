@@ -110,7 +110,7 @@ func connectRetryPolicy(err error) (delay time.Duration, blocked bool) {
 		case *pcscfRetryError:
 			// The earliest available address supersedes individual REGISTER waits.
 			return max(delay, time.Until(e.until)), false
-		case *retryDeadline:
+		case *initialSubscribeRetry:
 			return max(delay, time.Until(e.until)), false
 		case *wfcsetup.Error:
 			delay = max(delay, e.Result.RetryAfter)

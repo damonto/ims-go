@@ -10,6 +10,7 @@ import (
 
 	"github.com/damonto/ims-go/ims/security"
 	"github.com/damonto/ims-go/ims/sip"
+	"github.com/damonto/ims-go/ipsec"
 	usim "github.com/damonto/wwan-go/sim"
 )
 
@@ -32,15 +33,16 @@ func (s *Registrar) storeAuthChallenge(challenge security.Challenge, authorizati
 		realm = strings.TrimPrefix(s.State().RegisterURI, "sip:")
 	}
 	authorizationHeader = registerAuthorizationHeaderName(authorizationHeader)
+	algorithm, _ := security.ParseAKAAlgorithm(challenge.Algorithm)
 	s.mu.Lock()
-	if s.authDigestNonce != challenge.Nonce || !strings.EqualFold(s.authDigestAlgorithm, challenge.Algorithm) {
+	if s.authDigestNonce != challenge.Nonce || s.authDigestAlgorithm != algorithm {
 		s.authDigestNonce = ""
 		s.authDigestAlgorithm = ""
 		s.authDigestPassword = ""
 	}
 	s.authRealm = realm
 	s.authNonce = challenge.Nonce
-	s.authAlgorithm = challenge.Algorithm
+	s.authAlgorithm = algorithm
 	s.authQOP = challenge.QOP
 	s.authOpaque = challenge.Opaque
 	s.authHeader = authorizationHeader
@@ -63,7 +65,7 @@ func (s *Registrar) currentAuthChallenge() security.Challenge {
 	return security.Challenge{
 		Realm:     realm,
 		Nonce:     s.authNonce,
-		Algorithm: s.authAlgorithm,
+		Algorithm: string(s.authAlgorithm),
 		QOP:       s.authQOP,
 		Opaque:    s.authOpaque,
 	}
@@ -144,39 +146,43 @@ func (s *Registrar) calculateDigestRegisterAuthorization(challenge security.Chal
 }
 
 func (s *Registrar) currentDigestCredential(nonce, algorithm string) (string, bool) {
-	normalized, ok := security.NormalizeAKAAlgorithm(algorithm)
+	normalized, ok := security.ParseAKAAlgorithm(algorithm)
 	if !ok {
 		return "", false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.authDigestPassword == "" || s.authDigestNonce != nonce || !strings.EqualFold(s.authDigestAlgorithm, normalized) {
+	if s.authDigestPassword == "" || s.authDigestNonce != nonce || s.authDigestAlgorithm != normalized {
 		return "", false
 	}
 	return s.authDigestPassword, true
 }
 
 func (s *Registrar) storeDigestCredential(algorithm, nonce, password string, ck, ik []byte) {
+	normalized, _ := security.ParseAKAAlgorithm(algorithm)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if password != "" {
-		s.authDigestAlgorithm = algorithm
+		s.authDigestAlgorithm = normalized
 		s.authDigestNonce = nonce
 		s.authDigestPassword = password
 	}
-	if !registerUsesTLSAKA(algorithm) && len(ik) != 0 {
+	if normalized == security.AlgorithmAKAv2SHA256 {
+		return
+	}
+	if len(ik) != 0 {
 		s.authIK = append([]byte(nil), ik...)
 	}
-	if !registerUsesTLSAKA(algorithm) && len(ck) != 0 {
+	if len(ck) != 0 {
 		s.authCK = append([]byte(nil), ck...)
 	}
 }
 
 func (s *Registrar) applyRegisterChallenge(resp sip.Message) (security.Challenge, error) {
 	flow := s.CurrentFlow()
-	requiredMode := ""
+	var requiredMode ipsec.Mode
 	if flow.SecurityVerify != nil {
-		requiredMode = flow.SecurityVerify.Mod
+		requiredMode = ipsec.Mode(flow.SecurityVerify.Mod)
 	}
 	parsed, err := parseRegisterChallenge(resp, flow.SecurityClients, requiredMode)
 	if err != nil {
@@ -187,13 +193,13 @@ func (s *Registrar) applyRegisterChallenge(resp sip.Message) (security.Challenge
 	return parsed.challenge, nil
 }
 
-func parseRegisterChallenge(resp sip.Message, offered security.Params, requiredMode string) (registerAuthChallenge, error) {
+func parseRegisterChallenge(resp sip.Message, offered security.Params, requiredMode ipsec.Mode) (registerAuthChallenge, error) {
 	parsed, err := selectRegisterChallengeForResponse(resp)
 	if err != nil {
 		return registerAuthChallenge{}, err
 	}
 	challenge := parsed.challenge
-	if challenge.Algorithm == security.AlgorithmAKAv2SHA256 {
+	if registerUsesTLSAKA(challenge.Algorithm) {
 		if !securityServerSupportsTLS(resp.HeadersByName("Security-Server")) {
 			return registerAuthChallenge{}, errors.New("applying Security-Server: AKAv2-SHA-256 requires tls security mechanism")
 		}
@@ -204,9 +210,9 @@ func parseRegisterChallenge(resp sip.Message, offered security.Params, requiredM
 		if err != nil {
 			return registerAuthChallenge{}, fmt.Errorf("applying registration NAT information: %w", err)
 		}
-		requiredMode = "trans"
+		requiredMode = ipsec.ModeTransport
 		if behindNAT {
-			requiredMode = "UDP-enc-tun"
+			requiredMode = ipsec.ModeUDPEncTunnel
 			parsed.publicContactHost = publicHost
 		}
 	}

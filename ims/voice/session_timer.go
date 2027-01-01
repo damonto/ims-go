@@ -105,10 +105,18 @@ func (c *Call) handleReINVITE(ctx context.Context, req session.Request) error {
 			addTokenHeader(&resp, "Require", preconditionOption)
 		}
 	}
+	c.mu.Lock()
+	wait := c.awaitInviteACKLocked(req, resp)
+	c.mu.Unlock()
 	if err := c.endpoint.sess.WriteResponse(ctx, req, resp); err != nil {
+		c.mu.Lock()
+		if c.pendingACK == wait {
+			c.stopInviteACKLocked()
+		}
+		c.mu.Unlock()
 		return fmt.Errorf("handling re-INVITE: %w", err)
 	}
-	c.startInviteOKRetransmit(req, resp)
+	c.startInviteOKRetransmit(req, wait)
 	if len(answer) != 0 {
 		c.mu.Lock()
 		c.localSDP = append([]byte(nil), answer...)
@@ -166,7 +174,7 @@ func (c *Call) refreshSession() {
 	c.mu.Unlock()
 
 	req := snap.buildSessionRefreshRequest(c.nextCSeq(), timer)
-	clearLocalINVITEPending := c.markLocalINVITEPending(req.Method())
+	clearLocalINVITEPending := c.markLocalINVITEPending(req.RequestMethod())
 	defer clearLocalINVITEPending()
 
 	ctx, cancel := c.endpoint.backgroundContext()
@@ -186,7 +194,7 @@ func (c *Call) refreshSession() {
 		c.mu.Lock()
 		c.refreshGlareRetried = false
 		c.mu.Unlock()
-		if req.Method() == "INVITE" {
+		if req.RequestMethod() == sip.MethodInvite {
 			c.updateRemoteTargetFromResponse(resp)
 			if err := c.applyMediaReINVITEAnswer(ctx, req.Body, resp); err != nil {
 				c.endpoint.emitError(fmt.Errorf("refreshing session timer: %w", err))
@@ -202,7 +210,7 @@ func (c *Call) refreshSession() {
 		}
 	case resp.StatusCode() == sipStatusRequestTimeout || resp.StatusCode() == sipStatusCallTransactionDoesNotExist:
 		c.terminateAfterSessionRefreshFailure()
-	case resp.StatusCode() == sipStatusRequestPending && req.Method() == "INVITE":
+	case resp.StatusCode() == sipStatusRequestPending && req.RequestMethod() == sip.MethodInvite:
 		if c.markSessionRefreshGlareRetry() {
 			c.retrySessionRefreshAfterGlare()
 			return
@@ -252,7 +260,7 @@ func (c *Call) exchangeSessionRefresh(ctx context.Context, req sip.Message) (sip
 	defer cancel()
 	var opts session.ExchangeOptions
 	var ack sip.Message
-	if req.Method() == "INVITE" {
+	if req.RequestMethod() == sip.MethodInvite {
 		c.mu.Lock()
 		snap := c.dialogSnapshot()
 		c.mu.Unlock()
@@ -316,7 +324,7 @@ func (c *Call) sessionRefreshRetryRequest(req sip.Message, minSE int) sip.Messag
 	retry.Body = append([]byte(nil), req.Body...)
 	state := c.endpoint.reg.State()
 	retry.Headers.Set("Via", sip.BuildVia(sip.TransportToken(c.endpoint.sess.LocalAddr()), state.ContactHost, state.MessagePort, sip.RandomAlphaNum(15)))
-	retry.Headers.Set("CSeq", fmt.Sprintf("%d %s", c.nextCSeq(), req.Method()))
+	retry.SetRequestCSeq(c.nextCSeq())
 	retry.Headers.Set("Min-SE", strconv.Itoa(minSE))
 	sessionExpires, ok := parseSessionExpiresHeader(retry.Header("Session-Expires"))
 	if !ok {
@@ -479,7 +487,6 @@ func sessionRefreshDelay(timer sessionTimerState) time.Duration {
 }
 
 func (c *Call) handleReINVITEGlare(ctx context.Context, req session.Request) (bool, error) {
-	cseq := sip.CSeqNumber(req.Message.Header("CSeq"))
 	c.mu.Lock()
 	switch {
 	case c.localINVITEPending:
@@ -490,7 +497,6 @@ func (c *Call) handleReINVITEGlare(ctx context.Context, req session.Request) (bo
 		return true, c.endpoint.writeRetryAfter(ctx, req, sipStatusServerInternalError, "Server Internal Error", rand.IntN(11))
 	default:
 		c.remoteINVITEPending = true
-		c.remoteINVITECSeq = cseq
 		c.mu.Unlock()
 		return false, nil
 	}
@@ -499,12 +505,11 @@ func (c *Call) handleReINVITEGlare(ctx context.Context, req session.Request) (bo
 func (c *Call) clearRemoteINVITEPending() {
 	c.mu.Lock()
 	c.remoteINVITEPending = false
-	c.remoteINVITECSeq = 0
 	c.mu.Unlock()
 }
 
-func (c *Call) markLocalINVITEPending(method string) func() {
-	if method != "INVITE" {
+func (c *Call) markLocalINVITEPending(method sip.Method) func() {
+	if method != sip.MethodInvite {
 		return func() {}
 	}
 	c.mu.Lock()

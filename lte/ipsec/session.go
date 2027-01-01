@@ -14,7 +14,6 @@ import (
 
 	ipsecbase "github.com/damonto/ims-go/ipsec"
 	"github.com/damonto/ims-go/ipsec/packet"
-	"github.com/damonto/ims-go/ipsec/transport"
 )
 
 const (
@@ -119,8 +118,12 @@ func (s *Session) Enable(ctx context.Context, mode string) error {
 	if s.closed {
 		return errors.New("enabling LTE IPsec session: session is closed")
 	}
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "", transport.SecureModeTransport:
+	if strings.TrimSpace(mode) == "" {
+		mode = ipsecbase.ModeTransport
+	}
+	encapsulation, _ := ipsecbase.ParseMode(mode)
+	switch encapsulation {
+	case ipsecbase.ModeTransport:
 		if s.espConn != nil {
 			return nil
 		}
@@ -129,9 +132,9 @@ func (s *Session) Enable(ctx context.Context, mode string) error {
 			return fmt.Errorf("enabling LTE IPsec transport mode: %w", err)
 		}
 		s.espConn = conn
-		s.startReadLoop(conn, transport.SecureModeTransport)
+		s.startReadLoop(conn, encapsulation)
 		return nil
-	case strings.ToLower(transport.SecureModeUDPEncTunnel):
+	case ipsecbase.ModeUDPEncTunnel:
 		if s.udpConn != nil {
 			return nil
 		}
@@ -140,7 +143,7 @@ func (s *Session) Enable(ctx context.Context, mode string) error {
 			return fmt.Errorf("enabling LTE IPsec UDP encapsulation: %w", err)
 		}
 		s.udpConn = conn
-		s.startReadLoop(conn, transport.SecureModeUDPEncTunnel)
+		s.startReadLoop(conn, encapsulation)
 		return nil
 	default:
 		return fmt.Errorf("enabling LTE IPsec session: unsupported mode %q", mode)
@@ -252,7 +255,7 @@ func (s *Session) Close() error {
 	return closeErr
 }
 
-func (s *Session) startReadLoop(conn packetConn, mode string) {
+func (s *Session) startReadLoop(conn packetConn, mode ipsecbase.Mode) {
 	s.wg.Go(func() {
 		buf := make([]byte, maxIPPacketLength)
 		for {
@@ -287,9 +290,9 @@ func (s *Session) startReadLoop(conn packetConn, mode string) {
 	})
 }
 
-func (s *Session) inboundPacket(mode string, peer net.Addr, data []byte, local net.Addr) (packet.InnerPacket, error) {
+func (s *Session) inboundPacket(mode ipsecbase.Mode, peer net.Addr, data []byte, local net.Addr) (packet.InnerPacket, error) {
 	switch mode {
-	case transport.SecureModeTransport:
+	case ipsecbase.ModeTransport:
 		peerIP := addrIP(peer)
 		if len(peerIP) == 0 || !peerIP.Equal(s.remoteIP) {
 			return packet.InnerPacket{}, fmt.Errorf("unexpected ESP peer %v", peer)
@@ -300,7 +303,7 @@ func (s *Session) inboundPacket(mode string, peer net.Addr, data []byte, local n
 			DstIP:    append(net.IP(nil), s.localIP...),
 			Payload:  append([]byte(nil), data...),
 		}}, nil
-	case transport.SecureModeUDPEncTunnel:
+	case ipsecbase.ModeUDPEncTunnel:
 		peerUDP, ok := peer.(*net.UDPAddr)
 		if !ok || peerUDP == nil || peerUDP.Port != udpEncapPort || !peerUDP.IP.Equal(s.remoteIP) {
 			return packet.InnerPacket{}, fmt.Errorf("unexpected UDP-encapsulated ESP peer %v", peer)

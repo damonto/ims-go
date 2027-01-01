@@ -20,8 +20,8 @@ func (c *Call) mediaBearerReadyLocked() bool {
 	// Incoming preconditions can confirm a bearer before ConfigureRemote
 	// has moved the transport to the corresponding peer.
 	return c.bearerLost != nil && bearerStatus(c.bearerLost) == nil &&
-		c.mediaResource == c.qosMediaResource &&
-		c.mediaResource == newMediaResourceKey(c.localPort, c.media)
+		c.mediaFlow != nil && c.mediaFlow.key == c.qosMediaResource &&
+		c.qosMediaResource == newMediaResourceKey(c.localPort, c.media)
 }
 
 func (c *Call) invalidateMediaBearerLocked() {

@@ -325,10 +325,8 @@ func envelopeEndpoint(value string) endpoint {
 	if uri == "" {
 		return endpoint{}
 	}
-	switch lower := strings.ToLower(uri); {
-	case strings.HasPrefix(lower, "tel:"):
-		return endpoint{Number: identity.MSISDN(uri), URI: uri}
-	case strings.HasPrefix(lower, "sip:"), strings.HasPrefix(lower, "sips:"):
+	switch scheme, _ := sip.CutURIScheme(uri); scheme {
+	case sip.SchemeTEL, sip.SchemeSIP, sip.SchemeSIPS:
 		return endpoint{Number: identity.MSISDN(uri), URI: uri}
 	default:
 		return endpoint{Number: uri}

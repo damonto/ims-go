@@ -75,7 +75,7 @@ func (s *Endpoint) sdpAnswer(offer []byte) ([]byte, error) {
 }
 
 func buildCancel(invite sip.Message) sip.Message {
-	cancelMsg := sip.NewRequest("CANCEL", sip.RequestURI(invite))
+	cancelMsg := sip.MethodCancel.NewRequest(sip.RequestURI(invite))
 	cancelMsg.Headers.Add("Via", invite.Header("Via"))
 	cancelMsg.Headers.Add("Max-Forwards", nonEmpty(invite.Header("Max-Forwards"), strconv.Itoa(sip.DefaultMaxForwards)))
 	for _, route := range invite.HeadersByName("Route") {
@@ -87,7 +87,7 @@ func buildCancel(invite sip.Message) sip.Message {
 	cancelMsg.Headers.Add("From", invite.Header("From"))
 	cancelMsg.Headers.Add("To", invite.Header("To"))
 	cancelMsg.Headers.Add("Call-ID", invite.Header("Call-ID"))
-	cancelMsg.Headers.Add("CSeq", fmt.Sprintf("%d CANCEL", sip.CSeqNumber(invite.Header("CSeq"))))
+	cancelMsg.SetRequestCSeq(sip.CSeqNumber(invite.Header("CSeq")))
 	if securityVerify := strings.TrimSpace(invite.Header("Security-Verify")); securityVerify != "" {
 		cancelMsg.Headers.Add("Security-Verify", securityVerify)
 	}
@@ -111,8 +111,7 @@ func dialogContactURI(msg sip.Message) (string, error) {
 		return "", fmt.Errorf("contact field count is %d, want 1", len(contacts))
 	}
 	uri := strings.TrimSpace(sip.AddressURI(contacts[0]))
-	lowerURI := strings.ToLower(uri)
-	if !strings.HasPrefix(lowerURI, "sip:") && !strings.HasPrefix(lowerURI, "sips:") {
+	if scheme, _ := sip.CutURIScheme(uri); !scheme.IsSIP() {
 		return "", errors.New("contact must contain a SIP or SIPS URI")
 	}
 	return uri, nil

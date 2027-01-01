@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
@@ -77,6 +78,22 @@ type Config struct {
 	AKAReauthLifetime time.Duration
 
 	defaultRetries bool
+}
+
+// Clone copies the proposal and retransmission settings. The socket and callbacks are shared.
+func (c Config) Clone() Config {
+	c.DHGroups = slices.Clone(c.DHGroups)
+	c.IKEEncryption = slices.Clone(c.IKEEncryption)
+	c.IKEEncryptionKeyLens = slices.Clone(c.IKEEncryptionKeyLens)
+	c.IKEEncryptionAESCTRKeyLens = slices.Clone(c.IKEEncryptionAESCTRKeyLens)
+	c.IKEIntegrity = slices.Clone(c.IKEIntegrity)
+	c.IKEPRF = slices.Clone(c.IKEPRF)
+	c.ChildEncryption = slices.Clone(c.ChildEncryption)
+	c.ChildEncryptionKeyLens = slices.Clone(c.ChildEncryptionKeyLens)
+	c.ChildEncryptionAESCTRKeyLens = slices.Clone(c.ChildEncryptionAESCTRKeyLens)
+	c.ChildIntegrity = slices.Clone(c.ChildIntegrity)
+	c.IKERetransmitDelays = slices.Clone(c.IKERetransmitDelays)
+	return c
 }
 
 const (

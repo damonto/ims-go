@@ -17,6 +17,35 @@ type Message struct {
 	Body      []byte
 }
 
+// Method identifies a SIP request method, including extension methods.
+type Method string
+
+const (
+	MethodACK       Method = "ACK"
+	MethodBYE       Method = "BYE"
+	MethodCancel    Method = "CANCEL"
+	MethodInfo      Method = "INFO"
+	MethodInvite    Method = "INVITE"
+	MethodMessage   Method = "MESSAGE"
+	MethodNotify    Method = "NOTIFY"
+	MethodOptions   Method = "OPTIONS"
+	MethodPRACK     Method = "PRACK"
+	MethodPublish   Method = "PUBLISH"
+	MethodRegister  Method = "REGISTER"
+	MethodSubscribe Method = "SUBSCRIBE"
+	MethodUpdate    Method = "UPDATE"
+)
+
+// NewRequest builds a request with this method on the start line.
+func (method Method) NewRequest(uri string) Message {
+	return NewRequest(string(method), uri)
+}
+
+// Canonical returns the uppercase spelling used for case-insensitive dispatch.
+func (method Method) Canonical() Method {
+	return Method(strings.ToUpper(string(method)))
+}
+
 var (
 	_ encoding.TextMarshaler   = Headers{}
 	_ encoding.TextUnmarshaler = (*Headers)(nil)
@@ -42,9 +71,27 @@ func (m Message) Method() string {
 	return method
 }
 
+// RequestMethod returns the uppercase request method for dispatch or an empty value for a response.
+func (m Message) RequestMethod() Method {
+	method := m.Method()
+	if strings.EqualFold(method, "SIP/2.0") {
+		return ""
+	}
+	return Method(method).Canonical()
+}
+
+// CSeqMethod returns the uppercase method from the CSeq header.
+func (m Message) CSeqMethod() Method {
+	return Method(CSeqMethod(m.Header("CSeq"))).Canonical()
+}
+
+// SetRequestCSeq sets a request's CSeq using the method spelling on its start line.
+func (m *Message) SetRequestCSeq(number int64) {
+	m.Headers.Set("CSeq", strconv.FormatInt(number, 10)+" "+m.Method())
+}
+
 func (m Message) IsRequest() bool {
-	version, _, _ := strings.Cut(m.StartLine, " ")
-	return !strings.EqualFold(version, "SIP/2.0")
+	return !strings.EqualFold(m.Method(), "SIP/2.0")
 }
 
 func (m Message) StatusCode() int {
@@ -111,7 +158,8 @@ func (m Message) Validate() error {
 		return err
 	}
 	required := []string{"Via", "From", "To", "Call-ID", "CSeq"}
-	if m.IsRequest() {
+	request := m.IsRequest()
+	if request {
 		required = append(required, "Max-Forwards")
 	}
 	for _, name := range required {
@@ -123,23 +171,20 @@ func (m Message) Validate() error {
 			return fmt.Errorf("validating SIP message: multiple %s headers", name)
 		}
 	}
-	if m.IsRequest() {
+	seq, err := ParseCSeq(m.Header("CSeq"))
+	if err != nil {
+		return err
+	}
+	if seq.Number >= 1<<31 {
+		return fmt.Errorf("validating SIP CSeq %d: sequence number must be less than 2^31", seq.Number)
+	}
+	if request {
 		if _, err := strconv.ParseUint(strings.TrimSpace(m.Header("Max-Forwards")), 10, 32); err != nil {
 			return fmt.Errorf("validating SIP Max-Forwards %q: %w", m.Header("Max-Forwards"), err)
 		}
-		if !strings.EqualFold(CSeqMethod(m.Header("CSeq")), m.Method()) {
-			return fmt.Errorf("validating SIP message: CSeq method %q does not match %q", CSeqMethod(m.Header("CSeq")), m.Method())
+		if seq.Method.Canonical() != m.RequestMethod() {
+			return fmt.Errorf("validating SIP message: CSeq method %q does not match %q", seq.Method, m.Method())
 		}
-	}
-	cseqFields := strings.Fields(m.Header("CSeq"))
-	if len(cseqFields) != 2 {
-		return fmt.Errorf("validating SIP CSeq %q: expected number and method", m.Header("CSeq"))
-	}
-	if !isSIPToken(cseqFields[1]) {
-		return fmt.Errorf("validating SIP CSeq method %q: invalid method", cseqFields[1])
-	}
-	if _, err := strconv.ParseUint(cseqFields[0], 10, 31); err != nil {
-		return fmt.Errorf("validating SIP CSeq %q: %w", m.Header("CSeq"), err)
 	}
 	return nil
 }
@@ -211,6 +256,39 @@ func SetRequestURI(msg *Message, uri string) {
 	}
 	parts[1] = uri
 	msg.StartLine = strings.Join(parts, " ")
+}
+
+// CSeq pairs a sequence number with the case-sensitive method from the wire.
+type CSeq struct {
+	Number uint32
+	Method Method
+}
+
+// ParseCSeq parses the header field syntax in RFC 3261 section 20.16.
+// Message.Validate also applies the sequence limit in section 8.1.1.5.
+func ParseCSeq(value string) (CSeq, error) {
+	fields := strings.Fields(value)
+	if len(fields) != 2 {
+		return CSeq{}, fmt.Errorf("parsing SIP CSeq %q: expected number and method", value)
+	}
+	number, err := strconv.ParseUint(fields[0], 10, 32)
+	if err != nil {
+		return CSeq{}, fmt.Errorf("parsing SIP CSeq %q: %w", value, err)
+	}
+	if !isSIPToken(fields[1]) {
+		return CSeq{}, fmt.Errorf("parsing SIP CSeq: invalid method %q", fields[1])
+	}
+	return CSeq{Number: uint32(number), Method: Method(fields[1])}, nil
+}
+
+// AppendText appends the sequence number and the original method spelling.
+func (seq CSeq) AppendText(dst []byte) ([]byte, error) {
+	if !isSIPToken(string(seq.Method)) {
+		return nil, fmt.Errorf("encoding SIP CSeq: invalid method %q", seq.Method)
+	}
+	dst = strconv.AppendUint(dst, uint64(seq.Number), 10)
+	dst = append(dst, ' ')
+	return append(dst, seq.Method...), nil
 }
 
 func CSeqNumber(value string) int64 {

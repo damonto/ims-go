@@ -41,18 +41,14 @@ func (l sdpConnectionLine) AppendText(dst []byte) ([]byte, error) {
 	if !strings.EqualFold(network, sdpNetworkIN) {
 		return nil, fmt.Errorf("building voice SDP: invalid connection network %q", l.Network)
 	}
-	addressType := strings.TrimSpace(l.AddressType)
+	addressType := sdpAddressType(strings.ToUpper(strings.TrimSpace(string(l.AddressType))))
 	if addressType == "" {
-		if l.IP.To4() == nil {
-			addressType = sdpAddressTypeIP6
-		} else {
-			addressType = sdpAddressTypeIP4
-		}
+		addressType = sdpAddressTypeForIP(l.IP)
 	}
 	if err := validateSDPConnectionAddress(addressType, l.IP); err != nil {
 		return nil, err
 	}
-	return fmt.Appendf(dst, "c=%s %s %s", sdpNetworkIN, strings.ToUpper(addressType), l.IP.String()), nil
+	return fmt.Appendf(dst, "c=%s %s %s", sdpNetworkIN, addressType, l.IP.String()), nil
 }
 
 func (l *sdpConnectionLine) UnmarshalText(text []byte) error {
@@ -65,27 +61,38 @@ func (l *sdpConnectionLine) UnmarshalText(text []byte) error {
 	if ip == nil {
 		return fmt.Errorf("parsing voice SDP: invalid connection address %q", fields[2])
 	}
-	if err := validateSDPConnectionAddress(fields[1], ip); err != nil {
+	addressType := sdpAddressType(strings.ToUpper(fields[1]))
+	if err := validateSDPConnectionAddress(addressType, ip); err != nil {
 		return err
 	}
 	*l = sdpConnectionLine{
 		Network:     sdpNetworkIN,
-		AddressType: strings.ToUpper(fields[1]),
+		AddressType: addressType,
 		IP:          ip,
 	}
 	return nil
 }
 
-func validateSDPConnectionAddress(addressType string, ip net.IP) error {
-	switch {
-	case ip == nil:
+func sdpAddressTypeForIP(ip net.IP) sdpAddressType {
+	if ip.To4() != nil {
+		return sdpAddressTypeIP4
+	}
+	return sdpAddressTypeIP6
+}
+
+func validateSDPConnectionAddress(addressType sdpAddressType, ip net.IP) error {
+	if ip == nil {
 		return errors.New("building voice SDP: connection address is empty")
-	case strings.EqualFold(addressType, sdpAddressTypeIP4) && ip.To4() == nil:
-		return fmt.Errorf("parsing voice SDP: invalid connection IP4 address %q", ip.String())
-	case strings.EqualFold(addressType, sdpAddressTypeIP6) && ip.To4() != nil:
-		return fmt.Errorf("parsing voice SDP: invalid connection IP6 address %q", ip.String())
-	case !strings.EqualFold(addressType, sdpAddressTypeIP4) && !strings.EqualFold(addressType, sdpAddressTypeIP6):
-		return fmt.Errorf("parsing voice SDP: invalid connection address type %q", addressType)
+	}
+	return addressType.validate(ip, "connection")
+}
+
+func (addressType sdpAddressType) validate(ip net.IP, attribute string) error {
+	if addressType != sdpAddressTypeIP4 && addressType != sdpAddressTypeIP6 {
+		return fmt.Errorf("parsing voice SDP: invalid %s address type %q", attribute, addressType)
+	}
+	if addressType != sdpAddressTypeForIP(ip) {
+		return fmt.Errorf("parsing voice SDP: invalid %s %s address %q", attribute, addressType, ip.String())
 	}
 	return nil
 }
@@ -242,14 +249,21 @@ func parseNonNegativeDecimal(value string) (int, bool) {
 	return n, true
 }
 
-func parseRTCPBandwidth(line string) (string, int, bool, error) {
+type rtcpBandwidthModifier string
+
+const (
+	rtcpBandwidthSender   rtcpBandwidthModifier = "RS"
+	rtcpBandwidthReceiver rtcpBandwidthModifier = "RR"
+)
+
+func parseRTCPBandwidth(line string) (rtcpBandwidthModifier, int, bool, error) {
 	value := strings.TrimPrefix(line, "b=")
 	left, right, ok := strings.Cut(value, ":")
 	if !ok {
 		return "", 0, false, nil
 	}
-	modifier := strings.ToUpper(strings.TrimSpace(left))
-	if modifier != "RS" && modifier != "RR" {
+	modifier := rtcpBandwidthModifier(strings.ToUpper(strings.TrimSpace(left)))
+	if modifier != rtcpBandwidthSender && modifier != rtcpBandwidthReceiver {
 		return "", 0, false, nil
 	}
 	bandwidth, ok := parseNonNegativeDecimal(right)
@@ -271,20 +285,15 @@ func parseRTCPAttribute(line string) (int, net.IP, error) {
 	if len(fields) == 1 {
 		return port, nil, nil
 	}
-	if !strings.EqualFold(fields[1], "IN") {
+	if !strings.EqualFold(fields[1], sdpNetworkIN) {
 		return 0, nil, fmt.Errorf("parsing voice SDP: invalid rtcp network type %q", fields[1])
 	}
 	ip := net.ParseIP(fields[3])
 	if ip == nil {
 		return 0, nil, fmt.Errorf("parsing voice SDP: invalid rtcp address %q", fields[3])
 	}
-	switch {
-	case strings.EqualFold(fields[2], sdpAddressTypeIP4) && ip.To4() == nil:
-		return 0, nil, fmt.Errorf("parsing voice SDP: invalid rtcp IP4 address %q", fields[3])
-	case strings.EqualFold(fields[2], sdpAddressTypeIP6) && ip.To4() != nil:
-		return 0, nil, fmt.Errorf("parsing voice SDP: invalid rtcp IP6 address %q", fields[3])
-	case !strings.EqualFold(fields[2], sdpAddressTypeIP4) && !strings.EqualFold(fields[2], sdpAddressTypeIP6):
-		return 0, nil, fmt.Errorf("parsing voice SDP: invalid rtcp address type %q", fields[2])
+	if err := sdpAddressType(strings.ToUpper(fields[2])).validate(ip, "rtcp"); err != nil {
+		return 0, nil, err
 	}
 	return port, ip, nil
 }

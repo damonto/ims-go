@@ -9,6 +9,7 @@ import (
 	"time"
 
 	imssession "github.com/damonto/ims-go/ims/session"
+	"github.com/damonto/ims-go/ims/sip"
 	imsvoice "github.com/damonto/ims-go/ims/voice"
 	ipsectransport "github.com/damonto/ims-go/ipsec/transport"
 	swutunnel "github.com/damonto/ims-go/swu/tunnel"
@@ -97,10 +98,10 @@ func (a *voWiFiAccess) pcscfInfo() swutunnel.Info {
 }
 
 func (a *voWiFiAccess) openSIPTransport(ctx context.Context, cfg accessIMSConfig, pcscfIPs []net.IP) (imssession.Transport, net.IP, error) {
-	if cfg.Transport == "udp" {
+	if cfg.Transport == sip.TransportUDP {
 		return a.dialPCSCFUDP(ctx, pcscfIPs)
 	}
-	if cfg.Transport != "tcp" {
+	if cfg.Transport != sip.TransportTCP {
 		return nil, nil, fmt.Errorf("opening IMS transport: unsupported transport %q", cfg.Transport)
 	}
 	return a.dialPCSCFTCP(ctx, pcscfIPs)
@@ -169,7 +170,7 @@ func (a *voWiFiAccess) openSecurity(selectedPCSCF net.IP, cfg accessIMSConfig, a
 			Associations:  associations,
 		})
 	}
-	if cfg.Transport == "tcp" {
+	if cfg.Transport == sip.TransportTCP {
 		security.ListenSecureTCP = func(ctx context.Context, secureCfg imssession.SecureTCPConfig) (imssession.Transport, error) {
 			return a.netstack.ListenSecureTCP(ctx, ipsectransport.SecureTCPConfig{
 				InnerLocalIP: secureCfg.InnerLocalIP,

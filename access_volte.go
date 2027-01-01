@@ -10,6 +10,7 @@ import (
 	"time"
 
 	imssession "github.com/damonto/ims-go/ims/session"
+	"github.com/damonto/ims-go/ims/sip"
 	imsvoice "github.com/damonto/ims-go/ims/voice"
 	ipsectransport "github.com/damonto/ims-go/ipsec/transport"
 	"github.com/damonto/ims-go/lte"
@@ -126,7 +127,7 @@ func (a *voLTEAccess) OpenIMS(ctx context.Context, cfg accessIMSConfig) (imsAcce
 		SIP: transport,
 		OpenReliableSIP: func(ctx context.Context) (imssession.Transport, error) {
 			reliableCfg := cfg
-			reliableCfg.Transport = "tcp"
+			reliableCfg.Transport = sip.TransportTCP
 			return a.openSIPTransportTo(ctx, reliableCfg, route)
 		},
 		Security: a.openSecurity(route.RemoteIP, ipsecSession, netstack),
@@ -178,7 +179,7 @@ func (a *voLTEAccess) openSIPTransportTo(ctx context.Context, cfg accessIMSConfi
 		remotePort = defaultSIPServerPort
 	}
 	switch cfg.Transport {
-	case "tcp":
+	case sip.TransportTCP:
 		local := &net.TCPAddr{IP: append(net.IP(nil), route.LocalIP...)}
 		remote := &net.TCPAddr{IP: append(net.IP(nil), route.RemoteIP...), Port: remotePort}
 		conn, err := a.network.DialTCP(ctx, local, remote)
@@ -190,7 +191,7 @@ func (a *voLTEAccess) openSIPTransportTo(ctx context.Context, cfg accessIMSConfi
 			return nil, errors.Join(fmt.Errorf("opening tcp transport: %w", err), conn.Close())
 		}
 		return transport, nil
-	case "udp":
+	case sip.TransportUDP:
 		local := &net.UDPAddr{IP: append(net.IP(nil), route.LocalIP...)}
 		remote := &net.UDPAddr{IP: append(net.IP(nil), route.RemoteIP...), Port: remotePort}
 		conn, err := a.network.ListenUDP(ctx, local)
@@ -362,10 +363,10 @@ func applyVoLTEPDNConfig(cfg lte.Config, info lte.PDNInfo) lte.PDNInfo {
 	if len(cfg.PCSCFIPs) != 0 {
 		info.PCSCFIPs = cloneNetIPs(cfg.PCSCFIPs)
 	}
-	switch cfg.PDNType {
-	case "ipv4":
+	switch lte.PDNType(cfg.PDNType) {
+	case lte.PDNTypeIPv4:
 		info.LocalIPv6 = nil
-	case "ipv6":
+	case lte.PDNTypeIPv6:
 		info.LocalIPv4 = nil
 	}
 	return info

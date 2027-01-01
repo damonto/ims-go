@@ -359,90 +359,106 @@ func normalizeDigits(value string) string {
 }
 
 func (c Config) withIMSProfile(profile imsProfile, card Card) Config {
-	if c.usesVoWiFi() {
-		wifi := c.Access.VoWiFi
-		if wifi.EPDG == "" {
-			wifi.EPDG = firstNonEmpty(profile.EPDG, profile.EPDGAddresses...)
-		}
+	if c.Access.VoWiFi != nil {
+		wifi := *c.Access.VoWiFi
+		wifi.applyTunnelProfile(profile, c.IMS.SIPServerPort)
+		c.Access.VoWiFi = &wifi
+	}
+	c.applyRegistrationProfile(profile, card)
+	c.smsRequestStatusReport = profile.EnableSMSDeliveryReports
+	if len(c.IMS.Voice.GeolocationPIDFInvite) == 0 {
+		c.IMS.Voice.GeolocationPIDFInvite = cloneInts(profile.IMSGeolocationPIDFInvite)
+	}
+	if c.IMS.Voice.RequestURIFormat == "" {
+		c.IMS.Voice.RequestURIFormat = profile.IMSRequestURIFormat
+	}
+	return c.withIMSVoiceProfile(profile.IMSVoice)
+}
 
-		if wifi.Tunnel.InitialPort == 0 {
-			wifi.Tunnel.InitialPort = profile.InitialPort
-		}
-		if wifi.Tunnel.NATTPort == 0 {
-			wifi.Tunnel.NATTPort = profile.NATTPort
-		}
-		if wifi.Tunnel.SIPPort == 0 {
-			wifi.Tunnel.SIPPort = firstNonZero(c.IMS.SIPServerPort, profile.SIPPort, profile.IMSSIPServerPort)
-		}
-		if len(wifi.Tunnel.DHGroups) == 0 {
-			wifi.Tunnel.DHGroups = cloneUint16s(profile.DHGroups)
-		}
-		if len(wifi.Tunnel.IKEEncryption) == 0 {
-			wifi.Tunnel.IKEEncryption = cloneUint16s(profile.IKEEncryption)
-		}
-		if len(wifi.Tunnel.IKEEncryptionKeyLens) == 0 {
-			wifi.Tunnel.IKEEncryptionKeyLens = cloneUint16s(profile.IKEEncryptionKeyLens)
-		}
-		if len(wifi.Tunnel.IKEEncryptionAESCTRKeyLens) == 0 {
-			wifi.Tunnel.IKEEncryptionAESCTRKeyLens = cloneUint16s(profile.IKEEncryptionAESCTRKeyLens)
-		}
-		if len(wifi.Tunnel.IKEIntegrity) == 0 {
-			wifi.Tunnel.IKEIntegrity = cloneUint16s(profile.IKEIntegrity)
-		}
-		if len(wifi.Tunnel.IKEPRF) == 0 {
-			wifi.Tunnel.IKEPRF = cloneUint16s(profile.IKEPRF)
-		}
-		if len(wifi.Tunnel.ChildEncryption) == 0 {
-			wifi.Tunnel.ChildEncryption = cloneUint16s(profile.ChildEncryption)
-		}
-		if len(wifi.Tunnel.ChildEncryptionKeyLens) == 0 {
-			wifi.Tunnel.ChildEncryptionKeyLens = cloneUint16s(profile.ChildEncryptionKeyLens)
-		}
-		if len(wifi.Tunnel.ChildEncryptionAESCTRKeyLens) == 0 {
-			wifi.Tunnel.ChildEncryptionAESCTRKeyLens = cloneUint16s(profile.ChildEncryptionAESCTRKeyLens)
-		}
-		if len(wifi.Tunnel.ChildIntegrity) == 0 {
-			wifi.Tunnel.ChildIntegrity = cloneUint16s(profile.ChildIntegrity)
-		}
-		if profile.ChildSAMultipleProposals {
-			wifi.Tunnel.ChildSAMultipleProposals = true
-		}
-		if wifi.Tunnel.PCSCFIPv4ConfigAttribute == 0 {
-			wifi.Tunnel.PCSCFIPv4ConfigAttribute = profile.PCSCFIPv4ConfigAttribute
-		}
-		if wifi.Tunnel.PCSCFIPv6ConfigAttribute == 0 {
-			wifi.Tunnel.PCSCFIPv6ConfigAttribute = profile.PCSCFIPv6ConfigAttribute
-		}
-		if wifi.Tunnel.NATKeepaliveInterval == 0 {
-			wifi.Tunnel.NATKeepaliveInterval = imsProfileDurationValue(profile.NATKeepaliveInterval)
-		}
-		if wifi.Tunnel.LivenessTimeout == 0 {
-			wifi.Tunnel.LivenessTimeout = profile.LivenessTimeout.Duration
-		}
-		if len(wifi.Tunnel.IKERetransmitDelays) == 0 {
-			wifi.Tunnel.IKERetransmitDelays = imsProfileIKEReTransmitDelays(profile)
-		}
-		if wifi.Tunnel.IKESALifetime == 0 {
-			wifi.Tunnel.IKESALifetime, wifi.Tunnel.IKESARekeyMargin = saLifetimeFromIMSProfile(
-				profile.IKESALifetime,
-				profile.IKESARekeySoftTime,
-				profile.IKESARekeyHardTime,
-				profile.IKESARekeyTime,
-			)
-		}
-		if wifi.Tunnel.ChildSALifetime == 0 {
-			wifi.Tunnel.ChildSALifetime, wifi.Tunnel.ChildSARekeyMargin = saLifetimeFromIMSProfile(
-				profile.ChildSALifetime,
-				profile.ChildSARekeySoftTime,
-				profile.ChildSARekeyHardTime,
-				profile.ChildSARekeyTime,
-			)
-		}
-		if !wifi.Tunnel.AddKEToChildSARekey {
-			wifi.Tunnel.AddKEToChildSARekey = profile.AddKEToChildSARekey
-		}
+func (wifi *VoWiFiConfig) applyTunnelProfile(profile imsProfile, sipPort int) {
+	if wifi.EPDG == "" {
+		wifi.EPDG = firstNonEmpty(profile.EPDG, profile.EPDGAddresses...)
 	}
 
+	if wifi.Tunnel.InitialPort == 0 {
+		wifi.Tunnel.InitialPort = profile.InitialPort
+	}
+	if wifi.Tunnel.NATTPort == 0 {
+		wifi.Tunnel.NATTPort = profile.NATTPort
+	}
+	if wifi.Tunnel.SIPPort == 0 {
+		wifi.Tunnel.SIPPort = firstNonZero(sipPort, profile.SIPPort, profile.IMSSIPServerPort)
+	}
+	if len(wifi.Tunnel.DHGroups) == 0 {
+		wifi.Tunnel.DHGroups = cloneUint16s(profile.DHGroups)
+	}
+	if len(wifi.Tunnel.IKEEncryption) == 0 {
+		wifi.Tunnel.IKEEncryption = cloneUint16s(profile.IKEEncryption)
+	}
+	if len(wifi.Tunnel.IKEEncryptionKeyLens) == 0 {
+		wifi.Tunnel.IKEEncryptionKeyLens = cloneUint16s(profile.IKEEncryptionKeyLens)
+	}
+	if len(wifi.Tunnel.IKEEncryptionAESCTRKeyLens) == 0 {
+		wifi.Tunnel.IKEEncryptionAESCTRKeyLens = cloneUint16s(profile.IKEEncryptionAESCTRKeyLens)
+	}
+	if len(wifi.Tunnel.IKEIntegrity) == 0 {
+		wifi.Tunnel.IKEIntegrity = cloneUint16s(profile.IKEIntegrity)
+	}
+	if len(wifi.Tunnel.IKEPRF) == 0 {
+		wifi.Tunnel.IKEPRF = cloneUint16s(profile.IKEPRF)
+	}
+	if len(wifi.Tunnel.ChildEncryption) == 0 {
+		wifi.Tunnel.ChildEncryption = cloneUint16s(profile.ChildEncryption)
+	}
+	if len(wifi.Tunnel.ChildEncryptionKeyLens) == 0 {
+		wifi.Tunnel.ChildEncryptionKeyLens = cloneUint16s(profile.ChildEncryptionKeyLens)
+	}
+	if len(wifi.Tunnel.ChildEncryptionAESCTRKeyLens) == 0 {
+		wifi.Tunnel.ChildEncryptionAESCTRKeyLens = cloneUint16s(profile.ChildEncryptionAESCTRKeyLens)
+	}
+	if len(wifi.Tunnel.ChildIntegrity) == 0 {
+		wifi.Tunnel.ChildIntegrity = cloneUint16s(profile.ChildIntegrity)
+	}
+	if profile.ChildSAMultipleProposals {
+		wifi.Tunnel.ChildSAMultipleProposals = true
+	}
+	if wifi.Tunnel.PCSCFIPv4ConfigAttribute == 0 {
+		wifi.Tunnel.PCSCFIPv4ConfigAttribute = profile.PCSCFIPv4ConfigAttribute
+	}
+	if wifi.Tunnel.PCSCFIPv6ConfigAttribute == 0 {
+		wifi.Tunnel.PCSCFIPv6ConfigAttribute = profile.PCSCFIPv6ConfigAttribute
+	}
+	if wifi.Tunnel.NATKeepaliveInterval == 0 {
+		wifi.Tunnel.NATKeepaliveInterval = imsProfileDurationValue(profile.NATKeepaliveInterval)
+	}
+	if wifi.Tunnel.LivenessTimeout == 0 {
+		wifi.Tunnel.LivenessTimeout = profile.LivenessTimeout.Duration
+	}
+	if len(wifi.Tunnel.IKERetransmitDelays) == 0 {
+		wifi.Tunnel.IKERetransmitDelays = imsProfileIKEReTransmitDelays(profile)
+	}
+	if wifi.Tunnel.IKESALifetime == 0 {
+		wifi.Tunnel.IKESALifetime, wifi.Tunnel.IKESARekeyMargin = saLifetimeFromIMSProfile(
+			profile.IKESALifetime,
+			profile.IKESARekeySoftTime,
+			profile.IKESARekeyHardTime,
+			profile.IKESARekeyTime,
+		)
+	}
+	if wifi.Tunnel.ChildSALifetime == 0 {
+		wifi.Tunnel.ChildSALifetime, wifi.Tunnel.ChildSARekeyMargin = saLifetimeFromIMSProfile(
+			profile.ChildSALifetime,
+			profile.ChildSARekeySoftTime,
+			profile.ChildSARekeyHardTime,
+			profile.ChildSARekeyTime,
+		)
+	}
+	if !wifi.Tunnel.AddKEToChildSARekey {
+		wifi.Tunnel.AddKEToChildSARekey = profile.AddKEToChildSARekey
+	}
+}
+
+func (c *Config) applyRegistrationProfile(profile imsProfile, card Card) {
 	if strings.TrimSpace(c.IMS.Transport) == "" {
 		c.IMS.Transport = profile.IMSTransport
 	}
@@ -450,7 +466,7 @@ func (c Config) withIMSProfile(profile imsProfile, card Card) Config {
 		c.IMS.HomeDomain = profile.IMSHomeDomain
 	}
 	if strings.TrimSpace(c.IMS.PublicIdentity) == "" {
-		c.IMS.PublicIdentity = renderIMSIdentity(profile.IMSPublicIdentity, c, card)
+		c.IMS.PublicIdentity = renderIMSIdentity(profile.IMSPublicIdentity, *c, card)
 	}
 	if strings.TrimSpace(c.IMS.PhoneContextDomain) == "" {
 		c.IMS.PhoneContextDomain = profile.IMSPhoneContextDomain
@@ -459,7 +475,7 @@ func (c Config) withIMSProfile(profile imsProfile, card Card) Config {
 		c.IMS.AccessNetworkInfo = profile.IMSAccessNetworkInfo
 	}
 	if strings.TrimSpace(c.IMS.UserAgent) == "" {
-		c.IMS.UserAgent = renderIMSUserAgent(profile.IMSUserAgent, c, profile)
+		c.IMS.UserAgent = renderIMSUserAgent(profile.IMSUserAgent, *c, profile)
 	}
 	if c.IMS.RegisterExpires == 0 {
 		c.IMS.RegisterExpires = profile.IMSRegisterExpires.Duration
@@ -477,17 +493,11 @@ func (c Config) withIMSProfile(profile imsProfile, card Card) Config {
 		c.IMS.IPSecEncryptionAlgorithms = cloneStrings(profile.IMSIPSecEncryptionAlgorithms)
 	}
 	c.IMS.IPSecModes = cloneStrings(profile.IMSIPSecModes)
-	if len(c.IMS.Voice.GeolocationPIDFInvite) == 0 {
-		c.IMS.Voice.GeolocationPIDFInvite = cloneInts(profile.IMSGeolocationPIDFInvite)
-	}
 	if len(c.IMS.GeolocationPIDFRegister) == 0 {
 		c.IMS.GeolocationPIDFRegister = cloneInts(profile.IMSGeolocationPIDFRegister)
 	}
 	if !c.IMS.UseTelURIForPIDFXML {
 		c.IMS.UseTelURIForPIDFXML = profile.IMSUseTelURIForPIDFXML
-	}
-	if c.IMS.Voice.RequestURIFormat == "" {
-		c.IMS.Voice.RequestURIFormat = profile.IMSRequestURIFormat
 	}
 	if c.IMS.SIPServerPort == 0 {
 		c.IMS.SIPServerPort = firstNonZero(profile.IMSSIPServerPort, profile.SIPPort)
@@ -516,9 +526,6 @@ func (c Config) withIMSProfile(profile imsProfile, card Card) Config {
 	if c.IMS.SIPTimers.TJ == 0 {
 		c.IMS.SIPTimers.TJ = profile.IMSSIPTimerJ.Duration
 	}
-	c.smsRequestStatusReport = profile.EnableSMSDeliveryReports
-	c = c.withIMSVoiceProfile(profile.IMSVoice)
-	return c
 }
 
 func (c Config) withIMSVoiceProfile(profile imsVoiceProfile) Config {
@@ -598,7 +605,7 @@ func imsProfileVoiceCodecs(profile imsVoiceProfile) []imsvoice.AudioCodecConfig 
 			Bitrate:      codec.Bitrate,
 			Bandwidth:    codec.Bandwidth,
 		}
-		if strings.EqualFold(string(codec.Name), string(imsvoice.CodecEVS)) {
+		if codec.Name.Canonical() == imsvoice.CodecEVS {
 			applyIMSVoiceEVSDescription(&voiceCodec, profile.EVSPayloadDescriptions)
 		}
 		out = append(out, voiceCodec)

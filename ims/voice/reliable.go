@@ -415,10 +415,14 @@ func (s dialogSnapshot) buildPRACKForResponse(resp sip.Message, cseq int64, remo
 		return sip.Message{}, err
 	}
 	targetURI := nonEmpty(remoteTarget, sip.AddressURI(resp.Header("Contact")), sip.AddressURI(resp.Header("To")), s.targetURI)
-	msg := sip.NewRequest("PRACK", targetURI)
-	s.addDialogHeaders(&msg, "PRACK", cseq)
+	msg := sip.MethodPRACK.NewRequest(targetURI)
+	s.addDialogHeaders(&msg, cseq)
 	msg.Headers.Set("To", nonEmpty(resp.Header("To"), s.remoteTo))
-	rack := rackHeader{rseq: int64(rseq), cseq: s.inviteSeq, method: "INVITE"}
+	seq, err := sip.ParseCSeq(resp.Header("CSeq"))
+	if err != nil {
+		return sip.Message{}, err
+	}
+	rack := rackHeader{rseq: int64(rseq), cseq: seq}
 	text, err := rack.MarshalText()
 	if err != nil {
 		return sip.Message{}, err
@@ -471,43 +475,33 @@ func (h rackHeader) MarshalText() ([]byte, error) {
 }
 
 func (h rackHeader) AppendText(dst []byte) ([]byte, error) {
-	if h.rseq <= 0 || h.rseq > sipSequenceMax {
-		return nil, fmt.Errorf("building PRACK: invalid RAck RSeq %d", h.rseq)
+	dst, err := rseqHeader(h.rseq).AppendText(dst)
+	if err != nil {
+		return nil, err
 	}
-	if h.cseq <= 0 || h.cseq > sipSequenceMax {
-		return nil, fmt.Errorf("building PRACK: invalid RAck CSeq %d", h.cseq)
-	}
-	method := strings.TrimSpace(h.method)
-	if method == "" {
-		return nil, fmt.Errorf("building PRACK: invalid RAck method %q", h.method)
-	}
-	return fmt.Appendf(dst, "%d %d %s", h.rseq, h.cseq, method), nil
+	return h.cseq.AppendText(append(dst, ' '))
 }
 
 func (h *rackHeader) UnmarshalText(text []byte) error {
-	value := string(text)
-	fields := strings.Fields(value)
-	if len(fields) != 3 {
+	value := strings.TrimSpace(string(text))
+	separator := strings.IndexAny(value, " \t\r\n")
+	if separator < 0 {
 		return fmt.Errorf("handling PRACK: invalid RAck %q", value)
 	}
-	rseq, err := strconv.ParseUint(fields[0], 10, 32)
+	rseq, err := strconv.ParseUint(value[:separator], 10, 32)
 	if err != nil || rseq == 0 {
 		return fmt.Errorf("handling PRACK: invalid RAck RSeq %q", value)
 	}
-	cseq, err := strconv.ParseUint(fields[1], 10, 32)
-	if err != nil || cseq == 0 {
-		return fmt.Errorf("handling PRACK: invalid RAck CSeq %q", value)
+	seq, err := sip.ParseCSeq(value[separator:])
+	if err != nil {
+		return fmt.Errorf("handling PRACK: %w", err)
 	}
-	method := strings.TrimSpace(fields[2])
-	if method == "" {
-		return fmt.Errorf("handling PRACK: invalid RAck method %q", value)
-	}
-	*h = rackHeader{rseq: int64(rseq), cseq: int64(cseq), method: method}
+	*h = rackHeader{rseq: int64(rseq), cseq: seq}
 	return nil
 }
 
 func (p reliableProvisional) matches(rack rackHeader) bool {
-	return p.rseq == rack.rseq && p.cseq == rack.cseq && p.method == rack.method
+	return p.rack == rack
 }
 
 func isReliableProvisional(msg sip.Message) bool {
@@ -534,8 +528,8 @@ func earlyMediaAuthorized(msg sip.Message) bool {
 		for _, token := range strings.FieldsFunc(value, func(r rune) bool {
 			return r == ',' || r == ';' || r == ' ' || r == '\t'
 		}) {
-			switch strings.ToLower(strings.TrimSpace(token)) {
-			case "sendrecv", "sendonly":
+			switch MediaDirection(strings.ToLower(strings.TrimSpace(token))) {
+			case MediaDirectionSendRecv, MediaDirectionSendOnly:
 				return true
 			}
 		}
@@ -561,7 +555,28 @@ func cloneSIPMessage(msg sip.Message) sip.Message {
 	return msg
 }
 
-func (c *Call) beginReliableProvisional(status int, cseq int64, method string) int64 {
+func (c *Call) writeReliableProvisional(ctx context.Context, req session.Request, resp sip.Message) error {
+	rseq, err := c.beginReliableProvisional(resp)
+	if err != nil {
+		return err
+	}
+	addTokenHeader(&resp, "Require", reliableProvisionalOption)
+	resp.Headers.Set("RSeq", strconv.FormatInt(rseq, 10))
+	if err := c.endpoint.sess.WriteResponse(ctx, req, resp); err != nil {
+		c.clearReliableProvisional(rseq)
+		c.signalProvisionalReady()
+		return err
+	}
+	c.startReliableProvisionalRetransmit(req, resp, rseq)
+	return nil
+}
+
+func (c *Call) beginReliableProvisional(resp sip.Message) (int64, error) {
+	seq, err := sip.ParseCSeq(resp.Header("CSeq"))
+	if err != nil {
+		return 0, err
+	}
+	status := resp.StatusCode()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.nextRSeq == 0 {
@@ -572,12 +587,10 @@ func (c *Call) beginReliableProvisional(status int, cseq int64, method string) i
 		c.provisionalReady = make(chan struct{})
 	}
 	c.pendingReliable = reliableProvisional{
-		rseq:   c.nextRSeq,
-		cseq:   cseq,
-		method: strings.ToUpper(strings.TrimSpace(method)),
+		rack:   rackHeader{rseq: c.nextRSeq, cseq: seq},
 		status: status,
 	}
-	return c.nextRSeq
+	return c.nextRSeq, nil
 }
 
 func initialReliableRSeq() int64 {
@@ -593,7 +606,7 @@ func nextReliableProvisionalRetransmitInterval(interval time.Duration) time.Dura
 func (c *Call) clearReliableProvisional(rseq int64) {
 	c.mu.Lock()
 	var stop chan struct{}
-	if c.pendingReliable.rseq == rseq {
+	if c.pendingReliable.rack.rseq == rseq {
 		c.pendingReliable = reliableProvisional{}
 		c.reliableResponse = sip.Message{}
 		stop = c.reliableStop
@@ -608,7 +621,7 @@ func (c *Call) clearReliableProvisional(rseq int64) {
 func (c *Call) pendingReliableProvisionalResponse() (sip.Message, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.pendingReliable.rseq == 0 || c.reliableResponse.StartLine == "" {
+	if c.pendingReliable.rack.rseq == 0 || c.reliableResponse.StartLine == "" {
 		return sip.Message{}, false
 	}
 	return cloneSIPMessage(c.reliableResponse), true

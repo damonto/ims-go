@@ -15,9 +15,9 @@ var (
 
 type sdpPreconditionFailureError struct {
 	preconditionType string
-	statusType       string
-	direction        string
-	strength         string
+	statusType       qosScope
+	direction        qosStatus
+	strength         qosStrength
 }
 
 func (e *sdpPreconditionFailureError) Error() string {
@@ -40,7 +40,7 @@ func (o *sdpOffer) UnmarshalText(text []byte) error {
 		RawSDP:             append([]byte(nil), text...),
 		Codecs:             make(map[int]AudioCodecConfig),
 		FMTP:               make(map[int]string),
-		UnknownLocalStatus: make(map[string]string),
+		UnknownLocalStatus: make(map[string]qosStatus),
 		Direction:          MediaDirectionSendRecv,
 		AudioIndex:         -1,
 	}
@@ -178,9 +178,9 @@ func (o *sdpOffer) UnmarshalText(text []byte) error {
 				continue
 			}
 			switch modifier {
-			case "RS":
+			case rtcpBandwidthSender:
 				o.RTCPSenderBandwidth = new(value)
-			case "RR":
+			case rtcpBandwidthReceiver:
 				o.RTCPReceiverBandwidth = new(value)
 			}
 		}
@@ -228,6 +228,14 @@ func isPreconditionAttribute(line string) bool {
 		strings.HasPrefix(fields[0], "a=conf:")
 }
 
+type preconditionKind string
+
+const (
+	preconditionCurrent preconditionKind = "curr"
+	preconditionDesired preconditionKind = "des"
+	preconditionConfirm preconditionKind = "conf"
+)
+
 func (o *sdpOffer) applyPrecondition(line string) error {
 	fields := strings.Fields(strings.ToLower(line))
 	if len(fields) == 0 {
@@ -238,36 +246,36 @@ func (o *sdpOffer) applyPrecondition(line string) error {
 	if len(parts) != 2 || parts[1] == "" {
 		return errors.New("parsing voice SDP: invalid precondition attribute")
 	}
-	kind, preconditionType := parts[0], parts[1]
+	kind, preconditionType := preconditionKind(parts[0]), parts[1]
 	if preconditionType != "qos" {
 		return o.applyUnknownPrecondition(kind, preconditionType, fields)
 	}
 
 	o.Preconditions = true
 	switch kind {
-	case "curr":
+	case preconditionCurrent:
 		scope, status, ok := parseCurrentQoS(line)
 		if !ok {
 			return qosPreconditionParseError(fields)
 		}
 		switch scope {
-		case "local":
+		case qosScopeLocal:
 			o.LocalQoSStatus = status
-		case "remote":
+		case qosScopeRemote:
 			o.RemoteQoSStatus = status
 		}
-	case "des":
+	case preconditionDesired:
 		strength, scope, direction, ok := parseDesiredQoS(line)
 		if !ok {
 			return qosPreconditionParseError(fields)
 		}
 		o.DesiredQoS.set(scope, direction, strength)
-	case "conf":
+	case preconditionConfirm:
 		scope, direction, ok := parseQoSConfirmation(line)
 		if !ok {
 			return qosPreconditionParseError(fields)
 		}
-		if scope == "remote" {
+		if scope == qosScopeRemote {
 			o.RemoteQoSConfirmation = true
 			o.QoSConfirmation = direction
 		}
@@ -277,36 +285,35 @@ func (o *sdpOffer) applyPrecondition(line string) error {
 	return nil
 }
 
-func (o *sdpOffer) applyUnknownPrecondition(kind, preconditionType string, fields []string) error {
+func (o *sdpOffer) applyUnknownPrecondition(kind preconditionKind, preconditionType string, fields []string) error {
 	switch kind {
-	case "curr":
-		if len(fields) != 3 || (fields[1] != "local" && fields[1] != "remote") || normalizedQoSStatus(fields[2]) != fields[2] {
+	case preconditionCurrent:
+		if len(fields) != 3 || !qosScope(fields[1]).segmented() || normalizedQoSStatus(qosStatus(fields[2])) != qosStatus(fields[2]) {
 			return errors.New("parsing voice SDP: invalid unknown current-status precondition")
 		}
-		if fields[1] == "local" {
-			o.UnknownLocalStatus[preconditionType] = fields[2]
+		if qosScope(fields[1]) == qosScopeLocal {
+			o.UnknownLocalStatus[preconditionType] = qosStatus(fields[2])
 		}
-	case "des":
-		if len(fields) != 4 || !validQoSStrength(fields[1]) ||
-			(fields[3] != qosStatusSend && fields[3] != qosStatusRecv && fields[3] != qosStatusSendRecv) {
+	case preconditionDesired:
+		if len(fields) != 4 || !qosStrength(fields[1]).validDesired() || !qosStatus(fields[3]).directional() {
 			return errors.New("parsing voice SDP: invalid unknown desired-status precondition")
 		}
-		if fields[1] != qosStrengthMandatory {
+		if qosStrength(fields[1]) != qosStrengthMandatory {
 			return nil
 		}
-		if fields[2] != "local" {
+		if qosScope(fields[2]) != qosScopeLocal {
 			return &sdpPreconditionFailureError{
 				preconditionType: preconditionType,
-				statusType:       fields[2],
-				direction:        fields[3],
+				statusType:       qosScope(fields[2]),
+				direction:        qosStatus(fields[3]),
 				strength:         qosStrengthUnknown,
 			}
 		}
 		o.UnknownLocalMandatory = append(o.UnknownLocalMandatory, sdpUnknownPrecondition{
 			preconditionType: preconditionType,
-			direction:        fields[3],
+			direction:        qosStatus(fields[3]),
 		})
-	case "conf":
+	case preconditionConfirm:
 		if len(fields) != 3 {
 			return errors.New("parsing voice SDP: invalid unknown confirm-status precondition")
 		}
@@ -317,13 +324,13 @@ func (o *sdpOffer) applyUnknownPrecondition(kind, preconditionType string, field
 }
 
 func qosPreconditionParseError(fields []string) error {
-	statusType := ""
+	var statusType qosScope
 	direction := qosStatusSendRecv
 	if len(fields) >= 3 {
-		statusType = fields[len(fields)-2]
-		direction = fields[len(fields)-1]
+		statusType = qosScope(fields[len(fields)-2])
+		direction = qosStatus(fields[len(fields)-1])
 	}
-	if statusType == "e2e" {
+	if statusType == qosScopeE2E {
 		return &sdpPreconditionFailureError{
 			preconditionType: "qos",
 			statusType:       statusType,
@@ -335,61 +342,57 @@ func qosPreconditionParseError(fields []string) error {
 }
 
 func isSDPDirectionLine(line string) bool {
-	switch strings.ToLower(line) {
-	case "a=sendrecv", "a=sendonly", "a=recvonly", "a=inactive":
-		return true
-	default:
-		return false
-	}
+	value, ok := strings.CutPrefix(strings.ToLower(line), "a=")
+	return ok && MediaDirection(value).valid()
 }
 
-func parseCurrentQoS(line string) (string, string, bool) {
+func parseCurrentQoS(line string) (qosScope, qosStatus, bool) {
 	fields := strings.Fields(line)
 	if len(fields) != 3 || !strings.EqualFold(fields[0], "a=curr:qos") {
 		return "", "", false
 	}
-	scope := strings.ToLower(fields[1])
-	if scope != "local" && scope != "remote" {
+	scope := qosScope(strings.ToLower(fields[1]))
+	if !scope.segmented() {
 		return "", "", false
 	}
-	status := strings.ToLower(fields[2])
+	status := qosStatus(strings.ToLower(fields[2]))
 	if normalizedQoSStatus(status) != status {
 		return "", "", false
 	}
 	return scope, status, true
 }
 
-func parseDesiredQoS(line string) (string, string, string, bool) {
+func parseDesiredQoS(line string) (qosStrength, qosScope, qosStatus, bool) {
 	fields := strings.Fields(line)
 	if len(fields) != 4 || !strings.EqualFold(fields[0], "a=des:qos") {
 		return "", "", "", false
 	}
-	strength := strings.ToLower(fields[1])
-	if !validQoSStrength(strength) {
+	strength := qosStrength(strings.ToLower(fields[1]))
+	if !strength.validDesired() {
 		return "", "", "", false
 	}
-	scope := strings.ToLower(fields[2])
-	if scope != "local" && scope != "remote" {
+	scope := qosScope(strings.ToLower(fields[2]))
+	if !scope.segmented() {
 		return "", "", "", false
 	}
-	direction := strings.ToLower(fields[3])
-	if direction != qosStatusSend && direction != qosStatusRecv && direction != qosStatusSendRecv {
+	direction := qosStatus(strings.ToLower(fields[3]))
+	if !direction.directional() {
 		return "", "", "", false
 	}
 	return strength, scope, direction, true
 }
 
-func parseQoSConfirmation(line string) (string, string, bool) {
+func parseQoSConfirmation(line string) (qosScope, qosStatus, bool) {
 	fields := strings.Fields(line)
 	if len(fields) != 3 || !strings.EqualFold(fields[0], "a=conf:qos") {
 		return "", "", false
 	}
-	scope := strings.ToLower(fields[1])
-	if scope != "local" && scope != "remote" {
+	scope := qosScope(strings.ToLower(fields[1]))
+	if !scope.segmented() {
 		return "", "", false
 	}
-	direction := strings.ToLower(fields[2])
-	if direction != qosStatusSend && direction != qosStatusRecv && direction != qosStatusSendRecv {
+	direction := qosStatus(strings.ToLower(fields[2]))
+	if !direction.directional() {
 		return "", "", false
 	}
 	return scope, direction, true
@@ -397,11 +400,11 @@ func parseQoSConfirmation(line string) (string, string, bool) {
 
 func parseQoSConfirmationRemote(line string) bool {
 	scope, _, ok := parseQoSConfirmation(line)
-	return ok && scope == "remote"
+	return ok && scope == qosScopeRemote
 }
 
 func applyStaticRTPPayloads(offer *sdpOffer) {
-	if !strings.EqualFold(offer.Profile, "RTP/AVP") {
+	if !strings.EqualFold(offer.Profile, defaultRTPProfile) {
 		return
 	}
 	for _, payload := range offer.Payloads {

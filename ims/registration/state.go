@@ -20,8 +20,8 @@ func associatedURIsFromMessage(msg sip.Message) []string {
 	for _, value := range msg.HeadersByName("P-Associated-URI") {
 		for _, part := range sip.SplitHeaderList(value) {
 			uri := strings.TrimSpace(part)
-			lower := strings.ToLower(uri)
-			if !strings.HasPrefix(lower, "tel:") && !strings.HasPrefix(lower, "sip:") && !strings.HasPrefix(lower, "sips:") {
+			scheme, _ := sip.CutURIScheme(uri)
+			if scheme != sip.SchemeTEL && !scheme.IsSIP() {
 				uri = strings.TrimSpace(sip.AddressURI(part))
 			}
 			if uri != "" {
@@ -154,7 +154,7 @@ func sameSIPHostPort(left, right string) bool {
 }
 
 type comparableSIPURI struct {
-	scheme     string
+	scheme     sip.URIScheme
 	userinfo   string
 	hostPort   string
 	parameters map[string]string
@@ -165,15 +165,13 @@ var _ encoding.TextUnmarshaler = (*comparableSIPURI)(nil)
 
 func (u *comparableSIPURI) UnmarshalText(text []byte) error {
 	value := strings.TrimSpace(string(text))
-	colon := strings.IndexByte(value, ':')
-	if colon <= 0 {
+	scheme, rest := sip.CutURIScheme(value)
+	if scheme == "" {
 		return errors.New("parsing SIP URI: scheme is missing")
 	}
-	scheme := strings.ToLower(value[:colon])
-	if scheme != "sip" && scheme != "sips" {
+	if !scheme.IsSIP() {
 		return errors.New("parsing SIP URI: scheme must be sip or sips")
 	}
-	rest := value[colon+1:]
 	userinfo := ""
 	if at := strings.IndexByte(rest, '@'); at >= 0 {
 		userinfo = normalizeURIPercentEncoding(rest[:at])
@@ -339,11 +337,11 @@ func (s *Registrar) setAssociatedURIsLocked(uris []string) bool {
 	s.state.SIPPublicID = ""
 	s.state.TelPublicID = ""
 	for _, uri := range uris {
-		lower := strings.ToLower(uri)
-		if (strings.HasPrefix(lower, "sip:") || strings.HasPrefix(lower, "sips:")) && s.state.SIPPublicID == "" {
+		scheme, _ := sip.CutURIScheme(uri)
+		if scheme.IsSIP() && s.state.SIPPublicID == "" {
 			s.state.SIPPublicID = uri
 		}
-		if strings.HasPrefix(lower, "tel:") && s.state.TelPublicID == "" {
+		if scheme == sip.SchemeTEL && s.state.TelPublicID == "" {
 			s.state.TelPublicID = uri
 		}
 	}
@@ -361,8 +359,8 @@ func serviceRoutesFromMessage(msg sip.Message) []string {
 	routes := make([]string, 0)
 	for _, value := range msg.HeadersByName("Service-Route") {
 		for _, route := range sip.SplitHeaderList(value) {
-			uri := strings.ToLower(strings.TrimSpace(sip.AddressURI(route)))
-			if strings.HasPrefix(uri, "sip:") || strings.HasPrefix(uri, "sips:") {
+			scheme, _ := sip.CutURIScheme(sip.AddressURI(route))
+			if scheme.IsSIP() {
 				routes = append(routes, route)
 			}
 		}
@@ -385,10 +383,10 @@ func expiresSeconds(expires time.Duration) int64 {
 func (s *Registrar) refreshInterval() time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.registerRefreshAt.IsZero() {
+	if s.binding.refreshAt.IsZero() {
 		return refreshIntervalFor(s.cfg.RegisterExpires)
 	}
-	return max(0, time.Until(s.registerRefreshAt))
+	return max(0, time.Until(s.binding.refreshAt))
 }
 
 type registerGrant struct {
@@ -503,15 +501,15 @@ func (s *Registrar) resetRegistrationState() {
 	s.cseq = 0
 	s.lastRegisterCallID = ""
 	s.lastRegisterCSeq = 0
-	s.subscribeExpires = 0
-	s.subscribeMinExpires = 0
-	s.subscribeRetryAt = time.Time{}
-	s.subscribeUnsupported = false
-	s.subscribeStarted = false
-	s.subscription = subscriptionDialog{}
-	s.regInfoVersion = 0
-	s.regInfoVersionSet = false
-	s.regInfoRegistrations = make(map[string]regInfoRegistrationEntry)
+	s.regEvent.expires = 0
+	s.regEvent.minExpires = 0
+	s.regEvent.retryAt = time.Time{}
+	s.regEvent.unsupported = false
+	s.regEvent.started = false
+	s.regEvent.dialog = subscriptionDialog{}
+	s.regEvent.version = 0
+	s.regEvent.versionSet = false
+	s.regEvent.registrations = make(map[string]regInfoRegistrationEntry)
 	s.mu.Unlock()
 	s.releaseRegistrationOwnership()
 	if changed {
@@ -549,20 +547,50 @@ func (s *Registrar) setRegistered(registered bool) {
 	}
 }
 
+type bindingLifetime struct {
+	refreshAt time.Time
+	expiresAt time.Time
+	cancel    chan struct{}
+}
+
+func (binding *bindingLifetime) renew(now time.Time, expires time.Duration, fromNotify bool) time.Time {
+	expiresAt := now.Add(expires)
+	refreshAt := expiresAt.Add(-min(600*time.Second, expires/2))
+	// A NOTIFY reports remaining time. Halving it again on every update
+	// could postpone renewal indefinitely (TS 24.229 §5.1.1.4.1).
+	if !fromNotify || !now.Before(binding.expiresAt) || refreshAt.Before(binding.refreshAt) {
+		binding.refreshAt = refreshAt
+	}
+	return expiresAt
+}
+
+func (binding *bindingLifetime) setExpiry(expiresAt time.Time, watch bool) (changed bool, cancel <-chan struct{}) {
+	now := time.Now()
+	registered := now.Before(expiresAt)
+	changed = registered != now.Before(binding.expiresAt)
+	binding.expiresAt = expiresAt
+	if !registered {
+		binding.refreshAt = time.Time{}
+	}
+	if binding.cancel != nil {
+		close(binding.cancel)
+		binding.cancel = nil
+		// Clearing a binding can race its pending expiry notification.
+		changed = changed || !registered
+	}
+	if registered && watch {
+		binding.cancel = make(chan struct{})
+	}
+	return changed, binding.cancel
+}
+
 // A 423 changes the requested duration without renewing the current binding.
 // Only a successful REGISTER or a fresh reginfo lifetime moves the deadline.
 func (s *Registrar) applyBindingLifetimeLocked(expires time.Duration, fromNotify bool) bool {
 	if s.closed || s.registrationMaintenanceStopped {
 		return false
 	}
-	now := time.Now()
-	expiresAt := now.Add(expires)
-	refreshAt := expiresAt.Add(-min(600*time.Second, expires/2))
-	// A NOTIFY reports remaining time. Halving it again on every update
-	// could postpone renewal indefinitely (TS 24.229 §5.1.1.4.1).
-	if !fromNotify || !now.Before(s.bindingExpiresAt) || refreshAt.Before(s.registerRefreshAt) {
-		s.registerRefreshAt = refreshAt
-	}
+	expiresAt := s.binding.renew(time.Now(), expires, fromNotify)
 	s.state.RegisterExpires = expires
 	changed := s.setBindingExpiryLocked(expiresAt)
 	// Coalesce updates. Maintain always reads the latest absolute deadline.
@@ -577,25 +605,10 @@ func (s *Registrar) applyBindingLifetimeLocked(expires time.Duration, fromNotify
 // A zero time clears the binding. An elapsed deadline retains the flow for
 // a pending Retry-After without extending the binding (RFC 3261 §10.2.2).
 func (s *Registrar) setBindingExpiryLocked(expiresAt time.Time) bool {
-	now := time.Now()
-	registered := now.Before(expiresAt)
-	changed := registered != now.Before(s.bindingExpiresAt)
-	s.bindingExpiresAt = expiresAt
-	if !registered {
-		s.registerRefreshAt = time.Time{}
-	}
-	if s.bindingExpiryCancel != nil {
-		close(s.bindingExpiryCancel)
-		s.bindingExpiryCancel = nil
-		// Clearing a binding can race its pending expiry notification.
-		changed = changed || !registered
-	}
-	if !registered || s.cfg.OnRegistrationChange == nil {
+	changed, cancel := s.binding.setExpiry(expiresAt, s.cfg.OnRegistrationChange != nil)
+	if cancel == nil {
 		return changed
 	}
-
-	cancel := make(chan struct{})
-	s.bindingExpiryCancel = cancel
 	timer := time.NewTimer(time.Until(expiresAt))
 	// A replaced flow stops refreshing while it awaits the network NOTIFY.
 	// Its deadline still applies until renewal, explicit removal, or Close.
@@ -607,11 +620,11 @@ func (s *Registrar) setBindingExpiryLocked(expiresAt time.Time) bool {
 		case <-timer.C:
 		}
 		s.mu.Lock()
-		if s.bindingExpiryCancel != cancel {
+		if s.binding.cancel != cancel {
 			s.mu.Unlock()
 			return
 		}
-		s.bindingExpiryCancel = nil
+		s.binding.cancel = nil
 		s.mu.Unlock()
 		s.notifyRegistrationChange()
 	})
@@ -632,5 +645,5 @@ func (s *Registrar) isRegistered() bool {
 
 // Snapshots must be accurate even before the expiry notification runs.
 func (s *Registrar) registeredLocked() bool {
-	return time.Now().Before(s.bindingExpiresAt)
+	return time.Now().Before(s.binding.expiresAt)
 }

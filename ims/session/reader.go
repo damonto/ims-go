@@ -64,7 +64,7 @@ func (s *Stack) readTransportMessage(ctx context.Context, transport Transport) (
 			return inboundMessage{packet: packet, transport: transport, peer: peer}, nil
 		}
 		msg, err := sip.ParseMessage(packet)
-		s.logSIPPacket(ctx, "recv", msg, packet, peer)
+		s.logSIPPacket(ctx, packetReceived, msg, packet, peer)
 		if err != nil {
 			if !transportIsReliable(transport) {
 				partial, partialErr := sip.ParseMessagePartial(packet)

@@ -23,6 +23,7 @@ import (
 	"github.com/damonto/ims-go/swu/handshake"
 	swutunnel "github.com/damonto/ims-go/swu/tunnel"
 	"github.com/damonto/ims-go/wfcsetup"
+	ts43 "github.com/damonto/ts43-go"
 	usim "github.com/damonto/wwan-go/sim"
 	usimcard "github.com/damonto/wwan-go/sim/card"
 	"github.com/damonto/wwan-go/sim/simfile"
@@ -1152,7 +1153,7 @@ func TestHandleSMSStatusReportEvent(t *testing.T) {
 	client := newStandaloneClient(t)
 	events := client.SMS().Events()
 	defer events.Close()
-	client.trackSMSSubmission(SMSSubmission{
+	client.sms.tracking.track(SMSSubmission{
 		ID:           "sms-7",
 		SegmentCount: 2,
 		Segments: []SMSSubmissionSegment{
@@ -1167,7 +1168,7 @@ func TestHandleSMSStatusReportEvent(t *testing.T) {
 		MessageReference: 7,
 		Status:           0x00,
 	}
-	client.handleSMSStatusReport(report)
+	client.sms.handleStatusReport(report)
 
 	select {
 	case event := <-events.Reports:
@@ -1202,9 +1203,9 @@ func TestHandleSMSStatusReportEvent(t *testing.T) {
 
 func TestSMSStatusReportRoutesToSubmissionUpdates(t *testing.T) {
 	client := newStandaloneClient(t)
-	sink := newSMSSubmissionSink(1, true)
+	sink := newSMSSubmissionSink(1, true, 0)
 	t.Cleanup(sink.cancel)
-	client.trackSMSSubmission(SMSSubmission{
+	client.sms.tracking.track(SMSSubmission{
 		ID:           "sms-7",
 		SegmentCount: 1,
 		Segments: []SMSSubmissionSegment{
@@ -1219,7 +1220,7 @@ func TestSMSStatusReportRoutesToSubmissionUpdates(t *testing.T) {
 		MessageReference: 7,
 		Status:           imssms.ReportStatusReceivedBySME,
 	}
-	client.handleSMSStatusReport(report)
+	client.sms.handleStatusReport(report)
 
 	select {
 	case update := <-sink.updates:
@@ -1249,9 +1250,65 @@ func TestSMSStatusReportRoutesToSubmissionUpdates(t *testing.T) {
 	}
 }
 
+func TestSMSFinalReportCompletesOnlyItsSegment(t *testing.T) {
+	client := newStandaloneClient(t)
+	sink := newSMSSubmissionSink(2, true, 0)
+	t.Cleanup(sink.cancel)
+	client.sms.tracking.track(SMSSubmission{
+		ID: "sms-pair", SegmentCount: 2,
+		Segments: []SMSSubmissionSegment{{Index: 0, TPReference: 7}, {Index: 1, TPReference: 8}},
+	}, sink)
+	sink.completeSubmit()
+	retry := imssms.StatusReport{MessageReference: 7, Status: imssms.ReportStatusRetryingSMEBusy}
+	link, ok := client.sms.tracking.match(retry)
+	if !ok {
+		t.Fatal("retry did not match the first segment")
+	}
+	client.sms.handleStatusReport(imssms.StatusReport{MessageReference: 7, Status: imssms.ReportStatusReceivedBySME})
+	link.sink.publish(smsStatusReportUpdate(SMSReport{SubmissionID: link.submissionID, SegmentIndex: link.segmentIndex, Status: retry.Status}, link))
+	sink.expireDelivery(time.Now())
+	var states []SMSSubmissionState
+	var segments []int
+	for update := range sink.updates {
+		states = append(states, update.State)
+		segments = append(segments, update.SegmentIndex)
+	}
+	if !slices.Equal(states, []SMSSubmissionState{SMSDelivered, SMSDeliveryUnknown}) || !slices.Equal(segments, []int{0, 1}) {
+		t.Fatalf("states %v for segments %v", states, segments)
+	}
+}
+
+func TestSMSCloseStopsForwardingPendingSubmitUpdates(t *testing.T) {
+	sink := newSMSSubmissionSink(1, true, 0)
+	input := make(chan imssms.SubmissionUpdate)
+	defer close(input)
+	done := make(chan struct{})
+	go func() {
+		sink.forwardSubmitUpdates("sms-1", input)
+		close(done)
+	}()
+	SMSSubmission{closeFn: sink.cancel}.Close()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("forwarder still waiting for a submit update after Close")
+	}
+}
+
+func (tracking *smsTracking) peekReport(report imssms.StatusReport) (smsReportLink, bool) {
+	tracking.mu.Lock()
+	defer tracking.mu.Unlock()
+	links := tracking.reports[report.MessageReference]
+	index := smsReportIndex(links, report.Recipient)
+	if index < 0 {
+		return smsReportLink{}, false
+	}
+	return links[index], true
+}
+
 func TestSMSStatusReportLinkIgnoresServiceCenterMismatch(t *testing.T) {
 	client := newStandaloneClient(t)
-	client.trackSMSSubmission(SMSSubmission{
+	client.sms.tracking.track(SMSSubmission{
 		ID:           "sms-7",
 		SegmentCount: 1,
 		Segments: []SMSSubmissionSegment{
@@ -1259,7 +1316,7 @@ func TestSMSStatusReportLinkIgnoresServiceCenterMismatch(t *testing.T) {
 		},
 	}, nil)
 
-	link, ok := client.smsReportLink(imssms.StatusReport{
+	link, ok := client.sms.tracking.peekReport(imssms.StatusReport{
 		ServiceCenter:    "+15559999999",
 		Recipient:        "+15551234567",
 		MessageReference: 7,
@@ -1281,12 +1338,12 @@ func TestSMSSubmissionSinkDrainsQueuedUpdates(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			sink := newSMSSubmissionSink(1, false)
+			sink := newSMSSubmissionSink(1, false, 0)
 
 			for i := range tt.count {
 				sink.publish(SMSSubmissionUpdate{SegmentIndex: i})
 			}
-			sink.finish()
+			sink.completeSubmit()
 
 			got := make([]int, 0, tt.count)
 			for update := range sink.updates {
@@ -1311,18 +1368,17 @@ func TestSMSSubmissionSinkWaitsForSubmitUpdatesBeforeFinish(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client := newStandaloneClient(t)
-			sink := newSMSSubmissionSink(1, true)
+			sink := newSMSSubmissionSink(1, true, 0)
 			t.Cleanup(sink.cancel)
 			lowUpdates := make(chan imssms.SubmissionUpdate, 1)
 			forwardDone := make(chan struct{})
 			go func() {
-				client.forwardSMSSubmitUpdates("sms-1", lowUpdates, sink)
+				sink.forwardSubmitUpdates("sms-1", lowUpdates)
 				close(forwardDone)
 			}()
 
-			sink.publish(SMSSubmissionUpdate{State: SMSDelivered})
-			sink.completeDeliverySegment(0)
+			sink.trackDeliverySegment(smsReportLink{segmentIndex: 0})
+			sink.publish(SMSSubmissionUpdate{State: SMSDelivered, HasStatus: true, Status: imssms.ReportStatusReceivedBySME})
 			lowUpdates <- imssms.SubmissionUpdate{State: imssms.SubmissionSubmittedToIMS}
 			close(lowUpdates)
 
@@ -1347,9 +1403,8 @@ func TestSMSSubmissionSinkWaitsForSubmitUpdatesBeforeFinish(t *testing.T) {
 
 func TestSMSSubmissionDeliveryTimeoutPublishesUnknownAndCleansTracking(t *testing.T) {
 	client := newStandaloneClient(t)
-	sink := newSMSSubmissionSink(1, true)
+	sink := newSMSSubmissionSink(1, true, 20*time.Millisecond)
 	t.Cleanup(sink.cancel)
-	sink.setDeliveryTimeout(20 * time.Millisecond)
 	submission := SMSSubmission{
 		ID:           "sms-1",
 		SegmentCount: 1,
@@ -1359,9 +1414,9 @@ func TestSMSSubmissionDeliveryTimeoutPublishesUnknownAndCleansTracking(t *testin
 		Updates: sink.updates,
 	}
 	sink.onClose = func() {
-		client.untrackSMSSubmission(submission.ID, sink)
+		client.sms.tracking.untrack(submission.ID, sink)
 	}
-	client.trackSMSSubmission(submission, sink)
+	client.sms.tracking.track(submission, sink)
 	sink.completeSubmit()
 
 	select {
@@ -1384,7 +1439,7 @@ func TestSMSSubmissionDeliveryTimeoutPublishesUnknownAndCleansTracking(t *testin
 		t.Fatal("waiting for submission updates close")
 	}
 
-	_, ok := client.smsReportLink(imssms.StatusReport{
+	_, ok := client.sms.tracking.peekReport(imssms.StatusReport{
 		Recipient:        "+15551234567",
 		MessageReference: 8,
 	})
@@ -1421,17 +1476,19 @@ func TestSMSSubmissionStateString(t *testing.T) {
 
 func TestSMSSubmissionTrackingCleanup(t *testing.T) {
 	tests := []struct {
-		name   string
-		action func(SMSSubmission, *smsSubmissionSink)
+		name         string
+		waitDelivery bool
+		action       func(SMSSubmission, *smsSubmissionSink)
 	}{
 		{
-			name: "final state",
+			name: "submission complete without delivery reports",
 			action: func(_ SMSSubmission, sink *smsSubmissionSink) {
-				sink.finish()
+				sink.completeSubmit()
 			},
 		},
 		{
-			name: "caller close",
+			name:         "caller close while waiting for delivery",
+			waitDelivery: true,
 			action: func(submission SMSSubmission, _ *smsSubmissionSink) {
 				submission.Close()
 			},
@@ -1440,7 +1497,7 @@ func TestSMSSubmissionTrackingCleanup(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			client := newStandaloneClient(t)
-			sink := newSMSSubmissionSink(1, true)
+			sink := newSMSSubmissionSink(1, tt.waitDelivery, 0)
 			submission := SMSSubmission{
 				ID:           "sms-1",
 				SegmentCount: 1,
@@ -1450,25 +1507,23 @@ func TestSMSSubmissionTrackingCleanup(t *testing.T) {
 				Updates: sink.updates,
 			}
 			sink.onClose = func() {
-				client.untrackSMSSubmission(submission.ID, sink)
+				client.sms.tracking.untrack(submission.ID, sink)
 			}
-			submission.closeFn = func() {
-				sink.cancel()
-			}
-			client.trackSMSSubmission(submission, sink)
+			submission.closeFn = sink.cancel
+			client.sms.tracking.track(submission, sink)
 
 			report := imssms.StatusReport{
 				ServiceCenter:    "+15550000000",
 				Recipient:        "+15551234567",
 				MessageReference: 8,
 			}
-			if _, ok := client.smsReportLink(report); !ok {
+			if _, ok := client.sms.tracking.peekReport(report); !ok {
 				t.Fatal("smsReportLink() ok = false before cleanup")
 			}
 
 			tt.action(submission, sink)
 
-			if _, ok := client.smsReportLink(report); ok {
+			if _, ok := client.sms.tracking.peekReport(report); ok {
 				t.Fatal("smsReportLink() ok = true after cleanup")
 			}
 			select {
@@ -1503,7 +1558,7 @@ func TestSMSStatusReportLinkKeepsRetryingReports(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			client := newStandaloneClient(t)
-			client.trackSMSSubmission(SMSSubmission{
+			client.sms.tracking.track(SMSSubmission{
 				ID:           "sms-1",
 				SegmentCount: 1,
 				Segments:     []SMSSubmissionSegment{{Index: 0, Recipient: "+15551234567", ServiceCenter: "+15550000000", TPReference: 8}},
@@ -1514,8 +1569,8 @@ func TestSMSStatusReportLinkKeepsRetryingReports(t *testing.T) {
 				MessageReference: 8,
 				Status:           tt.status,
 			}
-			client.handleSMSStatusReport(report)
-			_, gotLinked := client.smsReportLink(report)
+			client.sms.handleStatusReport(report)
+			_, gotLinked := client.sms.tracking.peekReport(report)
 			if gotLinked != tt.wantLinked {
 				t.Fatalf("smsReportLink() = %t, want %t", gotLinked, tt.wantLinked)
 			}
@@ -1525,22 +1580,22 @@ func TestSMSStatusReportLinkKeepsRetryingReports(t *testing.T) {
 
 func TestSMSStatusReportSkipsAmbiguousSubmissionUpdates(t *testing.T) {
 	client := newStandaloneClient(t)
-	first := newSMSSubmissionSink(1, true)
-	second := newSMSSubmissionSink(1, true)
+	first := newSMSSubmissionSink(1, true, 0)
+	second := newSMSSubmissionSink(1, true, 0)
 	t.Cleanup(first.cancel)
 	t.Cleanup(second.cancel)
-	client.trackSMSSubmission(SMSSubmission{
+	client.sms.tracking.track(SMSSubmission{
 		ID:           "sms-1",
 		SegmentCount: 1,
 		Segments:     []SMSSubmissionSegment{{Index: 0, Recipient: "+15551234567", ServiceCenter: "+15550000000", TPReference: 9}},
 	}, first)
-	client.trackSMSSubmission(SMSSubmission{
+	client.sms.tracking.track(SMSSubmission{
 		ID:           "sms-2",
 		SegmentCount: 1,
 		Segments:     []SMSSubmissionSegment{{Index: 0, Recipient: "+15551234567", ServiceCenter: "+15550000000", TPReference: 9}},
 	}, second)
 
-	client.handleSMSStatusReport(imssms.StatusReport{
+	client.sms.handleStatusReport(imssms.StatusReport{
 		ServiceCenter:    "+15550000000",
 		Recipient:        "+15551234567",
 		MessageReference: 9,
@@ -1558,18 +1613,18 @@ func TestSMSStatusReportSkipsAmbiguousSubmissionUpdates(t *testing.T) {
 
 func TestSMSStatusReportLinkMatchesReferenceCollisionsByRoute(t *testing.T) {
 	client := newStandaloneClient(t)
-	client.trackSMSSubmission(SMSSubmission{
+	client.sms.tracking.track(SMSSubmission{
 		ID:           "sms-1",
 		SegmentCount: 1,
 		Segments:     []SMSSubmissionSegment{{Index: 0, Recipient: "+15550000001", ServiceCenter: "+15550000000", TPReference: 9}},
 	}, nil)
-	client.trackSMSSubmission(SMSSubmission{
+	client.sms.tracking.track(SMSSubmission{
 		ID:           "sms-2",
 		SegmentCount: 1,
 		Segments:     []SMSSubmissionSegment{{Index: 0, Recipient: "+15550000002", ServiceCenter: "+15550000000", TPReference: 9}},
 	}, nil)
 
-	link, ok := client.smsReportLink(imssms.StatusReport{
+	link, ok := client.sms.tracking.peekReport(imssms.StatusReport{
 		ServiceCenter:    "+15550000000",
 		Recipient:        "+15550000002",
 		MessageReference: 9,
@@ -1584,18 +1639,18 @@ func TestSMSStatusReportLinkMatchesReferenceCollisionsByRoute(t *testing.T) {
 
 func TestSMSStatusReportLinkSkipsAmbiguousReferenceCollision(t *testing.T) {
 	client := newStandaloneClient(t)
-	client.trackSMSSubmission(SMSSubmission{
+	client.sms.tracking.track(SMSSubmission{
 		ID:           "sms-1",
 		SegmentCount: 1,
 		Segments:     []SMSSubmissionSegment{{Index: 0, Recipient: "+15550000001", ServiceCenter: "+15550000000", TPReference: 9}},
 	}, nil)
-	client.trackSMSSubmission(SMSSubmission{
+	client.sms.tracking.track(SMSSubmission{
 		ID:           "sms-2",
 		SegmentCount: 1,
 		Segments:     []SMSSubmissionSegment{{Index: 0, Recipient: "+15550000002", ServiceCenter: "+15550000000", TPReference: 9}},
 	}, nil)
 
-	_, ok := client.smsReportLink(imssms.StatusReport{
+	_, ok := client.sms.tracking.peekReport(imssms.StatusReport{
 		ServiceCenter:    "+15550000000",
 		MessageReference: 9,
 	})
@@ -1825,6 +1880,78 @@ func TestNewClosesReaderOnConfigError(t *testing.T) {
 	}
 	if reader.closeCalls != 1 {
 		t.Fatalf("reader Close() calls = %d, want 1", reader.closeCalls)
+	}
+}
+
+func TestNewOwnsNestedConfig(t *testing.T) {
+	const profile = `[{"mcc":"001","mnc":"01"}]`
+	cfg := Config{
+		Terminal: TerminalInfo{ID: testIMEI},
+		Carriers: new(CarrierProfiles),
+		WFC:      new(ts43.WFCConfigs),
+		Access: VoWiFi(VoWiFiConfig{Tunnel: swutunnel.Config{
+			DHGroups: []uint16{14}, IKERetransmitDelays: []time.Duration{time.Second},
+		}}),
+		IMS: ServiceConfig{
+			RegistrationRetryState: new(RegistrationRetryState),
+			IPSecModes:             []string{"trans"},
+			SMSRetryPolicy:         imssms.RetryPolicy{RetryIMS: []byte{41}},
+			Voice: imsvoice.Config{
+				Codecs:               []imsvoice.AudioCodecConfig{{Name: imsvoice.CodecEVS, PayloadTypes: []int{112}, ChAwRecv: new(2)}},
+				RTPInactivityTimeout: imsvoice.Duration(time.Minute),
+			},
+		},
+	}
+	if err := cfg.Carriers.UnmarshalJSON([]byte(profile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.WFC.UnmarshalJSON([]byte(`[{"mccmnc":"00101","carrierName":"Test"}]`)); err != nil {
+		t.Fatal(err)
+	}
+	client, err := New(&readerStub{}, &cfg)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	t.Cleanup(func() {
+		if err := client.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	cfg.Access.VoWiFi.Tunnel.DHGroups[0] = 19
+	cfg.Access.VoWiFi.Tunnel.IKERetransmitDelays[0] = 0
+	cfg.IMS.IPSecModes[0] = "UDP-enc-tun"
+	cfg.IMS.SMSRetryPolicy.RetryIMS[0] = 42
+	cfg.IMS.Voice.Codecs[0].PayloadTypes[0] = 114
+	*cfg.IMS.Voice.Codecs[0].ChAwRecv = 0
+	cfg.IMS.Voice.Codecs[0].Name = imsvoice.CodecAMR
+	*cfg.IMS.Voice.RTPInactivityTimeout = 0
+	if err := cfg.Carriers.UnmarshalJSON([]byte("[]")); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.WFC.UnmarshalJSON([]byte("[]")); err != nil {
+		t.Fatal(err)
+	}
+
+	got := client.cfg
+	if tunnel := got.Access.VoWiFi.Tunnel; tunnel.DHGroups[0] != 14 || tunnel.IKERetransmitDelays[0] != time.Second {
+		t.Errorf("tunnel groups = %v, retry delays = %v", tunnel.DHGroups, tunnel.IKERetransmitDelays)
+	}
+	if got.IMS.IPSecModes[0] != "trans" || got.IMS.SMSRetryPolicy.RetryIMS[0] != 41 {
+		t.Errorf("IPsec modes = %v, SMS retry policy = %v", got.IMS.IPSecModes, got.IMS.SMSRetryPolicy)
+	}
+	if codec := got.IMS.Voice.Codecs[0]; codec.Name != imsvoice.CodecEVS || codec.PayloadTypes[0] != 112 || *codec.ChAwRecv != 2 {
+		t.Errorf("voice codec = %+v, ch-aw-recv = %d", codec, *codec.ChAwRecv)
+	}
+	if *got.IMS.Voice.RTPInactivityTimeout != time.Minute || client.pcscfRetry != cfg.IMS.RegistrationRetryState {
+		t.Errorf("RTP timeout = %v, shared retry state = %t", *got.IMS.Voice.RTPInactivityTimeout, client.pcscfRetry == cfg.IMS.RegistrationRetryState)
+	}
+	if string(got.Carriers.json()) != profile {
+		t.Errorf("carrier catalog = %s, want %s", got.Carriers.json(), profile)
+	}
+	wfc, err := got.WFC.Discover(ts43.Identity{MCC: "001", MNC: "01"})
+	if err != nil || wfc.CarrierName != "Test" {
+		t.Errorf("WFC catalog lookup returned carrier %q, error %v", wfc.CarrierName, err)
 	}
 }
 

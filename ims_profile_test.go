@@ -2038,6 +2038,19 @@ func TestIMSProfileAccessNetworkInfoFollowsAccessType(t *testing.T) {
 	}
 }
 
+func TestIMSProfileDoesNotModifyWiFiDefaults(t *testing.T) {
+	base := Config{Access: VoWiFi(VoWiFiConfig{})}
+	first := base.withIMSProfile(imsProfile{EPDG: "one.example", SIPPort: 5060}, wfcTestCard{})
+	second := base.withIMSProfile(imsProfile{EPDG: "two.example", SIPPort: 5070}, wfcTestCard{})
+	if base.Access.VoWiFi.EPDG != "" || base.Access.VoWiFi.Tunnel.SIPPort != 0 {
+		t.Fatal("applying a profile modified the input")
+	}
+	if first.Access.VoWiFi.EPDG != "one.example" || first.Access.VoWiFi.Tunnel.SIPPort != 5060 ||
+		second.Access.VoWiFi.EPDG != "two.example" || second.Access.VoWiFi.Tunnel.SIPPort != 5070 {
+		t.Fatal("profiles did not select independent tunnel settings")
+	}
+}
+
 func TestIMSVoiceProfileOwnsCarrierCapabilities(t *testing.T) {
 	tests := []struct {
 		name    string

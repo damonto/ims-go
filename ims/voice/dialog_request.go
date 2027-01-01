@@ -49,7 +49,7 @@ func (c *Call) dialogSnapshot() dialogSnapshot {
 		localURI:          c.localURI,
 		localTag:          c.localTag,
 		remoteTo:          c.remoteTo,
-		peerAllowsUPDATE:  sip.TokenListContains(c.remoteAllow, "UPDATE"),
+		peerAllowsUPDATE:  sip.TokenListContains(c.remoteAllow, string(sip.MethodUpdate)),
 		targetURI:         c.targetURI,
 		routeSet:          append([]string(nil), c.routeSet...),
 		inviteSeq:         c.inviteSeq,
@@ -87,7 +87,7 @@ func (s dialogSnapshot) requestPolicy(routes []string) sip.ClientRequestPolicy {
 
 func (s dialogSnapshot) applyRequestPolicy(msg *sip.Message, routes []string) {
 	s.requestPolicy(routes).Apply(msg)
-	if s.sessionTimer && !strings.EqualFold(msg.Method(), "ACK") {
+	if s.sessionTimer && msg.RequestMethod() != sip.MethodACK {
 		addTokenHeader(msg, "Supported", sessionTimerOption)
 	}
 }
@@ -98,7 +98,7 @@ func (s dialogSnapshot) applyACKRequestPolicy(msg *sip.Message, routes []string)
 	msg.Headers.Del("Proxy-Require")
 }
 
-func (s dialogSnapshot) addDialogHeaders(msg *sip.Message, method string, cseq int64) {
+func (s dialogSnapshot) addDialogHeaders(msg *sip.Message, cseq int64) {
 	msg.Headers.Add("Via", sip.BuildVia(s.transport, s.contactHost, s.messagePort, sip.RandomAlphaNum(15)))
 	msg.Headers.Add("From", fmt.Sprintf("<%s>;tag=%s", s.localURI, s.localTag))
 	msg.Headers.Add("To", s.remoteTo)
@@ -106,12 +106,12 @@ func (s dialogSnapshot) addDialogHeaders(msg *sip.Message, method string, cseq i
 	if s.sessionID != "" {
 		msg.Headers.Add("Session-ID", s.sessionID)
 	}
-	msg.Headers.Add("CSeq", fmt.Sprintf("%d %s", cseq, method))
+	msg.SetRequestCSeq(cseq)
 }
 
 func (s dialogSnapshot) buildACK() sip.Message {
-	msg := sip.NewRequest("ACK", s.targetURI)
-	s.addDialogHeaders(&msg, "ACK", s.inviteSeq)
+	msg := sip.MethodACK.NewRequest(s.targetURI)
+	s.addDialogHeaders(&msg, s.inviteSeq)
 	msg.Headers.Del("Session-ID")
 	s.applyACKRequestPolicy(&msg, nil)
 	return msg
@@ -119,8 +119,8 @@ func (s dialogSnapshot) buildACK() sip.Message {
 
 func (s dialogSnapshot) buildACKForResponse(resp sip.Message) sip.Message {
 	targetURI := nonEmpty(sip.AddressURI(resp.Header("Contact")), sip.AddressURI(resp.Header("To")), s.targetURI)
-	msg := sip.NewRequest("ACK", targetURI)
-	s.addDialogHeaders(&msg, "ACK", s.inviteSeq)
+	msg := sip.MethodACK.NewRequest(targetURI)
+	s.addDialogHeaders(&msg, s.inviteSeq)
 	msg.Headers.Set("To", nonEmpty(resp.Header("To"), s.remoteTo))
 	msg.Headers.Del("Session-ID")
 	s.applyACKRequestPolicy(&msg, reverseValues(resp.HeaderList("Record-Route")))
@@ -129,8 +129,8 @@ func (s dialogSnapshot) buildACKForResponse(resp sip.Message) sip.Message {
 
 func (s dialogSnapshot) buildACKForSessionRefreshINVITE(resp sip.Message) sip.Message {
 	targetURI := nonEmpty(sip.AddressURI(resp.Header("Contact")), s.targetURI)
-	msg := sip.NewRequest("ACK", targetURI)
-	s.addDialogHeaders(&msg, "ACK", sip.CSeqNumber(resp.Header("CSeq")))
+	msg := sip.MethodACK.NewRequest(targetURI)
+	s.addDialogHeaders(&msg, sip.CSeqNumber(resp.Header("CSeq")))
 	msg.Headers.Set("To", nonEmpty(resp.Header("To"), s.remoteTo))
 	msg.Headers.Del("Session-ID")
 	s.applyACKRequestPolicy(&msg, nil)
@@ -139,14 +139,14 @@ func (s dialogSnapshot) buildACKForSessionRefreshINVITE(resp sip.Message) sip.Me
 
 func (s dialogSnapshot) buildCANCEL(reason string) sip.Message {
 	invite := s.inviteRequest
-	msg := sip.NewRequest("CANCEL", sip.RequestURI(invite))
+	msg := sip.MethodCancel.NewRequest(sip.RequestURI(invite))
 	if via := invite.Header("Via"); via != "" {
 		msg.Headers.Add("Via", via)
 	}
 	msg.Headers.Add("From", invite.Header("From"))
 	msg.Headers.Add("To", invite.Header("To"))
 	msg.Headers.Add("Call-ID", invite.Header("Call-ID"))
-	msg.Headers.Add("CSeq", fmt.Sprintf("%d CANCEL", s.inviteSeq))
+	msg.SetRequestCSeq(s.inviteSeq)
 	if maxForwards := invite.Header("Max-Forwards"); maxForwards != "" {
 		msg.Headers.Add("Max-Forwards", maxForwards)
 	}
@@ -176,7 +176,7 @@ func (c *Call) buildBYE(reason string) sip.Message {
 }
 
 func (s dialogSnapshot) buildBYE(reason string, cseq int64) sip.Message {
-	msg := s.buildDialogRequest("BYE", cseq)
+	msg := s.buildDialogRequest(sip.MethodBYE, cseq)
 	if reason != "" {
 		msg.Headers.Add("Reason", reason)
 	}
@@ -184,7 +184,7 @@ func (s dialogSnapshot) buildBYE(reason string, cseq int64) sip.Message {
 }
 
 func (s dialogSnapshot) buildSessionRefreshUPDATE(cseq int64, timer sessionTimerState) sip.Message {
-	msg := s.buildDialogRequest("UPDATE", cseq)
+	msg := s.buildDialogRequest(sip.MethodUpdate, cseq)
 	addTokenHeader(&msg, "Supported", sessionTimerOption)
 	if timer.active {
 		seconds := durationSeconds(timer.interval)
@@ -204,8 +204,8 @@ func (s dialogSnapshot) buildSessionRefreshUPDATE(cseq int64, timer sessionTimer
 
 func (s dialogSnapshot) buildPreconditionUPDATEForResponse(resp sip.Message, cseq int64, remoteTarget string, routes []string, body []byte) sip.Message {
 	targetURI := nonEmpty(remoteTarget, sip.AddressURI(resp.Header("Contact")), sip.AddressURI(resp.Header("To")), s.targetURI)
-	msg := sip.NewRequest("UPDATE", targetURI)
-	s.addDialogHeaders(&msg, "UPDATE", cseq)
+	msg := sip.MethodUpdate.NewRequest(targetURI)
+	s.addDialogHeaders(&msg, cseq)
 	msg.Headers.Set("To", nonEmpty(resp.Header("To"), s.remoteTo))
 	msg.Headers.Add("Contact", s.contact)
 	msg.Headers.Set("Content-Type", "application/sdp")
@@ -216,7 +216,7 @@ func (s dialogSnapshot) buildPreconditionUPDATEForResponse(resp sip.Message, cse
 }
 
 func (s dialogSnapshot) buildPreconditionUPDATE(cseq int64, body []byte) sip.Message {
-	msg := s.buildDialogRequest("UPDATE", cseq)
+	msg := s.buildDialogRequest(sip.MethodUpdate, cseq)
 	msg.Headers.Set("Content-Type", "application/sdp")
 	msg.Headers.Add("Require", preconditionOption)
 	msg.Body = append([]byte(nil), body...)
@@ -227,7 +227,7 @@ func (s dialogSnapshot) buildSessionRefreshRequest(cseq int64, timer sessionTime
 	if s.peerAllowsUPDATE {
 		return s.buildSessionRefreshUPDATE(cseq, timer)
 	}
-	msg := s.buildDialogRequest("INVITE", cseq)
+	msg := s.buildDialogRequest(sip.MethodInvite, cseq)
 	addTokenHeader(&msg, "Supported", sessionTimerOption)
 	if len(s.localSDP) != 0 {
 		msg.Headers.Set("Content-Type", "application/sdp")
@@ -249,7 +249,7 @@ func (s dialogSnapshot) buildSessionRefreshRequest(cseq int64, timer sessionTime
 }
 
 func (s dialogSnapshot) buildMediaReINVITE(cseq int64, timer sessionTimerState, body []byte) sip.Message {
-	msg := s.buildDialogRequest("INVITE", cseq)
+	msg := s.buildDialogRequest(sip.MethodInvite, cseq)
 	msg.Headers.Set("Content-Type", "application/sdp")
 	msg.Body = append([]byte(nil), body...)
 	addTokenHeader(&msg, "Supported", sessionTimerOption)
@@ -278,8 +278,8 @@ func (s dialogSnapshot) addPreconditionSupport(msg *sip.Message, body []byte) {
 
 func (s dialogSnapshot) buildBYEForResponse(resp sip.Message, cseq int64, reason string) sip.Message {
 	targetURI := nonEmpty(sip.AddressURI(resp.Header("Contact")), sip.AddressURI(resp.Header("To")), s.targetURI)
-	msg := sip.NewRequest("BYE", targetURI)
-	s.addDialogHeaders(&msg, "BYE", cseq)
+	msg := sip.MethodBYE.NewRequest(targetURI)
+	s.addDialogHeaders(&msg, cseq)
 	msg.Headers.Set("To", nonEmpty(resp.Header("To"), s.remoteTo))
 	msg.Headers.Add("Contact", s.contact)
 	if reason != "" {
@@ -289,9 +289,9 @@ func (s dialogSnapshot) buildBYEForResponse(resp sip.Message, cseq int64, reason
 	return msg
 }
 
-func (s dialogSnapshot) buildDialogRequest(method string, cseq int64) sip.Message {
-	msg := sip.NewRequest(method, s.targetURI)
-	s.addDialogHeaders(&msg, method, cseq)
+func (s dialogSnapshot) buildDialogRequest(method sip.Method, cseq int64) sip.Message {
+	msg := method.NewRequest(s.targetURI)
+	s.addDialogHeaders(&msg, cseq)
 	msg.Headers.Add("Contact", s.contact)
 	s.applyRequestPolicy(&msg, nil)
 	return msg

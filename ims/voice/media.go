@@ -6,8 +6,23 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"reflect"
 	"time"
 )
+
+// A mediaFlow owns the transport and peer used by one packet callback.
+// A reserved transport has a zero key until its peer is configured.
+type mediaFlow struct {
+	transport   MediaTransport
+	key         mediaResourceKey
+	configuring bool
+}
+
+// A factory may return the current handle again. Interface equality is safe
+// only for comparable handles, including the usual pointer implementations.
+func (flow *mediaFlow) owns(transport MediaTransport) bool {
+	return flow != nil && transport != nil && reflect.ValueOf(transport).Comparable() && flow.transport == transport
+}
 
 type mediaResourceKey struct {
 	localPort      int
@@ -31,24 +46,18 @@ func newMediaResourceKey(localPort int, media NegotiatedMedia) mediaResourceKey 
 	}
 }
 
-func (c *Call) resetMediaResourcesLocked() {
+func (c *Call) resetMediaQoSLocked() {
 	c.localQoSStatus = qosStatusNone
-	c.mediaResource = mediaResourceKey{}
 	c.qosMediaResource = mediaResourceKey{}
 	c.invalidateMediaBearerLocked()
 }
 
-func (c *Call) configureMediaResourceLocked(key mediaResourceKey) {
-	if c.mediaResource == key {
-		return
+func (c *Call) setMediaFlowLocked(flow *mediaFlow) {
+	c.stopMediaWatchLocked()
+	c.mediaFlow = flow
+	if flow == nil || flow.key == (mediaResourceKey{}) || c.qosMediaResource != flow.key {
+		c.resetMediaQoSLocked()
 	}
-	c.mediaResource = key
-	if c.qosMediaResource == key {
-		return
-	}
-	c.localQoSStatus = qosStatusNone
-	c.qosMediaResource = mediaResourceKey{}
-	c.invalidateMediaBearerLocked()
 }
 
 func (c *Call) openEarlyMedia(ctx context.Context, answer sdpOffer) error {
@@ -73,14 +82,21 @@ func (c *Call) openEarlyMedia(ctx context.Context, answer sdpOffer) error {
 
 func (c *Call) closeMedia() error {
 	c.mu.Lock()
-	transport := c.transport
-	c.transport = nil
-	c.resetMediaResourcesLocked()
+	transport := c.detachMediaLocked()
 	c.mu.Unlock()
 	if transport == nil {
 		return nil
 	}
 	return transport.Close()
+}
+
+func (c *Call) detachMediaLocked() MediaTransport {
+	flow := c.mediaFlow
+	c.setMediaFlowLocked(nil)
+	if flow == nil {
+		return nil
+	}
+	return flow.transport
 }
 
 func (c *Call) mediaTransport(action callAction) (MediaTransport, error) {
@@ -89,18 +105,18 @@ func (c *Call) mediaTransport(action callAction) (MediaTransport, error) {
 	if c.closed {
 		return nil, fmt.Errorf("%s: call is closed", action)
 	}
-	if c.transport == nil {
+	if c.mediaFlow == nil {
 		return nil, fmt.Errorf("%s: media transport is not configured", action)
 	}
 	if action == callActionWriteRTCP && !c.mediaBearerReadyLocked() {
 		return nil, errMediaBearerUnavailable
 	}
-	return c.transport, nil
+	return c.mediaFlow.transport, nil
 }
 
 func (c *Call) prepareMedia(ctx context.Context) error {
 	c.mu.Lock()
-	if c.transport != nil {
+	if c.mediaFlow != nil {
 		c.mu.Unlock()
 		return nil
 	}
@@ -124,16 +140,18 @@ func (c *Call) prepareMedia(ctx context.Context) error {
 		return nil
 	}
 	c.mu.Lock()
-	if c.closed {
+	current := c.mediaFlow
+	if current == nil && !c.closed && c.state != CallStateEnding {
+		c.setMediaFlowLocked(&mediaFlow{transport: transport})
 		c.mu.Unlock()
+		return nil
+	}
+	c.mu.Unlock()
+	if !current.owns(transport) {
 		if err := transport.Close(); err != nil {
 			return fmt.Errorf("closing prepared call media: %w", err)
 		}
-		return nil
 	}
-	c.transport = transport
-	c.resetMediaResourcesLocked()
-	c.mu.Unlock()
 	return nil
 }
 
@@ -225,38 +243,56 @@ func newMediaConfig(localPort int, localSDP []byte, media NegotiatedMedia) Media
 
 func (c *Call) configureMedia(ctx context.Context, localSDP []byte, media NegotiatedMedia) error {
 	c.mu.Lock()
-	previous := c.transport
-	prepared := c.mediaResource == (mediaResourceKey{})
+	previous := c.mediaFlow
 	localPort := c.localPort
+	var configurable MediaTransportConfigurer
+	var prepared MediaTransport
+	if previous != nil {
+		configurable, _ = previous.transport.(MediaTransportConfigurer)
+		if previous.configuring {
+			c.mu.Unlock()
+			return errors.New("configuring voice media remote: peer update already in progress")
+		}
+		if configurable != nil {
+			previous.configuring = true
+		} else if previous.key == (mediaResourceKey{}) && c.endpoint.cfg.OpenMedia != nil {
+			prepared = c.detachMediaLocked()
+			previous = nil
+		}
+	}
 	c.mu.Unlock()
 
-	cfg := newMediaConfig(localPort, localSDP, media)
-	cfg.OnPacket = c.recordMediaPacket
-	resourceKey := newMediaResourceKey(localPort, media)
-	if configurable, ok := previous.(MediaTransportConfigurer); ok {
-		if err := configurable.ConfigureRemote(ctx, cfg); err != nil {
-			return fmt.Errorf("configuring voice media remote: %w", err)
+	if prepared != nil {
+		if err := prepared.Close(); err != nil {
+			return fmt.Errorf("closing prepared call media: %w", err)
 		}
+	}
+	next := &mediaFlow{key: newMediaResourceKey(localPort, media)}
+	cfg := newMediaConfig(localPort, localSDP, media)
+	if configurable != nil && previous.key == next.key {
+		next = previous
+	}
+	cfg.OnPacket = func(packet MediaPacket) { c.recordMediaPacket(next, packet) }
+	if configurable != nil {
+		err := configurable.ConfigureRemote(ctx, cfg)
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		if c.transport != previous || c.closed {
+		previous.configuring = false
+		if err != nil {
+			return fmt.Errorf("configuring voice media remote: %w", err)
+		}
+		if c.mediaFlow != previous || c.closed || c.state == CallStateEnding {
 			return errors.New("configuring voice media remote: transport changed")
 		}
-		c.configureMediaResourceLocked(resourceKey)
+		if next != previous {
+			next.transport = previous.transport
+			c.setMediaFlowLocked(next)
+		}
 		return nil
 	}
 	if c.endpoint.cfg.OpenMedia == nil {
 		return nil
 	}
-	// A prepared socket holds the local port for the initial offer. During
-	// renegotiation keep the active flow until its replacement succeeds.
-	if previous != nil && prepared {
-		if err := c.closeMedia(); err != nil {
-			return fmt.Errorf("closing prepared call media: %w", err)
-		}
-		previous = nil
-	}
-
 	transport, err := c.endpoint.cfg.OpenMedia(ctx, cfg)
 	if err != nil {
 		return fmt.Errorf("opening call media: %w", err)
@@ -265,15 +301,20 @@ func (c *Call) configureMedia(ctx context.Context, localSDP []byte, media Negoti
 		return errors.New("opening call media: media transport is nil")
 	}
 	c.mu.Lock()
-	if c.closed || c.transport != previous {
+	current := c.mediaFlow
+	if c.closed || c.state == CallStateEnding || current != previous {
 		c.mu.Unlock()
-		return errors.Join(errors.New("opening call media: transport changed"), transport.Close())
+		err := errors.New("opening call media: transport changed")
+		if current.owns(transport) {
+			return err
+		}
+		return errors.Join(err, transport.Close())
 	}
-	c.transport = transport
-	c.configureMediaResourceLocked(resourceKey)
+	next.transport = transport
+	c.setMediaFlowLocked(next)
 	c.mu.Unlock()
-	if previous != nil && previous != transport {
-		if err := previous.Close(); err != nil {
+	if previous != nil && !previous.owns(transport) {
+		if err := previous.transport.Close(); err != nil {
 			c.endpoint.emitError(fmt.Errorf("closing replaced call media: %w", err))
 		}
 	}
@@ -379,7 +420,7 @@ func (c *Call) waitMediaResources(ctx context.Context, localSDP []byte, media Ne
 	return lost, ctx.Err()
 }
 
-func (c *Call) confirmedQoSStatus(media NegotiatedMedia) string {
+func (c *Call) confirmedQoSStatus(media NegotiatedMedia) qosStatus {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.qosMediaResource != newMediaResourceKey(c.localPort, media) || bearerStatus(c.bearerLost) != nil {
@@ -416,7 +457,7 @@ func (c *Call) WritePacket(ctx context.Context, data []byte) error {
 		c.mu.Unlock()
 		return errors.New("writing call media: call is closed")
 	}
-	if c.transport == nil {
+	if c.mediaFlow == nil {
 		c.mu.Unlock()
 		return errors.New("writing call media: media transport is not configured")
 	}
@@ -428,7 +469,7 @@ func (c *Call) WritePacket(ctx context.Context, data []byte) error {
 		c.mu.Unlock()
 		return errors.New("writing call media: call is on hold")
 	}
-	transport := c.transport
+	transport := c.mediaFlow.transport
 	media := c.media
 	c.mu.Unlock()
 	wire, sent, ok, err := c.prepareOutgoingRTPPacket(data)
@@ -534,9 +575,13 @@ func (c *Call) WriteRTCP(ctx context.Context, data []byte) error {
 	return errors.New("writing call rtcp: media transport does not support rtcp")
 }
 
-func (c *Call) recordMediaPacket(packet MediaPacket) {
-	c.receiveDTMF(packet)
+func (c *Call) recordMediaPacket(flow *mediaFlow, packet MediaPacket) {
 	c.mu.Lock()
+	if c.closed || flow == nil || flow != c.mediaFlow {
+		c.mu.Unlock()
+		return
+	}
+	events := c.receiveDTMFLocked(packet)
 	if packet.RTCP && packet.RTCPSenderReport {
 		r := &c.rtcpRecv
 		if !r.initialized || r.ssrc == packet.RTCPSenderSSRC {
@@ -548,14 +593,18 @@ func (c *Call) recordMediaPacket(packet MediaPacket) {
 	if !packet.RTCP && packet.RTPPayloadBytes > 0 {
 		c.recordRTPReceiveLocked(packet)
 	}
-	activity := c.mediaActivity
+	watch := c.mediaWatch
 	c.mu.Unlock()
-	if activity == nil {
-		return
+	if watch != nil {
+		select {
+		case watch.activity <- packet:
+		default:
+		}
 	}
-	select {
-	case activity <- packet:
-	default:
+	if c.endpoint != nil && c.endpoint.cfg.OnDTMF != nil {
+		for _, event := range events {
+			c.endpoint.cfg.OnDTMF(event)
+		}
 	}
 }
 
@@ -605,17 +654,16 @@ func (c *Call) recordRTPReceiveLocked(packet MediaPacket) {
 	r.lastArrival = now
 }
 
-func (c *Call) writeRTCPReport(done <-chan struct{}) {
+func (c *Call) writeRTCPReport(done <-chan struct{}, watch *mediaWatch) {
 	c.mu.Lock()
 	now := time.Now()
-	transport := c.transport
+	flow := c.mediaFlow
 	ssrc := c.rtcpSSRC
 	if c.rtpSend.initialized {
 		ssrc = c.rtpSend.ssrc
 	}
 	cname := c.id
-	closed := c.closed
-	if closed || transport == nil || !c.mediaBearerReadyLocked() {
+	if c.closed || c.mediaWatch != watch || flow == nil || !c.mediaBearerReadyLocked() {
 		c.mu.Unlock()
 		return
 	}
@@ -632,7 +680,7 @@ func (c *Call) writeRTCPReport(done <-chan struct{}) {
 
 	ctx, cancel := contextWithDoneTimeout(done, callReleaseTimeout)
 	defer cancel()
-	if rtcp, ok := transport.(rtcpWriter); ok {
+	if rtcp, ok := flow.transport.(rtcpWriter); ok {
 		if err := rtcp.WriteRTCP(ctx, packet); err != nil && c.State() != CallStateEnded {
 			c.endpoint.emitError(fmt.Errorf("sending call rtcp: %w", err))
 		}
@@ -689,51 +737,41 @@ func (c *Call) startMediaInactivityWatch() {
 	endOnRTPInactivity := c.endpoint.cfg.endsCallOnAudioInactivity(AudioInactivityRTPOnConnected)
 	endOnRTCPInactivity := c.endpoint.cfg.endsCallOnAudioInactivity(AudioInactivityRTCPOnConnected)
 	c.mu.Lock()
-	held := callIsHeld(c.hold)
-	emergency := c.emergency
-	c.mu.Unlock()
-	if held {
-		rtpTimeout = 0
-		endOnRTPInactivity = false
-		endOnRTCPInactivity = c.endpoint.cfg.endsCallOnAudioInactivity(AudioInactivityRTCPOnHold)
-	} else if emergency {
-		endOnRTPInactivity = c.endpoint.cfg.endsCallOnAudioInactivity(AudioInactivityE911RTP)
-		endOnRTCPInactivity = c.endpoint.cfg.endsCallOnAudioInactivity(AudioInactivityE911RTCP)
-	}
-	c.mu.Lock()
-	if c.mediaWatchStop != nil || c.closed {
+	if c.mediaWatch != nil || c.closed || c.state == CallStateEnding {
 		c.mu.Unlock()
 		return
 	}
+	if callIsHeld(c.hold) {
+		rtpTimeout = 0
+		endOnRTPInactivity = false
+		endOnRTCPInactivity = c.endpoint.cfg.endsCallOnAudioInactivity(AudioInactivityRTCPOnHold)
+	} else if c.emergency {
+		endOnRTPInactivity = c.endpoint.cfg.endsCallOnAudioInactivity(AudioInactivityE911RTP)
+		endOnRTCPInactivity = c.endpoint.cfg.endsCallOnAudioInactivity(AudioInactivityE911RTCP)
+	}
 	media := c.media
-	transport := c.transport
-	rtcpSendInterval := intervalFor(media)
+	var rtcpSendInterval time.Duration
 	if media.RTCPDisabled {
 		rtcpTimeout = 0
-		rtcpSendInterval = 0
-	}
-	if rtcpSendInterval > 0 {
-		if _, ok := transport.(rtcpWriter); !ok {
-			rtcpSendInterval = 0
+	} else if c.mediaFlow != nil {
+		if _, ok := c.mediaFlow.transport.(rtcpWriter); ok {
+			rtcpSendInterval = intervalFor(media)
 		}
 	}
-	activity := make(chan MediaPacket, 16)
-	stop := make(chan struct{})
-	c.mediaActivity = activity
-	c.mediaWatchStop = stop
+	watch := &mediaWatch{
+		stop:                make(chan struct{}),
+		activity:            make(chan MediaPacket, 16),
+		rtpTimeout:          rtpTimeout,
+		rtcpTimeout:         rtcpTimeout,
+		rtcpSendInterval:    rtcpSendInterval,
+		endOnRTPInactivity:  endOnRTPInactivity,
+		endOnRTCPInactivity: endOnRTCPInactivity,
+	}
+	c.mediaWatch = watch
 	c.mu.Unlock()
 
 	c.endpoint.startBackgroundTask(func(done <-chan struct{}) {
-		c.runMediaInactivityWatch(mediaWatch{
-			done:                done,
-			stop:                stop,
-			activity:            activity,
-			rtpTimeout:          rtpTimeout,
-			rtcpTimeout:         rtcpTimeout,
-			rtcpSendInterval:    rtcpSendInterval,
-			endOnRTPInactivity:  endOnRTPInactivity,
-			endOnRTCPInactivity: endOnRTCPInactivity,
-		})
+		c.runMediaInactivityWatch(done, watch)
 	})
 }
 
@@ -752,9 +790,8 @@ func rtcpInterval(media NegotiatedMedia) time.Duration {
 }
 
 type mediaWatch struct {
-	done                <-chan struct{}
-	stop                <-chan struct{}
-	activity            <-chan MediaPacket
+	stop                chan struct{}
+	activity            chan MediaPacket
 	rtpTimeout          time.Duration
 	rtcpTimeout         time.Duration
 	rtcpSendInterval    time.Duration
@@ -762,84 +799,83 @@ type mediaWatch struct {
 	endOnRTCPInactivity bool
 }
 
-func (c *Call) runMediaInactivityWatch(w mediaWatch) {
+func (c *Call) runMediaInactivityWatch(done <-chan struct{}, watch *mediaWatch) {
 	var rtpTimer *time.Timer
 	var rtpC <-chan time.Time
-	if w.rtpTimeout > 0 {
-		rtpTimer = time.NewTimer(w.rtpTimeout)
+	if watch.rtpTimeout > 0 {
+		rtpTimer = time.NewTimer(watch.rtpTimeout)
 		rtpC = rtpTimer.C
 		defer rtpTimer.Stop()
 	}
 	var rtcpTimer *time.Timer
 	var rtcpC <-chan time.Time
-	if w.rtcpTimeout > 0 {
-		rtcpTimer = time.NewTimer(w.rtcpTimeout)
+	if watch.rtcpTimeout > 0 {
+		rtcpTimer = time.NewTimer(watch.rtcpTimeout)
 		rtcpC = rtcpTimer.C
 		defer rtcpTimer.Stop()
 	}
 	var rtcpSendTicker *time.Ticker
 	var rtcpSendC <-chan time.Time
-	if w.rtcpSendInterval > 0 {
-		c.writeRTCPReport(w.done)
-		rtcpSendTicker = time.NewTicker(w.rtcpSendInterval)
+	if watch.rtcpSendInterval > 0 {
+		c.writeRTCPReport(done, watch)
+		rtcpSendTicker = time.NewTicker(watch.rtcpSendInterval)
 		rtcpSendC = rtcpSendTicker.C
 		defer rtcpSendTicker.Stop()
 	}
 	for {
 		select {
-		case <-w.done:
+		case <-done:
 			return
-		case <-w.stop:
+		case <-watch.stop:
 			return
-		case packet := <-w.activity:
+		case packet := <-watch.activity:
 			if packet.RTCP {
 				if packet.RTCPBye {
-					c.endAfterMediaEvent(w.done, mediaReleaseRTCPBye)
+					c.endAfterMediaEvent(done, watch, mediaReleaseRTCPBye)
 					return
 				}
 				if rtcpTimer != nil {
-					resetTimer(rtcpTimer, w.rtcpTimeout)
+					resetTimer(rtcpTimer, watch.rtcpTimeout)
 				}
 			} else if rtpTimer != nil {
-				resetTimer(rtpTimer, w.rtpTimeout)
+				resetTimer(rtpTimer, watch.rtpTimeout)
 			}
 		case <-rtpC:
-			if w.endOnRTPInactivity {
-				c.endAfterMediaEvent(w.done, mediaReleaseRTPTimeout)
+			if watch.endOnRTPInactivity {
+				c.endAfterMediaEvent(done, watch, mediaReleaseRTPTimeout)
 				return
 			}
-			c.noteMediaInactivity(mediaReleaseRTPTimeout, w.rtpTimeout)
+			c.noteMediaInactivity(mediaReleaseRTPTimeout, watch.rtpTimeout)
 			if rtpTimer != nil {
-				resetTimer(rtpTimer, w.rtpTimeout)
+				resetTimer(rtpTimer, watch.rtpTimeout)
 			}
 		case <-rtcpC:
-			if w.endOnRTCPInactivity {
-				c.endAfterMediaEvent(w.done, mediaReleaseRTCPTimeout)
+			if watch.endOnRTCPInactivity {
+				c.endAfterMediaEvent(done, watch, mediaReleaseRTCPTimeout)
 				return
 			}
-			c.noteMediaInactivity(mediaReleaseRTCPTimeout, w.rtcpTimeout)
+			c.noteMediaInactivity(mediaReleaseRTCPTimeout, watch.rtcpTimeout)
 			if rtcpTimer != nil {
-				resetTimer(rtcpTimer, w.rtcpTimeout)
+				resetTimer(rtcpTimer, watch.rtcpTimeout)
 			}
 		case <-rtcpSendC:
-			c.writeRTCPReport(w.done)
+			c.writeRTCPReport(done, watch)
 		}
+	}
+}
+
+func (c *Call) stopMediaWatchLocked() {
+	if c.mediaWatch != nil {
+		close(c.mediaWatch.stop)
+		c.mediaWatch = nil
 	}
 }
 
 func (c *Call) restartMediaInactivityWatch() {
 	c.mu.Lock()
-	stop := c.mediaWatchStop
-	c.mediaWatchStop = nil
-	c.mediaActivity = nil
-	closed := c.closed
+	c.stopMediaWatchLocked()
 	c.mu.Unlock()
-	if stop != nil {
-		close(stop)
-	}
-	if !closed {
-		c.startMediaInactivityWatch()
-	}
+	c.startMediaInactivityWatch()
 }
 
 func (c *Call) noteMediaInactivity(reason mediaReleaseReason, timeout time.Duration) {
@@ -850,30 +886,34 @@ func (c *Call) noteMediaInactivity(reason mediaReleaseReason, timeout time.Durat
 	c.endpoint.logger.Debug("call media inactivity", "call_id", id, "state", state, "reason", reason.cause(), "timeout", timeout)
 }
 
-func (c *Call) endAfterMediaEvent(done <-chan struct{}, reason mediaReleaseReason) {
+func (c *Call) endAfterMediaEvent(done <-chan struct{}, watch *mediaWatch, reason mediaReleaseReason) {
 	c.mu.Lock()
-	if c.closed {
+	if c.closed || c.state == CallStateEnding || c.mediaWatch != watch {
 		c.mu.Unlock()
 		return
 	}
 	state := c.state
-	stop := c.mediaWatchStop
-	c.mediaWatchStop = nil
-	c.mediaActivity = nil
-	c.mu.Unlock()
-	if stop != nil {
-		close(stop)
-	}
-
-	if err := c.closeMedia(); err != nil {
-		c.endpoint.emitError(fmt.Errorf("closing media after inactivity: %w", err))
-	}
+	transport := c.detachMediaLocked()
 	cause := reason.cause()
-	if state != CallStateActive && state != CallStateConfirmed {
+	release := state == CallStateActive || state == CallStateConfirmed
+	var event CallEvent
+	if release {
+		event = c.setStateLocked(CallStateEnding, cause)
+	}
+	c.mu.Unlock()
+
+	if release {
+		c.endpoint.emit(event)
+	}
+	if transport != nil {
+		if err := transport.Close(); err != nil {
+			c.endpoint.emitError(fmt.Errorf("closing media after inactivity: %w", err))
+		}
+	}
+	if !release {
 		c.endpoint.logger.Debug("call media release before confirmed dialog", "call_id", c.id, "state", state, "reason", cause)
 		return
 	}
-	c.setState(CallStateEnding, cause)
 	c.releaseMediaDialog(done, cause, reason.sipReason())
 }
 

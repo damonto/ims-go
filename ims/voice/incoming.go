@@ -55,7 +55,7 @@ func incomingCallerNumber(msg sip.Message) string {
 func (s *Endpoint) handleIncomingInvite(ctx context.Context, req session.Request) error {
 	if existing := s.lookupIncoming(req.Message); existing != nil {
 		existing.mu.Lock()
-		resp := existing.inviteOK
+		resp := existing.initialInviteOK
 		alerted := existing.incomingAlerted
 		existing.mu.Unlock()
 		if resp.StartLine != "" {
@@ -115,6 +115,7 @@ func (s *Endpoint) handleIncomingInvite(ctx context.Context, req session.Request
 	}
 	callCfg.Preconditions = preconditions
 
+	inviteSeq := sip.CSeqNumber(req.Message.Header("CSeq"))
 	state := s.reg.State()
 	call := &Call{
 		endpoint:         s,
@@ -130,8 +131,8 @@ func (s *Endpoint) handleIncomingInvite(ctx context.Context, req session.Request
 		remoteAllow:      req.Message.Header("Allow"),
 		targetURI:        nonEmpty(sip.AddressURI(req.Message.Header("Contact")), sip.AddressURI(req.Message.Header("From"))),
 		routeSet:         req.Message.HeaderList("Record-Route"),
-		inviteSeq:        sip.CSeqNumber(req.Message.Header("CSeq")),
-		remoteCSeq:       sip.CSeqNumber(req.Message.Header("CSeq")),
+		inviteSeq:        inviteSeq,
+		minRemoteCSeq:    inviteSeq + 1,
 		localSDP:         append([]byte(nil), answerBody...),
 		localPort:        localPort,
 		localQoSStatus:   qosStatusNone,
@@ -515,19 +516,10 @@ func (s *Endpoint) writeRinging(ctx context.Context, req session.Request, call *
 	resp.Headers.Add("Contact", contactValue(s.reg.State()))
 	resp.Headers.Add("Allow", sip.DefaultClientAllow)
 	resp.Headers.Add("Accept", callAcceptHeader(false, false))
-	var rseq int64
 	if call != nil && s.canSendReliableProvisional(req.Message) {
-		resp.Headers.Add("Require", reliableProvisionalOption)
-		rseq = call.beginReliableProvisional(sipStatusRinging, sip.CSeqNumber(req.Message.Header("CSeq")), "INVITE")
-		resp.Headers.Add("RSeq", strconv.FormatInt(rseq, 10))
+		return call.writeReliableProvisional(ctx, req, resp)
 	}
-	if err := s.sess.WriteResponse(ctx, req, resp); err != nil {
-		return err
-	}
-	if rseq != 0 {
-		call.startReliableProvisionalRetransmit(req, resp, rseq)
-	}
-	return nil
+	return s.sess.WriteResponse(ctx, req, resp)
 }
 
 func (s *Endpoint) writeProgress(ctx context.Context, req session.Request, call *Call, body []byte, reliable bool) error {
@@ -538,12 +530,6 @@ func (s *Endpoint) writeProgress(ctx context.Context, req session.Request, call 
 	resp.Headers.Add("Contact", contactValue(s.reg.State()))
 	resp.Headers.Add("Allow", sip.DefaultClientAllow)
 	resp.Headers.Add("Accept", callAcceptHeader(false, false))
-	var rseq int64
-	if reliable {
-		resp.Headers.Add("Require", reliableProvisionalOption)
-		rseq = call.beginReliableProvisional(sipStatusSessionProgress, sip.CSeqNumber(req.Message.Header("CSeq")), "INVITE")
-		resp.Headers.Add("RSeq", strconv.FormatInt(rseq, 10))
-	}
 	if len(body) != 0 {
 		if err := setInviteResponseBody(&resp, s.cfg, call.localURI, false, body); err != nil {
 			return err
@@ -555,13 +541,10 @@ func (s *Endpoint) writeProgress(ctx context.Context, req session.Request, call 
 		call.localSDP = append([]byte(nil), body...)
 		call.mu.Unlock()
 	}
-	if err := s.sess.WriteResponse(ctx, req, resp); err != nil {
-		return err
+	if reliable {
+		return call.writeReliableProvisional(ctx, req, resp)
 	}
-	if rseq != 0 {
-		call.startReliableProvisionalRetransmit(req, resp, rseq)
-	}
-	return nil
+	return s.sess.WriteResponse(ctx, req, resp)
 }
 
 func (s *Endpoint) addAccessNetworkInfo(resp *sip.Message) {
@@ -581,5 +564,5 @@ func (s *Endpoint) addAccessNetworkInfo(resp *sip.Message) {
 }
 
 func responseCanCarryAccessNetworkInfo(resp sip.Message) bool {
-	return !strings.EqualFold(sip.CSeqMethod(resp.Header("CSeq")), "CANCEL")
+	return resp.CSeqMethod() != sip.MethodCancel
 }

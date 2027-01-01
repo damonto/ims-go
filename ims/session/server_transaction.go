@@ -19,7 +19,7 @@ type serverTransaction struct {
 	key       string
 	reliable  bool
 
-	method     string
+	method     sip.Method
 	branch     string
 	sentBy     string
 	requestURI string
@@ -61,7 +61,7 @@ func newServerTransaction(s *Stack, req Request) *serverTransaction {
 		request:    msg,
 		key:        serverTransactionKey(msg),
 		reliable:   transportIsReliable(req.Transport),
-		method:     strings.ToUpper(msg.Method()),
+		method:     msg.RequestMethod(),
 		branch:     strings.TrimSpace(sip.TopViaBranch(via)),
 		sentBy:     strings.TrimSpace(sip.TopViaSentBy(via)),
 		requestURI: strings.TrimSpace(sip.RequestURI(msg)),
@@ -74,11 +74,11 @@ func newServerTransaction(s *Stack, req Request) *serverTransaction {
 }
 
 func (s *Stack) processServerTransaction(ctx context.Context, req Request) (bool, error) {
-	method := strings.ToUpper(strings.TrimSpace(req.Message.Method()))
+	method := req.Message.RequestMethod()
 	switch method {
 	case "":
 		return false, nil
-	case "ACK":
+	case sip.MethodACK:
 		tx := s.matchServerACK(req.Message)
 		if tx == nil {
 			return false, nil
@@ -88,7 +88,7 @@ func (s *Stack) processServerTransaction(ctx context.Context, req Request) (bool
 			return true, nil
 		}
 		return false, nil
-	case "CANCEL":
+	case sip.MethodCancel:
 		tx := s.matchCanceledTransaction(req.Message)
 		if tx == nil {
 			return true, s.WriteStatus(ctx, req, sipStatusCallTransactionDoesNotExist, "Call/Transaction Does Not Exist")
@@ -123,7 +123,7 @@ func (s *Stack) processServerTransaction(ctx context.Context, req Request) (bool
 func (tx *serverTransaction) acceptedInvite() bool {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
-	return tx.method == "INVITE" && tx.state == serverTransactionAccepted
+	return tx.method == sip.MethodInvite && tx.state == serverTransactionAccepted
 }
 
 func (s *Stack) isMergedRequest(msg sip.Message) bool {
@@ -258,7 +258,7 @@ func (tx *serverTransaction) recordResponse(resp sip.Message) {
 	method := tx.method
 	status := tx.finalStatus
 	timers := tx.session.cfg.TransactionTimers
-	if final && method == "INVITE" && status >= 300 {
+	if final && method == sip.MethodInvite && status >= 300 {
 		tx.state = serverTransactionCompleted
 		if !reliable {
 			tx.retryDelay = timers.T1
@@ -266,7 +266,7 @@ func (tx *serverTransaction) recordResponse(resp sip.Message) {
 		}
 		tx.startLifetimeTimer(timers.TH)
 	}
-	if final && method == "INVITE" && status < 300 {
+	if final && method == sip.MethodInvite && status < 300 {
 		tx.state = serverTransactionAccepted
 		tx.startLifetimeTimer(timers.TL)
 	}
@@ -275,10 +275,10 @@ func (tx *serverTransaction) recordResponse(resp sip.Message) {
 	if !final {
 		return
 	}
-	if method == "INVITE" && status >= 300 {
+	if method == sip.MethodInvite && status >= 300 {
 		return
 	}
-	if method == "INVITE" {
+	if method == sip.MethodInvite {
 		return
 	}
 	if reliable {
@@ -289,7 +289,7 @@ func (tx *serverTransaction) recordResponse(resp sip.Message) {
 }
 
 func (tx *serverTransaction) startInviteTryingTimer() {
-	if tx.method != "INVITE" {
+	if tx.method != sip.MethodInvite {
 		return
 	}
 	tx.mu.Lock()
@@ -345,7 +345,7 @@ func (tx *serverTransaction) handleCancel(ctx context.Context) error {
 	transport := tx.transport
 	peer := tx.peer
 	tx.mu.Unlock()
-	if final || method != "INVITE" {
+	if final || method != sip.MethodInvite {
 		return nil
 	}
 	resp := sip.NewResponse(sipStatusRequestTerminated, "Request Terminated")
@@ -444,7 +444,7 @@ func (tx *serverTransaction) startLifetimeTimer(timeout time.Duration) {
 		completed := tx.state == serverTransactionCompleted
 		tx.mu.Unlock()
 		if completed {
-			tx.fail(&TransactionTimeoutError{Method: tx.method, Timer: "H"})
+			tx.fail(TimerH.timeout(tx.method))
 			return
 		}
 		tx.session.unregisterServerTransaction(tx)
@@ -472,8 +472,8 @@ func (tx *serverTransaction) markTerminated() {
 }
 
 func serverTransactionKey(msg sip.Message) string {
-	method := strings.ToUpper(strings.TrimSpace(msg.Method()))
-	if method == "" || method == "ACK" || method == "CANCEL" {
+	method := msg.RequestMethod()
+	if method == "" || method == sip.MethodACK || method == sip.MethodCancel {
 		return ""
 	}
 	via := strings.TrimSpace(msg.Header("Via"))
@@ -483,7 +483,7 @@ func serverTransactionKey(msg sip.Message) string {
 		if sentBy == "" {
 			return ""
 		}
-		return "3261|" + branch + "|" + canonicalSIPSentBy(sentBy) + "|" + method
+		return "3261|" + branch + "|" + canonicalSIPSentBy(sentBy) + "|" + string(method)
 	}
 
 	requestURI := strings.TrimSpace(sip.RequestURI(msg))
@@ -514,7 +514,7 @@ func cancelMatchesServerTransaction(msg sip.Message, tx *serverTransaction) bool
 }
 
 func ackMatchesServerTransaction(msg sip.Message, tx *serverTransaction) bool {
-	if tx.method != "INVITE" {
+	if tx.method != sip.MethodInvite {
 		return false
 	}
 	via := strings.TrimSpace(msg.Header("Via"))

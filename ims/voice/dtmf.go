@@ -76,7 +76,7 @@ func (c *Call) SendDTMF(ctx context.Context, req DTMFRequest) error {
 		c.mu.Unlock()
 		return fmt.Errorf("sending dtmf: call state is %s", state)
 	}
-	if c.transport == nil {
+	if c.mediaFlow == nil {
 		c.mu.Unlock()
 		return errors.New("sending dtmf: media transport is not configured")
 	}
@@ -98,7 +98,7 @@ func (c *Call) SendDTMF(ctx context.Context, req DTMFRequest) error {
 		c.mu.Unlock()
 		return fmt.Errorf("sending dtmf: dtmf clock rate %d does not match speech clock rate %d", dtmf.ClockRate, media.ClockRate)
 	}
-	transport := c.transport
+	transport := c.mediaFlow.transport
 	rtp := c.rtpSend
 	if !rtp.initialized {
 		rtp = rtpSendState{

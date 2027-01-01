@@ -626,6 +626,9 @@ func TestMessageValidate(t *testing.T) {
 		wantOK bool
 	}{
 		{name: "valid", mutate: func(*Message) {}, wantOK: true},
+		{name: "zero cseq", mutate: func(msg *Message) { msg.Headers.Set("CSeq", "0 MESSAGE") }, wantOK: true},
+		{name: "largest request cseq", mutate: func(msg *Message) { msg.Headers.Set("CSeq", "2147483647 MESSAGE") }, wantOK: true},
+		{name: "cseq exceeds request limit", mutate: func(msg *Message) { msg.Headers.Set("CSeq", "2147483648 MESSAGE") }},
 		{name: "missing via", mutate: func(msg *Message) { msg.Headers.Del("Via") }},
 		{name: "missing from tag is accepted for rfc2543 compatibility", mutate: func(msg *Message) { msg.Headers.Set("From", "<sip:alice@example.com>") }, wantOK: true},
 		{name: "bad max forwards", mutate: func(msg *Message) { msg.Headers.Set("Max-Forwards", "many") }},
@@ -1082,6 +1085,39 @@ func TestPendingKeyUsesTopViaBranchAndMethod(t *testing.T) {
 	}
 	if messageKey == cancelKey {
 		t.Fatalf("PendingKey() keys are equal: %q", messageKey)
+	}
+}
+
+func TestMethodDispatchPreservesWireSpelling(t *testing.T) {
+	if method := NewResponse(200, "OK").RequestMethod(); method != "" {
+		t.Fatalf("response request method = %q, want empty", method)
+	}
+	for _, tc := range []struct {
+		wire     Method
+		dispatch Method
+	}{
+		{"iNvItE", MethodInvite},
+		{"X-TraceCall", "X-TRACECALL"},
+	} {
+		t.Run(string(tc.wire), func(t *testing.T) {
+			msg := tc.wire.NewRequest("sip:bob@example.com")
+			msg.Headers.Add("Via", "SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK-1")
+			msg.SetRequestCSeq(7)
+			wire := mustMarshalBinary(t, msg)
+			var parsed Message
+			if err := parsed.UnmarshalBinary([]byte(wire)); err != nil {
+				t.Fatal(err)
+			}
+			if parsed.RequestMethod() != tc.dispatch || parsed.CSeqMethod() != tc.dispatch {
+				t.Fatalf("dispatch methods = %q and %q, want %q", parsed.RequestMethod(), parsed.CSeqMethod(), tc.dispatch)
+			}
+			if parsed.Method() != string(tc.wire) || CSeqMethod(parsed.Header("CSeq")) != string(tc.wire) || PendingKey(parsed) != "z9hG4bK-1|"+string(tc.wire) {
+				t.Fatalf("wire method = %q, CSeq = %q, pending key = %q", parsed.Method(), parsed.Header("CSeq"), PendingKey(parsed))
+			}
+			if got := mustMarshalBinary(t, parsed); got != wire {
+				t.Fatalf("re-encoded message = %q, want %q", got, wire)
+			}
+		})
 	}
 }
 

@@ -61,8 +61,12 @@ type Config struct {
 	AudioInactivityCallEndReasons []AudioInactivityCallEndReason
 	LocalRTPPortMin               int
 	LocalRTPPortMax               int
-	PrepareMedia                  func(ctx context.Context, c MediaConfig) (MediaTransport, error)
-	OpenMedia                     func(ctx context.Context, c MediaConfig) (MediaTransport, error)
+	// PrepareMedia may reserve a local transport before the peer is known.
+	// The call owns a non-nil transport returned on success.
+	PrepareMedia func(ctx context.Context, c MediaConfig) (MediaTransport, error)
+	// OpenMedia opens a transport for negotiated media and transfers ownership
+	// to the call. An existing MediaTransportConfigurer can update the peer in place.
+	OpenMedia func(ctx context.Context, c MediaConfig) (MediaTransport, error)
 	// WaitMediaReady confirms that the network resources for the negotiated
 	// media are available. A successful packet transport alone does not satisfy
 	// IMS QoS preconditions. Without either callback, local QoS preconditions remain unmet.
@@ -78,6 +82,21 @@ type Config struct {
 	OnMedia func(MediaEvent)
 	OnError func(error)
 	Logger  *slog.Logger
+}
+
+// Clone copies the codec preferences and media settings. Callbacks and the logger are shared.
+func (c Config) Clone() Config {
+	c.Codecs = cloneCodecConfigs(c.Codecs)
+	c.GeolocationPIDFInvite = slices.Clone(c.GeolocationPIDFInvite)
+	c.PIDFShortCodes = slices.Clone(c.PIDFShortCodes)
+	c.AudioInactivityCallEndReasons = slices.Clone(c.AudioInactivityCallEndReasons)
+	if c.RTPInactivityTimeout != nil {
+		c.RTPInactivityTimeout = new(*c.RTPInactivityTimeout)
+	}
+	if c.RTCPInactivityTimeout != nil {
+		c.RTCPInactivityTimeout = new(*c.RTCPInactivityTimeout)
+	}
+	return c
 }
 
 type AudioCodecConfig struct {
@@ -117,8 +136,9 @@ type MediaConfig struct {
 	RemoteRTCPPort   int
 	RTCPMux          bool
 	Media            NegotiatedMedia
-	// OnPacket must be called once for each incoming packet, independently of
-	// ReadPacket, to deliver DTMF and track media activity. Use MediaPacketFromPayload.
+	// OnPacket belongs to this media configuration. Call it once for each
+	// incoming packet, independently of ReadPacket, using MediaPacketFromPayload.
+	// ConfigureRemote installs the callback together with the new peer.
 	OnPacket func(MediaPacket)
 }
 
@@ -216,7 +236,7 @@ func (c Config) Normalized() (Config, error) {
 	if c.GeolocationCountry != "" && !pidf.ValidCountry(c.GeolocationCountry) {
 		return Config{}, errors.New("normalizing voice config: geolocation country must be two letters")
 	}
-	if !strings.EqualFold(c.RTPProfile, "RTP/AVP") {
+	if !strings.EqualFold(c.RTPProfile, defaultRTPProfile) {
 		return Config{}, fmt.Errorf("normalizing voice config: unsupported rtp profile %q", c.RTPProfile)
 	}
 	if c.PTime < 0 {
@@ -254,9 +274,9 @@ func (c Config) Normalized() (Config, error) {
 	}
 	c.SessionRefresher = strings.ToLower(strings.TrimSpace(c.SessionRefresher))
 	if c.SessionRefresher == "" {
-		c.SessionRefresher = sessionRefresherNone
+		c.SessionRefresher = string(sessionRefresherNone)
 	}
-	switch c.SessionRefresher {
+	switch sessionRefresher(c.SessionRefresher) {
 	case sessionRefresherNone, sessionRefresherUAC, sessionRefresherUAS:
 	default:
 		return Config{}, fmt.Errorf("normalizing voice config: unsupported session refresher %q", c.SessionRefresher)
@@ -284,8 +304,9 @@ func (c Config) Normalized() (Config, error) {
 		return Config{}, err
 	}
 	if c.AudioInactivityCallEndReasons == nil {
-		c.AudioInactivityCallEndReasons = append([]AudioInactivityCallEndReason(nil), defaultAudioInactivityCallEndReasons...)
+		c.AudioInactivityCallEndReasons = defaultAudioInactivityCallEndReasons
 	}
+	c.AudioInactivityCallEndReasons = slices.Clone(c.AudioInactivityCallEndReasons)
 	for _, reason := range c.AudioInactivityCallEndReasons {
 		switch reason {
 		case AudioInactivityRTCPOnHold, AudioInactivityRTCPOnConnected, AudioInactivityRTPOnConnected, AudioInactivityE911RTCP, AudioInactivityE911RTP:
@@ -368,6 +389,21 @@ func normalizeShortCodes(values []string) []string {
 	return out
 }
 
+// Canonical returns the negotiated spelling for known codecs and preserves extension names.
+func (name AudioCodec) Canonical() AudioCodec {
+	trimmed := strings.TrimSpace(string(name))
+	switch codec := AudioCodec(strings.ToUpper(trimmed)); codec {
+	case CodecAMR, CodecAMRWB, CodecEVS, CodecPCMU:
+		return codec
+	case "AMRWB":
+		return CodecAMRWB
+	case "TELEPHONE-EVENT":
+		return CodecTelephoneEvent
+	default:
+		return AudioCodec(trimmed)
+	}
+}
+
 func normalizeCodecs(codecs []AudioCodecConfig) ([]AudioCodecConfig, error) {
 	if len(codecs) == 0 {
 		codecs = []AudioCodecConfig{
@@ -381,38 +417,21 @@ func normalizeCodecs(codecs []AudioCodecConfig) ([]AudioCodecConfig, error) {
 	normalized := make([]AudioCodecConfig, 0, len(codecs))
 	seenPayload := make(map[int]struct{})
 	for _, codec := range codecs {
-		codec.Name = AudioCodec(strings.TrimSpace(string(codec.Name)))
-		switch strings.ToUpper(string(codec.Name)) {
-		case "AMR":
-			codec.Name = CodecAMR
+		codec.Name = codec.Name.Canonical()
+		switch codec.Name {
+		case CodecAMR, CodecPCMU, CodecTelephoneEvent:
 			if codec.ClockRate == 0 {
 				codec.ClockRate = 8000
 			}
-		case "AMR-WB", "AMRWB":
-			codec.Name = CodecAMRWB
+		case CodecAMRWB, CodecEVS:
 			if codec.ClockRate == 0 {
 				codec.ClockRate = 16000
-			}
-		case "EVS":
-			codec.Name = CodecEVS
-			if codec.ClockRate == 0 {
-				codec.ClockRate = 16000
-			}
-		case "PCMU":
-			codec.Name = CodecPCMU
-			if codec.ClockRate == 0 {
-				codec.ClockRate = 8000
-			}
-		case "TELEPHONE-EVENT":
-			codec.Name = CodecTelephoneEvent
-			if codec.ClockRate == 0 {
-				codec.ClockRate = 8000
-			}
-			if codec.DTMFEventMask == 0 {
-				codec.DTMFEventMask = dtmfAllEventsMask
 			}
 		default:
 			return nil, fmt.Errorf("normalizing voice config: unsupported codec %q", codec.Name)
+		}
+		if codec.Name == CodecTelephoneEvent && codec.DTMFEventMask == 0 {
+			codec.DTMFEventMask = dtmfAllEventsMask
 		}
 		if codec.ClockRate <= 0 {
 			return nil, fmt.Errorf("normalizing voice config: codec %s clock rate must be > 0", codec.Name)
@@ -423,7 +442,6 @@ func normalizeCodecs(codecs []AudioCodecConfig) ([]AudioCodecConfig, error) {
 		if len(codec.PayloadTypes) == 0 {
 			return nil, fmt.Errorf("normalizing voice config: codec %s has no payload types", codec.Name)
 		}
-		payloadTypes := make([]int, 0, len(codec.PayloadTypes))
 		for _, payloadType := range codec.PayloadTypes {
 			if payloadType < 0 || payloadType > 127 {
 				return nil, fmt.Errorf("normalizing voice config: codec %s payload type %d is outside 0..127", codec.Name, payloadType)
@@ -432,13 +450,11 @@ func normalizeCodecs(codecs []AudioCodecConfig) ([]AudioCodecConfig, error) {
 				return nil, fmt.Errorf("normalizing voice config: duplicate payload type %d", payloadType)
 			}
 			seenPayload[payloadType] = struct{}{}
-			payloadTypes = append(payloadTypes, payloadType)
 		}
-		codec.PayloadTypes = payloadTypes
 		codec.ModeSet = strings.TrimSpace(codec.ModeSet)
 		codec.Bitrate = strings.TrimSpace(codec.Bitrate)
 		codec.Bandwidth = strings.TrimSpace(codec.Bandwidth)
-		normalized = append(normalized, codec)
+		normalized = append(normalized, cloneCodecConfig(codec))
 	}
 	return normalized, nil
 }

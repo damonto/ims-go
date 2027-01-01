@@ -14,14 +14,12 @@ func MSISDN(value string) string {
 	if strings.Contains(uri, "<") {
 		uri = sip.AddressURI(uri)
 	}
-	lower := strings.ToLower(uri)
-	switch {
-	case strings.HasPrefix(lower, "tel:"):
-		return msisdnFromTELUser(uri[len("tel:"):])
-	case strings.HasPrefix(lower, "sip:"):
-		return msisdnFromSIPUser(uri[len("sip:"):])
-	case strings.HasPrefix(lower, "sips:"):
-		return msisdnFromSIPUser(uri[len("sips:"):])
+	scheme, rest := sip.CutURIScheme(uri)
+	switch scheme {
+	case sip.SchemeTEL:
+		return msisdnFromTELUser(rest)
+	case sip.SchemeSIP, sip.SchemeSIPS:
+		return msisdnFromSIPUser(rest)
 	default:
 		return ""
 	}

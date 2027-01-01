@@ -25,11 +25,15 @@ type RegistrationRetryState struct {
 }
 
 func (s *RegistrationRetryState) deferAddress(ip net.IP, until time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.deferAddressLocked(ip, until)
+}
+
+func (s *RegistrationRetryState) deferAddressLocked(ip net.IP, until time.Time) {
 	if len(ip) == 0 {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.until == nil {
 		s.until = make(map[string]time.Time)
 	}
@@ -39,13 +43,38 @@ func (s *RegistrationRetryState) deferAddress(ip net.IP, until time.Time) {
 	}
 }
 
-type retryDeadline struct {
-	operation string
-	until     time.Time
+type initialSubscribeRetry struct {
+	until time.Time
 }
 
-func (e *retryDeadline) Error() string {
-	return e.operation + " unavailable until " + e.until.Format(time.RFC3339Nano)
+func (e *initialSubscribeRetry) Error() string {
+	return "initial reg-event SUBSCRIBE unavailable until " + e.until.Format(time.RFC3339Nano)
+}
+
+func (s *RegistrationRetryState) checkInitialSubscribe(now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if now.Before(s.initialSubscribeAfter) {
+		return &initialSubscribeRetry{until: s.initialSubscribeAfter}
+	}
+	return nil
+}
+
+func (s *RegistrationRetryState) recordSubscribeFailure(peer net.IP, err error, timerF time.Duration, now time.Time) {
+	delay, ok := registration.RetryAfterDelay(err)
+	if !ok {
+		return
+	}
+	until := now.Add(delay)
+	failover := pcscfFailoverRequired(err, timerF)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if until.After(s.initialSubscribeAfter) {
+		s.initialSubscribeAfter = until
+	}
+	if failover {
+		s.deferAddressLocked(peer, until)
+	}
 }
 
 // available preserves discovery order and, if all candidates are blocked,
@@ -146,8 +175,8 @@ func pcscfFailoverRequired(err error, timerF time.Duration) bool {
 		timerF = imssession.DefaultTransactionTimers().TF
 	}
 	if registration.PCSCFFailoverRequired(err, timerF) ||
-		imssession.TransactionTimerExpired(err, "B") ||
-		imssession.TransactionTimerExpired(err, "F") ||
+		imssession.TimerB.Expired(err) ||
+		imssession.TimerF.Expired(err) ||
 		imssession.TransportFailed(err) {
 		return true
 	}

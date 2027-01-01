@@ -188,6 +188,13 @@ func (c telusClient) exchangeChallenge(ctx context.Context, response string) (st
 	return token, nil
 }
 
+type telusEntitlementStatus string
+
+const (
+	telusStatusEnabled telusEntitlementStatus = "enabled"
+	telusStatusPending telusEntitlementStatus = "pending"
+)
+
 type telusEntitlement struct {
 	VoWiFiEnabled bool
 	Pending       bool
@@ -204,13 +211,13 @@ func (c telusClient) queryEntitlement(ctx context.Context, token string) (telusE
 	}
 	var result telusEntitlement
 	for _, entry := range entries {
-		if !strings.EqualFold(entry.Type, "vowifi") {
+		if entitlementService(strings.ToLower(entry.Type)) != serviceVoWiFi {
 			continue
 		}
-		switch strings.ToLower(entry.Status) {
-		case "enabled":
+		switch telusEntitlementStatus(strings.ToLower(entry.Status)) {
+		case telusStatusEnabled:
 			result.VoWiFiEnabled = true
-		case "pending":
+		case telusStatusPending:
 			result.Pending = true
 		}
 	}

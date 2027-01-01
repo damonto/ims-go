@@ -44,7 +44,7 @@ func (s *Session) reply(ctx context.Context, reply Message) error {
 }
 
 func (s *Session) buildInfo(payload []byte) sip.Message {
-	msg := s.buildDialogRequest("INFO", payload)
+	msg := s.buildDialogRequest(sip.MethodInfo, payload)
 	msg.Headers.Add("Info-Package", infoPackage)
 	msg.Headers.Add("Content-Disposition", infoPackageDisposition)
 	msg.Headers.Add("Content-Type", xmlContentType)
@@ -63,7 +63,7 @@ func (s *Session) End(ctx context.Context, text string) error {
 		}
 		payload = encoded
 	}
-	msg := s.buildDialogRequest("BYE", payload)
+	msg := s.buildDialogRequest(sip.MethodBYE, payload)
 	if len(payload) > 0 {
 		msg.Headers.Add("Content-Type", xmlContentType)
 	}
@@ -78,14 +78,14 @@ func (s *Session) EndError(ctx context.Context, errorCode int) error {
 	if err != nil {
 		return fmt.Errorf("ending USSD: encoding error payload: %w", err)
 	}
-	msg := s.buildDialogRequest("BYE", payload)
+	msg := s.buildDialogRequest(sip.MethodBYE, payload)
 	msg.Headers.Add("Content-Type", xmlContentType)
 	return s.sendOrQueue(ctx, msg, sessionActionEndUSSD)
 }
 
 // Discard an unaccepted outgoing dialog without queuing an application reply.
 func (s *Session) endDirect(ctx context.Context) error {
-	return s.exchange(ctx, s.buildDialogRequest("BYE", nil), sessionActionEndUSSD)
+	return s.exchange(ctx, s.buildDialogRequest(sip.MethodBYE, nil), sessionActionEndUSSD)
 }
 
 func (s *Session) marshalDialogPayload(msg Message) ([]byte, error) {
@@ -166,7 +166,7 @@ func (s *Session) waitForACK(ctx context.Context) error {
 
 func (s *Session) exchange(ctx context.Context, msg sip.Message, action sessionAction) error {
 	var infoCSeq int64
-	if msg.Method() == "INFO" {
+	if msg.RequestMethod() == sip.MethodInfo {
 		infoCSeq = sip.CSeqNumber(msg.Header("CSeq"))
 		if err := s.beginInfoExchange(action, infoCSeq); err != nil {
 			return err
@@ -180,7 +180,7 @@ func (s *Session) exchange(ctx context.Context, msg sip.Message, action sessionA
 	}
 	// RFC 3261 section 15.1.1 terminates the session when BYE is handed
 	// to the client transaction, independently of the eventual response.
-	if msg.Method() == "BYE" {
+	if msg.RequestMethod() == sip.MethodBYE {
 		s.finish(false)
 	}
 	resp, err := s.endpoint.sess.Exchange(ctx, msg)
@@ -193,7 +193,7 @@ func (s *Session) exchange(ctx context.Context, msg sip.Message, action sessionA
 	}
 	if infoCSeq != 0 {
 		// An automatic confirmation has no caller that can retry it.
-		if action == sessionActionConfirmUSSD || ussdDialogTerminatedByResponse(status) || imssession.TransactionTimerExpired(err, "F") {
+		if action == sessionActionConfirmUSSD || ussdDialogTerminatedByResponse(status) || imssession.TimerF.Expired(err) {
 			err = errors.Join(err, s.finishError(false, infoCSeq))
 		} else {
 			s.releaseInfoExchange(infoCSeq)
@@ -243,29 +243,29 @@ func (s *Session) releaseInfoExchange(seq int64) {
 func (s *Session) buildACK() sip.Message {
 	state := s.endpoint.reg.State()
 	senderIdentity := s.localDialogURI()
-	msg := sip.NewRequest("ACK", s.targetURI)
+	msg := sip.MethodACK.NewRequest(s.targetURI)
 	msg.Headers.Add("Via", sip.BuildVia(sip.TransportToken(s.endpoint.sess.LocalAddr()), state.ContactHost, state.MessagePort, sip.RandomAlphaNum(15)))
 	msg.Headers.Add("Max-Forwards", strconv.Itoa(sip.DefaultMaxForwards))
 	msg.Headers.Add("From", fmt.Sprintf("<%s>;tag=%s", senderIdentity, s.localTag))
 	msg.Headers.Add("To", s.remoteTo)
 	msg.Headers.Add("Call-ID", s.callID)
-	msg.Headers.Add("CSeq", fmt.Sprintf("%d ACK", s.inviteSeq))
+	msg.SetRequestCSeq(s.inviteSeq)
 	s.endpoint.reg.DialogRequestPolicy(s.routeSet).Apply(&msg)
 	msg.Headers.Del("Require")
 	msg.Headers.Del("Proxy-Require")
 	return msg
 }
 
-func (s *Session) buildDialogRequest(method string, body []byte) sip.Message {
+func (s *Session) buildDialogRequest(method sip.Method, body []byte) sip.Message {
 	state := s.endpoint.reg.State()
 	senderIdentity := s.localDialogURI()
-	msg := sip.NewRequest(method, s.targetURI)
+	msg := method.NewRequest(s.targetURI)
 	msg.Headers.Add("Via", sip.BuildVia(sip.TransportToken(s.endpoint.sess.LocalAddr()), state.ContactHost, state.MessagePort, sip.RandomAlphaNum(15)))
 	msg.Headers.Add("From", fmt.Sprintf("<%s>;tag=%s", senderIdentity, s.localTag))
 	msg.Headers.Add("To", s.remoteTo)
 	msg.Headers.Add("Call-ID", s.callID)
 	msg.Headers.Add("Session-ID", s.sessionID)
-	msg.Headers.Add("CSeq", fmt.Sprintf("%d %s", s.nextCSeq(), method))
+	msg.SetRequestCSeq(s.nextCSeq())
 	msg.Headers.Add("Contact", requestContactValue(state, s.endpoint.cfg.NetworkInitiatedSupported))
 	s.endpoint.reg.DialogRequestPolicy(s.routeSet).Apply(&msg)
 	msg.Body = body
@@ -447,12 +447,12 @@ func dialogSessionKey(id sip.DialogID) string {
 }
 
 func incomingInviteKey(msg sip.Message) string {
-	method := strings.ToUpper(strings.TrimSpace(msg.Method()))
+	method := msg.RequestMethod()
 	if method == "" {
 		return ""
 	}
-	if method == "ACK" || method == "CANCEL" {
-		method = "INVITE"
+	if method == sip.MethodACK || method == sip.MethodCancel {
+		method = sip.MethodInvite
 	}
 
 	via := strings.TrimSpace(msg.Header("Via"))
@@ -462,14 +462,15 @@ func incomingInviteKey(msg sip.Message) string {
 		if sentBy == "" {
 			return ""
 		}
-		return branch + "|" + sentBy + "|" + method
+		return branch + "|" + sentBy + "|" + string(method)
 	}
 
 	requestURI := strings.TrimSpace(sip.RequestURI(msg))
 	callID := strings.TrimSpace(msg.Header("Call-ID"))
 	cseq := strings.TrimSpace(msg.Header("CSeq"))
-	if number := sip.CSeqNumber(cseq); number > 0 && (strings.EqualFold(sip.CSeqMethod(cseq), "ACK") || strings.EqualFold(sip.CSeqMethod(cseq), "CANCEL")) {
-		cseq = fmt.Sprintf("%d INVITE", number)
+	cseqMethod := msg.CSeqMethod()
+	if number := sip.CSeqNumber(cseq); number > 0 && (cseqMethod == sip.MethodACK || cseqMethod == sip.MethodCancel) {
+		cseq = fmt.Sprintf("%d %s", number, sip.MethodInvite)
 	}
 	fromTag := strings.TrimSpace(sip.HeaderTag(msg.Header("From")))
 	toTag := strings.TrimSpace(sip.HeaderTag(msg.Header("To")))
@@ -480,18 +481,18 @@ func incomingInviteKey(msg sip.Message) string {
 }
 
 func looksLikeDialogMessage(msg sip.Message) bool {
-	if strings.EqualFold(msg.Method(), "INFO") {
+	if msg.RequestMethod() == sip.MethodInfo {
 		return msg.HeaderHasToken("Info-Package", infoPackage) || strings.Contains(strings.ToLower(msg.Header("Content-Type")), xmlContentType)
 	}
-	if strings.EqualFold(msg.Method(), "BYE") {
+	if msg.RequestMethod() == sip.MethodBYE {
 		return strings.Contains(strings.ToLower(msg.Header("Content-Type")), xmlContentType)
 	}
 	return false
 }
 
 func (s *Session) handleRequest(ctx context.Context, req imssession.Request) error {
-	method := strings.ToUpper(req.Message.Method())
-	if method != "ACK" && method != "CANCEL" {
+	method := req.Message.RequestMethod()
+	if method != sip.MethodACK && method != sip.MethodCancel {
 		duplicate, status, reason := s.recordRemoteCSeq(req.Message)
 		if status != 0 {
 			return s.endpoint.sess.WriteStatus(ctx, req, status, reason)
@@ -505,7 +506,7 @@ func (s *Session) handleRequest(ctx context.Context, req imssession.Request) err
 		}
 	}
 	switch method {
-	case "ACK":
+	case sip.MethodACK:
 		if !s.ackMatchesInvite(req.Message) {
 			s.endpoint.logger.Debug("ignoring ACK with mismatched CSeq", "call_id", s.callID, "cseq", req.Message.Header("CSeq"), "invite_cseq", s.inviteSeq)
 			return nil
@@ -517,9 +518,9 @@ func (s *Session) handleRequest(ctx context.Context, req imssession.Request) err
 			return s.confirmNotification()
 		}
 		return nil
-	case "INFO":
+	case sip.MethodInfo:
 		return s.handleInfo(ctx, req)
-	case "BYE":
+	case sip.MethodBYE:
 		return s.handleBye(ctx, req)
 	default:
 		return nil
@@ -527,19 +528,19 @@ func (s *Session) handleRequest(ctx context.Context, req imssession.Request) err
 }
 
 func (s *Session) ackMatchesInvite(msg sip.Message) bool {
-	return strings.EqualFold(sip.CSeqMethod(msg.Header("CSeq")), "ACK") && sip.CSeqNumber(msg.Header("CSeq")) == s.inviteSeq
+	return msg.CSeqMethod() == sip.MethodACK && sip.CSeqNumber(msg.Header("CSeq")) == s.inviteSeq
 }
 
 func (s *Session) recordRemoteCSeq(msg sip.Message) (bool, int, string) {
-	method := strings.ToUpper(msg.Method())
-	if !strings.EqualFold(sip.CSeqMethod(msg.Header("CSeq")), method) {
+	method := msg.RequestMethod()
+	if msg.CSeqMethod() != method {
 		return false, sipStatusBadRequest, "Bad Request"
 	}
 	cseq := sip.CSeqNumber(msg.Header("CSeq"))
 	if cseq <= 0 {
 		return false, sipStatusBadRequest, "Bad Request"
 	}
-	key := method + "|" + msg.Header("CSeq")
+	key := string(method) + "|" + msg.Header("CSeq")
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.remoteCSeqs[key]; ok {

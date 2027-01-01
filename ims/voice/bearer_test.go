@@ -15,7 +15,7 @@ func TestMediaBearerFollowsRenegotiation(t *testing.T) {
 			return lost, nil
 		}}}
 		defer closeEndpointAfterTest(t, s)
-		c := &Call{endpoint: s, localPort: 40000, media: NegotiatedMedia{RemoteIP: net.IPv4(192, 0, 2, 1), RemotePort: 50000}, transport: &voiceMediaTransport{}}
+		c := &Call{endpoint: s, localPort: 40000, media: NegotiatedMedia{RemoteIP: net.IPv4(192, 0, 2, 1), RemotePort: 50000}, mediaFlow: &mediaFlow{transport: &voiceMediaTransport{}}}
 		if err := c.WritePacket(t.Context(), nil); !errors.Is(err, errMediaBearerUnavailable) {
 			t.Fatalf("RTP before bearer: %v", err)
 		}

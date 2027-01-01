@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	imssms "github.com/damonto/ims-go/ims/sms"
@@ -143,7 +144,19 @@ func (s SMSSubmission) Close() {
 }
 
 type SMSClient struct {
-	client *Client
+	client   *Client
+	tracking *smsTracking
+}
+
+type smsTracking struct {
+	sequence      atomic.Uint64
+	memoryGateway atomic.Pointer[string]
+	mu            sync.Mutex
+	reports       map[byte][]smsReportLink
+}
+
+func (s *SMSClient) rememberMemoryGateway(gateway string) {
+	s.tracking.memoryGateway.Store(&gateway)
 }
 
 type smsReportLink struct {
@@ -158,22 +171,28 @@ type smsReportLink struct {
 	sink          *smsSubmissionSink
 }
 
+type smsSinkState uint8
+
+const (
+	smsSinkOpen smsSinkState = iota
+	smsSinkDraining
+	smsSinkCanceled
+)
+
 type smsSubmissionSink struct {
 	mu              sync.Mutex
 	updates         chan SMSSubmissionUpdate
 	queue           []SMSSubmissionUpdate
 	notify          chan struct{}
 	done            chan struct{}
-	accepting       bool
-	finishing       bool
-	canceled        bool
+	state           smsSinkState
 	submitDone      bool
 	cancelOnce      sync.Once
 	cleanupOnce     sync.Once
 	onClose         func()
 	deliveryPending map[int]SMSSubmissionUpdate
 	deliveryTimeout time.Duration
-	deliveryCancel  context.CancelFunc
+	deliveryTimer   *time.Timer
 }
 
 // NotifyMemoryAvailable tells the network that the client can store SMS again
@@ -185,7 +204,7 @@ func (s *SMSClient) NotifyMemoryAvailable(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("notifying SMS memory available: %w", err)
 	}
-	gateway := s.client.smsMemoryGateway.Load()
+	gateway := s.tracking.memoryGateway.Load()
 	var target string
 	if gateway != nil {
 		target = *gateway
@@ -195,7 +214,7 @@ func (s *SMSClient) NotifyMemoryAvailable(ctx context.Context) error {
 	}
 	// A new rejection may have arrived while waiting for RP-ACK, even from
 	// the same gateway. Only clear the rejection we just acknowledged.
-	s.client.smsMemoryGateway.CompareAndSwap(gateway, nil)
+	s.tracking.memoryGateway.CompareAndSwap(gateway, nil)
 	return nil
 }
 
@@ -225,11 +244,10 @@ func (s *SMSClient) Send(ctx context.Context, to, text string) (SMSSubmission, e
 
 func (s *SMSClient) newSMSSubmission(to, text string, submittedAt time.Time, lowSubmission imssms.Submission) SMSSubmission {
 	segments := lowSubmission.Segments
-	id := fmt.Sprintf("sms-%d", s.client.smsSeq.Add(1))
-	sink := newSMSSubmissionSink(len(segments), s.client.cfg.smsRequestStatusReport)
-	sink.setDeliveryTimeout(s.client.cfg.IMS.SMSDeliveryReportTimeout)
+	id := fmt.Sprintf("sms-%d", s.tracking.sequence.Add(1))
+	sink := newSMSSubmissionSink(len(segments), s.client.cfg.smsRequestStatusReport, s.client.cfg.IMS.SMSDeliveryReportTimeout)
 	sink.onClose = func() {
-		s.client.untrackSMSSubmission(id, sink)
+		s.tracking.untrack(id, sink)
 	}
 
 	submission := SMSSubmission{
@@ -252,11 +270,9 @@ func (s *SMSClient) newSMSSubmission(to, text string, submittedAt time.Time, low
 			TPReference:   segment.TPReference,
 		})
 	}
-	submission.closeFn = func() {
-		sink.cancel()
-	}
-	s.client.trackSMSSubmission(submission, sink)
-	go s.client.forwardSMSSubmitUpdates(submission.ID, lowSubmission.Updates, sink)
+	submission.closeFn = sink.cancel
+	s.tracking.track(submission, sink)
+	go sink.forwardSubmitUpdates(submission.ID, lowSubmission.Updates)
 	return submission
 }
 
@@ -277,11 +293,8 @@ func (c *Client) handleSMS(msg imssms.Incoming) {
 	})
 }
 
-func (c *Client) handleSMSStatusReport(report imssms.StatusReport) {
-	link, matched := c.smsReportLink(report)
-	if matched && report.Status.Final() {
-		c.forgetSMSReportLink(report.MessageReference, link)
-	}
+func (s *SMSClient) handleStatusReport(report imssms.StatusReport) {
+	link, matched := s.tracking.match(report)
 
 	event := SMSReport{
 		SubmissionID:          link.submissionID,
@@ -305,18 +318,15 @@ func (c *Client) handleSMSStatusReport(report imssms.StatusReport) {
 		UserData:              append([]byte(nil), report.UserData...),
 		ReceivedAt:            time.Now(),
 	}
-	c.emitSMSReport(event)
+	s.client.emitSMSReport(event)
 	if matched && link.sink != nil {
 		link.sink.publish(smsStatusReportUpdate(event, link))
-		if report.Status.Final() {
-			link.sink.completeDeliverySegment(link.segmentIndex)
-		}
 	}
 }
 
-func (c *Client) trackSMSSubmission(submission SMSSubmission, sink *smsSubmissionSink) {
-	c.smsReportsMu.Lock()
-	defer c.smsReportsMu.Unlock()
+func (tracking *smsTracking) track(submission SMSSubmission, sink *smsSubmissionSink) {
+	tracking.mu.Lock()
+	defer tracking.mu.Unlock()
 
 	for _, segment := range submission.Segments {
 		link := smsReportLink{
@@ -333,76 +343,57 @@ func (c *Client) trackSMSSubmission(submission SMSSubmission, sink *smsSubmissio
 		if sink != nil {
 			sink.trackDeliverySegment(link)
 		}
-		c.smsReports[segment.TPReference] = append(c.smsReports[segment.TPReference], link)
+		tracking.reports[segment.TPReference] = append(tracking.reports[segment.TPReference], link)
 	}
 }
 
-func (c *Client) smsReportLink(report imssms.StatusReport) (smsReportLink, bool) {
-	c.smsReportsMu.Lock()
-	defer c.smsReportsMu.Unlock()
+func (tracking *smsTracking) match(report imssms.StatusReport) (smsReportLink, bool) {
+	tracking.mu.Lock()
+	defer tracking.mu.Unlock()
 
-	links := c.smsReports[report.MessageReference]
-	return smsReportLinkFromCandidates(links, report)
-}
-
-func smsReportLinkFromCandidates(links []smsReportLink, report imssms.StatusReport) (smsReportLink, bool) {
-	var match smsReportLink
-	matched := false
-	for _, link := range links {
-		if smsReportLinkMatches(link, report) {
-			if matched {
-				return smsReportLink{}, false
-			}
-			match = link
-			matched = true
+	links := tracking.reports[report.MessageReference]
+	index := smsReportIndex(links, report.Recipient)
+	if index < 0 {
+		return smsReportLink{}, false
+	}
+	link := links[index]
+	if report.Status.Final() {
+		links = slices.Delete(links, index, index+1)
+		if len(links) == 0 {
+			delete(tracking.reports, report.MessageReference)
+		} else {
+			tracking.reports[report.MessageReference] = links
 		}
 	}
-	return match, matched
+	return link, true
 }
 
-func (c *Client) forgetSMSReportLink(messageReference byte, link smsReportLink) {
-	c.smsReportsMu.Lock()
-	defer c.smsReportsMu.Unlock()
-
-	links := c.smsReports[messageReference]
-	for i, existing := range links {
-		if existing == link {
-			links = append(links[:i], links[i+1:]...)
-			break
+func smsReportIndex(links []smsReportLink, recipient string) int {
+	match := -1
+	for index, link := range links {
+		if link.recipient != "" && recipient != "" && link.recipient != recipient {
+			continue
 		}
+		if match >= 0 {
+			return -1
+		}
+		match = index
 	}
-	if len(links) == 0 {
-		delete(c.smsReports, messageReference)
-	} else {
-		c.smsReports[messageReference] = links
-	}
+	return match
 }
 
-func smsReportLinkMatches(link smsReportLink, report imssms.StatusReport) bool {
-	if link.recipient != "" && report.Recipient != "" && link.recipient != report.Recipient {
-		return false
-	}
-	return true
-}
-
-func newSMSSubmissionSink(segmentCount int, waitDelivery bool) *smsSubmissionSink {
+func newSMSSubmissionSink(segmentCount int, waitDelivery bool, timeout time.Duration) *smsSubmissionSink {
 	sink := &smsSubmissionSink{
-		updates:   make(chan SMSSubmissionUpdate, max(1, segmentCount*4)),
-		notify:    make(chan struct{}, 1),
-		done:      make(chan struct{}),
-		accepting: true,
+		updates:         make(chan SMSSubmissionUpdate, max(1, segmentCount*4)),
+		notify:          make(chan struct{}, 1),
+		done:            make(chan struct{}),
+		deliveryTimeout: timeout,
 	}
 	if waitDelivery {
 		sink.deliveryPending = make(map[int]SMSSubmissionUpdate, segmentCount)
 	}
 	go sink.run()
 	return sink
-}
-
-func (s *smsSubmissionSink) setDeliveryTimeout(timeout time.Duration) {
-	s.mu.Lock()
-	s.deliveryTimeout = timeout
-	s.mu.Unlock()
 }
 
 func (s *smsSubmissionSink) trackDeliverySegment(link smsReportLink) {
@@ -425,12 +416,28 @@ func (s *smsSubmissionSink) trackDeliverySegment(link smsReportLink) {
 
 func (s *smsSubmissionSink) publish(update SMSSubmissionUpdate) {
 	s.mu.Lock()
-	if !s.accepting {
+	if s.state != smsSinkOpen {
 		s.mu.Unlock()
 		return
 	}
+	if update.HasStatus && s.deliveryPending != nil {
+		if _, pending := s.deliveryPending[update.SegmentIndex]; !pending {
+			s.mu.Unlock()
+			return
+		}
+	}
 	s.queue = append(s.queue, update)
+	if update.State == SMSRejectedBySMSC || update.HasStatus && update.Status.Final() {
+		delete(s.deliveryPending, update.SegmentIndex)
+	}
+	finished := s.submitDone && len(s.deliveryPending) == 0
+	if finished {
+		s.state = smsSinkDraining
+	}
 	s.mu.Unlock()
+	if finished {
+		s.cleanup()
+	}
 	s.signal()
 }
 
@@ -445,7 +452,7 @@ func (s *smsSubmissionSink) run() {
 	defer close(s.updates)
 	for {
 		s.mu.Lock()
-		if s.canceled {
+		if s.state == smsSinkCanceled {
 			s.mu.Unlock()
 			return
 		}
@@ -462,7 +469,7 @@ func (s *smsSubmissionSink) run() {
 			}
 			continue
 		}
-		if s.finishing {
+		if s.state == smsSinkDraining {
 			s.mu.Unlock()
 			return
 		}
@@ -476,24 +483,10 @@ func (s *smsSubmissionSink) run() {
 	}
 }
 
-func (s *smsSubmissionSink) finish() {
-	s.mu.Lock()
-	if s.canceled || s.finishing {
-		s.mu.Unlock()
-		return
-	}
-	s.beginFinishLocked()
-	s.mu.Unlock()
-
-	s.cleanup()
-	s.signal()
-}
-
 func (s *smsSubmissionSink) cancel() {
 	s.cancelOnce.Do(func() {
 		s.mu.Lock()
-		s.accepting = false
-		s.canceled = true
+		s.state = smsSinkCanceled
 		clear(s.queue)
 		s.queue = nil
 		s.mu.Unlock()
@@ -506,26 +499,21 @@ func (s *smsSubmissionSink) cancel() {
 
 func (s *smsSubmissionSink) cleanup() {
 	s.cleanupOnce.Do(func() {
-		s.stopDeliveryTimer()
+		s.mu.Lock()
+		if s.deliveryTimer != nil {
+			s.deliveryTimer.Stop()
+			s.deliveryTimer = nil
+		}
+		s.mu.Unlock()
 		if s.onClose != nil {
 			s.onClose()
 		}
 	})
 }
 
-func (s *smsSubmissionSink) stopDeliveryTimer() {
-	s.mu.Lock()
-	cancel := s.deliveryCancel
-	s.deliveryCancel = nil
-	s.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-}
-
 func (s *smsSubmissionSink) completeSubmit() {
 	s.mu.Lock()
-	if s.canceled || s.finishing {
+	if s.state != smsSinkOpen {
 		s.mu.Unlock()
 		return
 	}
@@ -535,29 +523,7 @@ func (s *smsSubmissionSink) completeSubmit() {
 		s.mu.Unlock()
 		return
 	}
-	s.beginFinishLocked()
-	s.mu.Unlock()
-
-	s.cleanup()
-	s.signal()
-}
-
-func (s *smsSubmissionSink) completeDeliverySegment(segmentIndex int) {
-	s.mu.Lock()
-	if s.canceled || s.finishing || len(s.deliveryPending) == 0 {
-		s.mu.Unlock()
-		return
-	}
-	if _, ok := s.deliveryPending[segmentIndex]; !ok {
-		s.mu.Unlock()
-		return
-	}
-	delete(s.deliveryPending, segmentIndex)
-	if len(s.deliveryPending) > 0 || !s.submitDone {
-		s.mu.Unlock()
-		return
-	}
-	s.beginFinishLocked()
+	s.state = smsSinkDraining
 	s.mu.Unlock()
 
 	s.cleanup()
@@ -565,22 +531,15 @@ func (s *smsSubmissionSink) completeDeliverySegment(segmentIndex int) {
 }
 
 func (s *smsSubmissionSink) startDeliveryTimerLocked() {
-	if s.deliveryTimeout <= 0 || s.deliveryCancel != nil {
+	if s.deliveryTimeout <= 0 || s.deliveryTimer != nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), s.deliveryTimeout)
-	s.deliveryCancel = cancel
-	go func() {
-		<-ctx.Done()
-		if ctx.Err() == context.DeadlineExceeded {
-			s.expireDelivery(time.Now())
-		}
-	}()
+	s.deliveryTimer = time.AfterFunc(s.deliveryTimeout, func() { s.expireDelivery(time.Now()) })
 }
 
 func (s *smsSubmissionSink) expireDelivery(now time.Time) {
 	s.mu.Lock()
-	if s.canceled || s.finishing || len(s.deliveryPending) == 0 {
+	if s.state != smsSinkOpen || len(s.deliveryPending) == 0 {
 		s.mu.Unlock()
 		return
 	}
@@ -595,26 +554,26 @@ func (s *smsSubmissionSink) expireDelivery(now time.Time) {
 		return a.SegmentIndex - b.SegmentIndex
 	})
 	s.queue = append(s.queue, unknown...)
-	s.beginFinishLocked()
+	s.state = smsSinkDraining
 	s.mu.Unlock()
 
 	s.cleanup()
 	s.signal()
 }
 
-func (s *smsSubmissionSink) beginFinishLocked() {
-	s.accepting = false
-	s.finishing = true
-}
-
-func (c *Client) forwardSMSSubmitUpdates(submissionID string, updates <-chan imssms.SubmissionUpdate, sink *smsSubmissionSink) {
-	for update := range updates {
-		sink.publish(smsSubmitUpdate(submissionID, update))
-		if update.State == imssms.SubmissionRejectedBySMSC {
-			sink.completeDeliverySegment(update.Index)
+func (sink *smsSubmissionSink) forwardSubmitUpdates(submissionID string, updates <-chan imssms.SubmissionUpdate) {
+	for {
+		select {
+		case <-sink.done:
+			return
+		case update, ok := <-updates:
+			if !ok {
+				sink.completeSubmit()
+				return
+			}
+			sink.publish(smsSubmitUpdate(submissionID, update))
 		}
 	}
-	sink.completeSubmit()
 }
 
 func smsSubmitUpdate(submissionID string, update imssms.SubmissionUpdate) SMSSubmissionUpdate {
@@ -680,22 +639,18 @@ func smsDeliveryState(status imssms.ReportStatus) SMSSubmissionState {
 	}
 }
 
-func (c *Client) untrackSMSSubmission(submissionID string, sink *smsSubmissionSink) {
-	c.smsReportsMu.Lock()
-	defer c.smsReportsMu.Unlock()
+func (tracking *smsTracking) untrack(submissionID string, sink *smsSubmissionSink) {
+	tracking.mu.Lock()
+	defer tracking.mu.Unlock()
 
-	for reference, links := range c.smsReports {
-		filtered := links[:0]
-		for _, link := range links {
-			if link.submissionID == submissionID && link.sink == sink {
-				continue
-			}
-			filtered = append(filtered, link)
-		}
+	for reference, links := range tracking.reports {
+		filtered := slices.DeleteFunc(links, func(link smsReportLink) bool {
+			return link.submissionID == submissionID && link.sink == sink
+		})
 		if len(filtered) == 0 {
-			delete(c.smsReports, reference)
+			delete(tracking.reports, reference)
 			continue
 		}
-		c.smsReports[reference] = filtered
+		tracking.reports[reference] = filtered
 	}
 }
