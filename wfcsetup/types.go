@@ -165,7 +165,8 @@ func (d Device) Trimmed() Device {
 }
 
 type Request struct {
-	// WFC supplies TS.43 Wi-Fi Calling discovery records.
+	// WFC supplies TS.43 discovery records. IMS entitlement requests use
+	// the carrier request format and the terminal details from Device.
 	WFC             *ts43.WFCConfigs
 	Card            Card
 	AuthenticateAKA AKAAuthenticator

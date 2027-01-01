@@ -14,16 +14,72 @@ import (
 	"time"
 
 	ts43 "github.com/damonto/ts43-go"
+	usim "github.com/damonto/wwan-go/sim"
 )
-
-type ts43RoundTripper func(*http.Request) (*http.Response, error)
-
-func (f ts43RoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	return f(req)
-}
 
 func ts43FlowResponse(req *http.Request, body string) *http.Response {
 	return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}
+}
+
+func TestTS43CarrierAuthentication(t *testing.T) {
+	var profiles ts43.WFCConfigs
+	if err := profiles.UnmarshalJSON([]byte(`[{"mccmnc":"00101","carrierName":"test","entitlementServer":"https://wfc.example"}]`)); err != nil {
+		t.Fatal(err)
+	}
+	device := Device{IMEI: "111111111111111", Vendor: "ACME", Model: "TestPhone", SoftwareVersion: "1.0"}
+	for _, tt := range []struct {
+		name          string
+		swapOnRequest int
+		reject        bool
+		wantErr       error
+		wantHTTP      int
+		wantAKA       int
+	}{
+		{name: "carrier challenge", wantHTTP: 2, wantAKA: 1},
+		{name: "SIM changed before challenge", swapOnRequest: 1, wantErr: ts43.ErrSIMChanged, wantHTTP: 1},
+		{name: "SIM changed before entitlement reply", swapOnRequest: 2, wantErr: ts43.ErrSIMChanged, wantHTTP: 2, wantAKA: 1},
+		{name: "SIM rejected authentication", reject: true, wantErr: ts43.ErrAuthenticationRejected, wantHTTP: 1, wantAKA: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			card := &testCard{mcc: "001", mnc: "01", mncLength: 2, aka: testAKAResult(t)}
+			card.aka.Reject = tt.reject
+			var requests, authentications int
+			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				requests++
+				if requests == tt.swapOnRequest {
+					card.mnc = "02"
+				}
+				if requests == 1 {
+					query := req.URL.Query()
+					if req.Method != http.MethodGet || query.Get("app") != ts43.AppVoWiFi ||
+						query.Get("terminal_id") != device.IMEI || query.Get("terminal_vendor") != device.Vendor ||
+						query.Get("terminal_model") != device.Model || query.Get("terminal_sw_version") != device.SoftwareVersion {
+						t.Fatal("initial carrier request did not include the configured terminal")
+					}
+					reply := ts43FlowResponse(req, `{"eap-relay-packet":"`+testAKAChallenge+`"}`)
+					reply.Header.Set("Content-Type", ts43.EAPRelayContentType)
+					return reply, nil
+				}
+				if req.Method != http.MethodPost || req.Header.Get("Content-Type") != ts43.EAPRelayContentType {
+					t.Fatal("expected EAP relay POST")
+				}
+				return ts43FlowResponse(req, `{"ap2004":{"EntitlementStatus":1,"TC_Status":2,"AddrStatus":2,"ProvStatus":2}}`), nil
+			})}
+			result, err := Check(t.Context(), Request{
+				WFC: &profiles, Card: card, Device: device, HTTPClient: client,
+				AuthenticateAKA: func(ctx context.Context, rand, autn []byte) (usim.AKAResult, error) {
+					authentications++
+					return card.AKA(ctx, rand, autn)
+				},
+			})
+			if !errors.Is(err, tt.wantErr) || result.Entitled != (tt.wantErr == nil) {
+				t.Errorf("Check() entitled = %t, err = %v, want err %v", result.Entitled, err, tt.wantErr)
+			}
+			if requests != tt.wantHTTP || authentications != tt.wantAKA {
+				t.Errorf("HTTP requests = %d, SIM authentications = %d, want %d and %d", requests, authentications, tt.wantHTTP, tt.wantAKA)
+			}
+		})
+	}
 }
 
 func TestTS43HTTPTraceOnlyAtDebug(t *testing.T) {
@@ -37,14 +93,11 @@ func TestTS43HTTPTraceOnlyAtDebug(t *testing.T) {
 		t.Run(level.String(), func(t *testing.T) {
 			var logs strings.Builder
 			card := testCard{mcc: "001", mnc: "01", mncLength: 2}
-			f := ts43Flow{
-				req: Request{
-					Card:       card,
-					Logger:     slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: level})),
-					HTTPClient: server.Client(),
-				},
-				wfc: ts43.WFCConfig{Server: server.URL, ShowVoWiFiWebview: true},
-			}
+			f := testTS43Flow(Request{
+				Card:       card,
+				Logger:     slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: level})),
+				HTTPClient: server.Client(),
+			}, ts43.WFCConfig{Server: server.URL, ShowVoWiFiWebview: true})
 			result, err := f.Check(t.Context())
 			if err != nil || result.Action != ActionOpenWebsheet || result.Websheet == nil {
 				t.Fatalf("Check() = action %v, err %v, want websheet", result.Action, err)
@@ -81,9 +134,9 @@ func TestTS43FlowCarrierPolicy(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			calls := 0
-			f := ts43Flow{req: Request{
+			f := testTS43Flow(Request{
 				Card: testCard{mcc: "310", mnc: "260", mncLength: 3}, Purpose: tt.purpose,
-				HTTPClient: &http.Client{Transport: ts43RoundTripper(func(req *http.Request) (*http.Response, error) {
+				HTTPClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 					calls++
 					body := ""
 					if tt.application != "" {
@@ -91,7 +144,7 @@ func TestTS43FlowCarrierPolicy(t *testing.T) {
 					}
 					return ts43FlowResponse(req, body), nil
 				})},
-			}, wfc: ts43.WFCConfig{Server: "https://carrier.example/entitlement", ShowVoWiFiWebview: tt.show, SkipActivation: tt.skip}}
+			}, ts43.WFCConfig{Server: "https://carrier.example/entitlement", ShowVoWiFiWebview: tt.show, SkipActivation: tt.skip})
 			got, err := f.Check(t.Context())
 			if (err != nil) != tt.wantError {
 				t.Fatalf("Check() error = %v, want error %t", err, tt.wantError)
@@ -133,7 +186,7 @@ func TestTS43TakesPrecedenceOverLegacyCanadaPortal(t *testing.T) {
 			req := Request{
 				Card: testCard{mcc: "302", mnc: tt.mnc, mncLength: 3, gid1: tt.gid},
 				WFC:  &configs,
-				HTTPClient: &http.Client{Transport: ts43RoundTripper(func(req *http.Request) (*http.Response, error) {
+				HTTPClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 					return ts43FlowResponse(req, `{"APPLICATION":{"AppID":"ap2004","EntitlementStatus":0,"TC_Status":2,"AddrStatus":0,"ProvStatus":2,"ServiceFlow_URL":"https://carrier.example/e911"}}`), nil
 				})},
 			}
@@ -153,23 +206,20 @@ func TestTS43TakesPrecedenceOverLegacyCanadaPortal(t *testing.T) {
 
 func TestTS43RemembersProvisioningVersionAcrossSetupChecks(t *testing.T) {
 	calls := 0
-	f := ts43Flow{
-		req: Request{
-			Card: testCard{mcc: "001", mnc: "01", mncLength: 2},
-			HTTPClient: &http.Client{Transport: ts43RoundTripper(func(req *http.Request) (*http.Response, error) {
-				wantVersion := "0"
-				if calls > 0 {
-					wantVersion = "4"
-				}
-				calls++
-				if got := req.URL.Query().Get("vers"); got != wantVersion {
-					t.Errorf("vers = %q, want %q", got, wantVersion)
-				}
-				return ts43FlowResponse(req, `{"VERS":{"version":4,"validity":60},"ap2004":{"EntitlementStatus":1,"TC_Status":2,"AddrStatus":2,"ProvStatus":2}}`), nil
-			})},
-		},
-		wfc: ts43.WFCConfig{Server: "https://provisioning.example", NeedsIMSProvisioning: true},
-	}
+	f := testTS43Flow(Request{
+		Card: testCard{mcc: "001", mnc: "01", mncLength: 2},
+		HTTPClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			wantVersion := "0"
+			if calls > 0 {
+				wantVersion = "4"
+			}
+			calls++
+			if got := req.URL.Query().Get("vers"); got != wantVersion {
+				t.Errorf("vers = %q, want %q", got, wantVersion)
+			}
+			return ts43FlowResponse(req, `{"VERS":{"version":4,"validity":60},"ap2004":{"EntitlementStatus":1,"TC_Status":2,"AddrStatus":2,"ProvStatus":2}}`), nil
+		})},
+	}, ts43.WFCConfig{Server: "https://provisioning.example", NeedsIMSProvisioning: true})
 	key := newTS43SessionKey(ts43Identity(f.req.Card), f.wfc)
 	t.Cleanup(func() {
 		_, generation := ts43Sessions.begin(key, time.Now())
@@ -201,9 +251,9 @@ func TestTS43ActivationRecheck(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				calls := 0
-				f := ts43Flow{req: Request{
+				f := testTS43Flow(Request{
 					Card: testCard{mcc: "310", mnc: "260", mncLength: 3}, Purpose: PurposeActivationRecheck,
-					HTTPClient: &http.Client{Transport: ts43RoundTripper(func(req *http.Request) (*http.Response, error) {
+					HTTPClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 						calls++
 						body := `{"APPLICATION":{"AppID":"ap2004","EntitlementStatus":0,"TC_Status":2,"AddrStatus":0,"ProvStatus":0}}`
 						if calls > 1 && !tt.stayPending {
@@ -216,7 +266,7 @@ func TestTS43ActivationRecheck(t *testing.T) {
 						}
 						return resp, nil
 					})},
-				}, wfc: ts43.WFCConfig{Server: "https://carrier.example/entitlement"}}
+				}, ts43.WFCConfig{Server: "https://carrier.example/entitlement"})
 				ctx := t.Context()
 				if tt.timeout > 0 {
 					var stop context.CancelFunc
@@ -269,31 +319,28 @@ func TestTS43DiscardsRejectedSessionBeforeRetryAfter(t *testing.T) {
 		})
 
 		calls := 0
-		flow := ts43Flow{
-			req: Request{Card: card, Purpose: PurposeActivationRecheck, HTTPClient: &http.Client{
-				Transport: ts43RoundTripper(func(req *http.Request) (*http.Response, error) {
-					calls++
-					query := req.URL.Query()
-					wantVersion, wantToken := "0", ""
-					if calls == 1 {
-						wantVersion, wantToken = "6", "cached"
-					}
-					if query.Get("vers") != wantVersion || query.Get("token") != wantToken {
-						t.Errorf("request %d did not use expected VERS and authentication state", calls)
-					}
-					resp := ts43FlowResponse(req, `{"VERS":{"version":7,"validity":60},"ap2004":{"EntitlementStatus":1,"TC_Status":2,"AddrStatus":2,"ProvStatus":2}}`)
-					switch calls {
-					case 1:
-						resp.StatusCode = http.StatusNetworkAuthenticationRequired
-					case 2:
-						resp.StatusCode = http.StatusServiceUnavailable
-						resp.Header.Set("Retry-After", "5")
-					}
-					return resp, nil
-				}),
-			}},
-			wfc: cfg,
-		}
+		flow := testTS43Flow(Request{Card: card, Purpose: PurposeActivationRecheck, HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				query := req.URL.Query()
+				wantVersion, wantToken := "0", ""
+				if calls == 1 {
+					wantVersion, wantToken = "6", "cached"
+				}
+				if query.Get("vers") != wantVersion || query.Get("token") != wantToken {
+					t.Errorf("request %d did not use expected VERS and authentication state", calls)
+				}
+				resp := ts43FlowResponse(req, `{"VERS":{"version":7,"validity":60},"ap2004":{"EntitlementStatus":1,"TC_Status":2,"AddrStatus":2,"ProvStatus":2}}`)
+				switch calls {
+				case 1:
+					resp.StatusCode = http.StatusNetworkAuthenticationRequired
+				case 2:
+					resp.StatusCode = http.StatusServiceUnavailable
+					resp.Header.Set("Retry-After", "5")
+				}
+				return resp, nil
+			}),
+		}}, cfg)
 		result, err := flow.Check(t.Context())
 		if err != nil || !result.Entitled || calls != 3 {
 			t.Fatalf("Check() = %+v, %v, requests = %d", result, err, calls)

@@ -40,8 +40,9 @@ type ts43SessionCache struct {
 var ts43Sessions ts43SessionCache
 
 type ts43Flow struct {
-	req Request
-	wfc ts43.WFCConfig
+	req      Request
+	wfc      ts43.WFCConfig
+	identity ts43.Identity
 }
 
 func newTS43Flow(req Request) (flow, bool, error) {
@@ -54,7 +55,7 @@ func newTS43Flow(req Request) (flow, bool, error) {
 		}
 		return nil, false, fmt.Errorf("discover wfc ts43 setup: %w", err)
 	}
-	return ts43Flow{req: req, wfc: wfc}, true, nil
+	return ts43Flow{req: req, wfc: wfc, identity: identity}, true, nil
 }
 
 func (f ts43Flow) Check(ctx context.Context) (Result, error) {
@@ -81,6 +82,9 @@ func (f ts43Flow) checkActivationRecheck(ctx context.Context) (Result, error) {
 
 func (f ts43Flow) checkOnce(ctx context.Context) (Result, error) {
 	req := f.req
+	if !f.sameSubscription() {
+		return Result{}, ts43.ErrSIMChanged
+	}
 	if req.Purpose == PurposeActivation && f.wfc.SkipActivation {
 		req.logger().Debug("skipping wfc ts43 activation", "carrier", f.wfc.CarrierName)
 		return Result{
@@ -91,22 +95,22 @@ func (f ts43Flow) checkOnce(ctx context.Context) (Result, error) {
 		}, nil
 	}
 
-	identity := ts43Identity(req.Card)
 	device := req.Device.Trimmed()
 	checkCtx, cancel := context.WithTimeout(ctx, defaultTimeout)
 	defer cancel()
 
-	key := newTS43SessionKey(identity, f.wfc)
+	key := newTS43SessionKey(f.identity, f.wfc)
 	session, generation := ts43Sessions.begin(key, req.now())
 	var next *ts43Session
 	defer func() { ts43Sessions.finish(key, generation, next) }()
+	f.wfc.RequestMode = ts43.WFCRequestCarrier
 	check, err := ts43.CheckWFCEntitlement(checkCtx, ts43.Config{
 		Logger:     req.logger(),
 		HTTPClient: req.HTTPClient,
 		Now:        req.now,
-		Source:     ts43.Endpoint{Channel: ts43Channel{authenticate: req.AuthenticateAKA, identity: identity}},
+		Source:     ts43.Endpoint{Channel: ts43Channel{card: req.Card, authenticate: req.AuthenticateAKA}},
 	}, ts43.WFCEntitlementRequest{
-		Identity: identity,
+		Identity: f.identity,
 		Device: ts43.Device{
 			IMEI:            device.IMEI,
 			Vendor:          device.Vendor,
@@ -121,10 +125,13 @@ func (f ts43Flow) checkOnce(ctx context.Context) (Result, error) {
 		Scheme:  SchemeTS43,
 		Carrier: f.wfc.CarrierName,
 	}
+	if check.ConfigurationReset {
+		next = &ts43Session{}
+	}
+	if !f.sameSubscription() {
+		return Result{}, ts43.ErrSIMChanged
+	}
 	if err != nil {
-		if check.ConfigurationReset {
-			next = &ts43Session{}
-		}
 		if retryAfter, ok := ts43RetryAfter(err, req.now()); ok {
 			result.Action = ActionWait
 			result.Pending = true
@@ -139,6 +146,10 @@ func (f ts43Flow) checkOnce(ctx context.Context) (Result, error) {
 		next.configuration = check.Configuration
 	}
 	return f.result(check.Status)
+}
+
+func (f ts43Flow) sameSubscription() bool {
+	return f.req.Card.IMSI() == f.identity.IMSI && (f.identity.ICCID == "" || f.req.Card.ICCID() == f.identity.ICCID)
 }
 
 // result maps carrier status to an action without performing network requests.
@@ -305,13 +316,15 @@ func ts43RetryAfter(err error, now time.Time) (time.Duration, bool) {
 }
 
 type ts43Channel struct {
+	card         Card
 	authenticate AKAAuthenticator
-	identity     ts43.Identity
 }
 
-func (c ts43Channel) Identity(context.Context) (*ts43.Identity, error) {
-	identity := c.identity
-	return &identity, nil
+func (c ts43Channel) Identity(ctx context.Context) (*ts43.Identity, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return new(ts43Identity(c.card)), nil
 }
 
 func (c ts43Channel) AuthenticateAKA(ctx context.Context, req *ts43.AKARequest) (*ts43.AKAResponse, error) {
@@ -323,7 +336,7 @@ func (c ts43Channel) AuthenticateAKA(ctx context.Context, req *ts43.AKARequest) 
 		return nil, err
 	}
 	if result.Reject {
-		return nil, errors.New("USIM rejected AKA challenge")
+		return nil, ts43.ErrAuthenticationRejected
 	}
 	return &ts43.AKAResponse{
 		Res:  result.RES,

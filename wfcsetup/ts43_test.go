@@ -10,6 +10,10 @@ import (
 	ts43 "github.com/damonto/ts43-go"
 )
 
+func testTS43Flow(req Request, config ts43.WFCConfig) ts43Flow {
+	return ts43Flow{req: req, wfc: config, identity: ts43Identity(req.Card)}
+}
+
 type ts43HTTPTransport struct {
 	called bool
 }
@@ -51,15 +55,12 @@ func TestTS43FlowHTTPClient(t *testing.T) {
 				transport = &ts43HTTPTransport{}
 				client = &http.Client{Transport: transport}
 			}
-			flow := ts43Flow{
-				req: Request{
-					Card:       testCard{mcc: "310", mnc: "260", mncLength: 3},
-					Device:     Device{IMEI: "111111111111111", Vendor: "Google", Model: "Pixel 8 Pro", SoftwareVersion: "15"},
-					Purpose:    tt.purpose,
-					HTTPClient: client,
-				},
-				wfc: ts43.WFCConfig{Server: "https://carrier.example/entitlement", ShowVoWiFiWebview: true},
-			}
+			flow := testTS43Flow(Request{
+				Card:       testCard{mcc: "310", mnc: "260", mncLength: 3},
+				Device:     Device{IMEI: "111111111111111", Vendor: "Google", Model: "Pixel 8 Pro", SoftwareVersion: "15"},
+				Purpose:    tt.purpose,
+				HTTPClient: client,
+			}, ts43.WFCConfig{Server: "https://carrier.example/entitlement", ShowVoWiFiWebview: true})
 
 			result, err := flow.Check(t.Context())
 			if err != nil {
